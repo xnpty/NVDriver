@@ -509,6 +509,7 @@ void AirToNirConverter::emit_structured_range(uint32_t lo,
                             break;
                         }
                         if (pu > cand_end) {
+                            // Backedge from within [idx..limit] not enclosed by a loop header in [idx..k].
                             blocked = true;
                             break;
                         }
@@ -900,7 +901,7 @@ bool AirToNirConverter::try_emit_structured_cfg(nir_variable *pc_var) {
         return bi == ai;
     };
 
-    // Only dominating back-edges form natural loops.
+    // Collect natural loops for all dominating back-edges; reject irreducible back-edges.
     std::unordered_map<uint32_t, std::unordered_set<uint32_t>> loop_nodes;
     for (uint32_t u : rpo) {
         for (uint32_t v : succ[u]) {

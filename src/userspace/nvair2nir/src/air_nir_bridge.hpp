@@ -19,7 +19,6 @@ struct NVAirCompiler {
     struct nv_device_info dev;
     struct nak_compiler *nak;
     uint8_t matrix_k;
-    nvair::ShaderCache cache;
 };
 
 namespace nvair {
@@ -30,6 +29,7 @@ struct ResultHolder {
     std::vector<uint8_t> rodata;
     std::string asm_str;
     std::string nir_str;
+    std::shared_ptr<const CacheRecord> cached_rec;
 };
 
 struct IntersectionCallback {
@@ -39,6 +39,8 @@ struct IntersectionCallback {
 };
 
 struct LinkedAirUnit {
+    std::string name;
+    std::string entry_name;
     std::unique_ptr<IntersectionCallback> callback;
     uint32_t function_index = kInvalidId;
     uint64_t function_id = 0;
@@ -89,15 +91,6 @@ NVAirStatus nvair_validate_qmd_for_nak(const struct nv_device_info *dev,
 
 NVAirStatus nvair_validate_sph_for_nak(const struct nv_device_info *dev, const nir_shader *nir, std::string &out_err);
 
-NVAirStatus compile_checked(NVAirCompiler *compiler,
-                            nir_shader *nir,
-                            const NVAirCompileOptions *options,
-                            struct nak_shader_bin *&bin,
-                            std::string &err,
-                            bool *requires_matrix = nullptr,
-                            bool bounds_check_frag = false,
-                            size_t rodata_size = 0u);
-
 bool nvair_opt_compact_scratch(nir_shader *nir, ScratchLayoutInfo *layout);
 bool nvair_opt_promote_scratch(nir_shader *nir, ScratchLayoutInfo *layout, bool allow_partial = true);
 bool nvair_opt_promote_const_scratch_to_rodata(nir_shader *nir,
@@ -130,10 +123,10 @@ void nvair_guard_shared(nir_shader *shader);
 void nvair_opt_predicate_zero_loads(nir_shader *shader, const NVAirReflection &refl, const FixedCbufReads &reads);
 bool nvair_opt_bounds_check_frag_global_loads(nir_shader *nir, size_t rodata_size = 0u);
 void nvair_opt_conditional_accumulations(nir_shader *shader);
-unsigned nvair_opt_global_chunks(nir_shader *shader, uint32_t max_buf_align = 0u);
 bool nvair_opt_pipeline_tiles(nir_shader *shader);
 void nvair_opt_strip_mine_loops(nir_shader *nir);
 void nvair_mark_dont_unroll_barrier_loops(nir_shader *nir);
+bool nvair_opt_safe_length_and_sfu_if(nir_shader *nir);
 bool nir_has_loops(const nir_shader *nir);
 void split_64bit_phis_to_u32(nir_shader *nir);
 bool nvair_opt_fuse_dp4a(nir_shader *nir);
@@ -143,7 +136,6 @@ bool nvair_opt_fuse_hmma_m16(nir_shader *nir);
 bool nvair_opt_fuse_hmma_k16(nir_shader *nir);
 uint32_t nvair_opt_coalesce_ldsm(nir_shader *nir);
 bool nvair_guard_zero_normalize(nir_shader *nir);
-bool nvair_opt_safe_length_and_sfu_if(nir_shader *nir);
 
 bool lower_nvair_sysval_intrin(nir_builder *b, nir_intrinsic_instr *intrin, void *cb_data);
 ResultHolder *alloc_error_result(NVAirStatus st, uint8_t sm, const std::string &err);

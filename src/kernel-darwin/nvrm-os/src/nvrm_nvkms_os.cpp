@@ -1135,21 +1135,10 @@ bool nvkmsApplyHead(NVRMOpenAdapter *adapter,
                     NvKmsKapiDevice *device,
                     uint32_t head,
                     bool limited,
-                    const NVRMDisplayViewport &viewport,
-                    bool validate) {
+                    const NVRMDisplayViewport &viewport) {
     auto &scratch = *adapter->displayFlipScratch;
-    const auto apply = [&] {
-        const auto modeset = adapter->nvkmsKapiTable.applyModeSetConfig;
-        if (validate) {
-            if (!modeset(device, &scratch.cfg, &scratch.reply, NV_FALSE) ||
-                scratch.reply.flipResult != NV_KMS_FLIP_RESULT_SUCCESS)
-                return false;
-            memset(&scratch.reply, 0, sizeof(scratch.reply));
-        }
-        return modeset(device, &scratch.cfg, &scratch.reply, NV_TRUE) != NV_FALSE;
-    };
     if (!limited && (!viewport.input.width || !scratch.cfg.headRequestedConfig[head].flags.modeChanged)) {
-        return apply();
+        return adapter->nvkmsKapiTable.applyModeSetConfig(device, &scratch.cfg, &scratch.reply, NV_TRUE);
     }
     // KAPI omits range and fixes the input viewport to the raster. Scope both to this serialized modeset.
     NVScopedLock guard(getNvkmsLock());
@@ -1159,7 +1148,7 @@ bool nvkmsApplyHead(NVRMOpenAdapter *adapter,
     }
     open->modeset = decltype(open->modeset) {1U << head, limited, viewport};
     guard.unlock();
-    const bool ok = apply();
+    const bool ok = adapter->nvkmsKapiTable.applyModeSetConfig(device, &scratch.cfg, &scratch.reply, NV_TRUE);
     guard.lock();
     open->modeset = decltype(open->modeset) {};
     return ok;
@@ -1293,7 +1282,7 @@ public:
     NVBacklightOperation &operator=(const NVBacklightOperation &) = delete;
 
     void reset(uint32_t head);
-    bool probe(NvKmsKapiDisplay display, uint32_t head, bool isDp, uint32_t &percent);
+    bool probe(NvKmsKapiDisplay display, uint32_t head, bool isDp, uint32_t &percent, bool preserveOnFailure);
     bool set(NvKmsKapiDisplay display, uint32_t percent, bool restore);
 
 private:
@@ -1404,8 +1393,8 @@ static bool configureEdpAuxBacklight(NVRMOpenAdapter *adapter,
     const uint8_t mode = regs[1] & 3U;
     const bool resume = old.backend == kNVRMBacklightEdpAux && old.display == state.display;
     state.edpAuxMode = mode == 3U || (resume && old.edpAuxMode == 3U) ? 3U : 2U;
-    if (mode < 2U) {
-        // Preload AUX brightness before leaving PWM mode so switching does not blank the panel.
+    if (mode < 2U || (resume && !value && old.lastPercent != 0U)) {
+        // Preload AUX brightness when leaving PWM mode or when the TCON zeroed DPCD 0x722 across S3.
         uint32_t preload = raw;
         if (resume || !value) {
             state.lastPercent = resume ? old.lastPercent : 80U;
@@ -1436,7 +1425,8 @@ static bool setEdpAuxBacklight(NVRMOpenAdapter *adapter,
             return false;
         }
     }
-    if ((!restore || readEdpLevel(state, regs + 2) != raw) && !writeEdpLevel(adapter, state, raw)) {
+    // Always re-write DPCD brightness on restore; readback can be cached or contain unmasked shift bits after S3.
+    if (!writeEdpLevel(adapter, state, raw)) {
         return false;
     }
     if (!restore && !updateEnable) {
@@ -1557,7 +1547,7 @@ static bool setAcpiLcdBacklight(NVRMOpenAdapter *adapter, const NVRMBacklightSta
     uint32_t best = state.acpiMin;
     uint32_t distance = target;
     for (unsigned i = kBclDefaultCount; i < state.acpiLevels->getCount(); ++i) {
-        const auto *num = static_cast<OSNumber *>(state.acpiLevels->getObject(i));
+        const auto *num = static_cast<const OSNumber *>(state.acpiLevels->getObject(i));
         const uint32_t level = num->unsigned32BitValue();
         const uint32_t scaled = (level - state.acpiMin) * 100U;
         const uint32_t delta = scaled > target ? scaled - target : target - scaled;
@@ -1649,15 +1639,64 @@ bool NVBacklightOperation::selectBackend(NVRMBacklightState &candidate, bool isD
            Result::Ready;
 }
 
-bool NVBacklightOperation::probe(NvKmsKapiDisplay display, uint32_t head, bool isDp, uint32_t &percent) {
+static void publishBacklightProperties(NVRMOpenAdapter *adapter, const NVRMBacklightState &state) {
+    if (!adapter || !adapter->pciDevice) {
+        return;
+    }
+    const char *backendName = "none";
+    char info[128];
+    switch (state.backend) {
+    case kNVRMBacklightNvkms:
+        backendName = "nvkms";
+        snprintf(info,
+                 sizeof(info),
+                 "dpy=0x%x pct=%u (GSP-RM NVKMS PWM)",
+                 static_cast<unsigned>(state.display),
+                 state.lastPercent);
+        break;
+    case kNVRMBacklightEdpAux:
+        backendName = "edp-aux";
+        snprintf(info,
+                 sizeof(info),
+                 "dpy=0x%x pct=%u (DPCD AUX mode=%u bytes=%u max=%u)",
+                 static_cast<unsigned>(state.display),
+                 state.lastPercent,
+                 state.edpAuxMode,
+                 state.edpAuxBytes,
+                 state.edpAuxMaxVal);
+        break;
+    case kNVRMBacklightAcpiLcd:
+        backendName = "acpi-lcd";
+        snprintf(info,
+                 sizeof(info),
+                 "dpy=0x%x pct=%u (ACPI _BCM range=%u..%u)",
+                 static_cast<unsigned>(state.display),
+                 state.lastPercent,
+                 state.acpiMin,
+                 state.acpiMax);
+        break;
+    default:
+        snprintf(info, sizeof(info), "dpy=0x%x none", static_cast<unsigned>(state.display));
+        break;
+    }
+    adapter->pciDevice->setProperty("NVBacklightBackend", backendName);
+    adapter->pciDevice->setProperty("NVBacklightInfo", info);
+}
+
+bool NVBacklightOperation::probe(
+    NvKmsKapiDisplay display, uint32_t head, bool isDp, uint32_t &percent, bool preserveOnFailure) {
     NVRMBacklightState candidate {};
     candidate.display = display;
     candidate.head = head;
     const bool ready = selectBackend(candidate, isDp);
-    reset(NVKMS_KAPI_MAX_HEADS);
     if (!ready || __atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE)) {
         NVRM_DBG("head[%u]: no usable panel backlight", head);
         releaseBacklight(candidate);
+        if (!preserveOnFailure || _adapter->backlight.display != display || _adapter->backlight.head != head ||
+            _adapter->backlight.backend == kNVRMBacklightNone) {
+            reset(NVKMS_KAPI_MAX_HEADS);
+            publishBacklightProperties(_adapter, _adapter->backlight);
+        }
         return false;
     }
     NVRM_DBG("head[%u]: panel backlight via %s",
@@ -1665,17 +1704,23 @@ bool NVBacklightOperation::probe(NvKmsKapiDisplay display, uint32_t head, bool i
              candidate.backend == kNVRMBacklightNvkms    ? "NVKMS"
              : candidate.backend == kNVRMBacklightEdpAux ? "eDP AUX"
                                                          : "ACPI LCD");
+    reset(NVKMS_KAPI_MAX_HEADS);
     _adapter->backlight = candidate;
     percent = candidate.lastPercent;
+    publishBacklightProperties(_adapter, _adapter->backlight);
     return true;
 }
 
-bool nvkmsProbeBacklight(
-    NVRMOpenAdapter *adapter, NvKmsKapiDisplay display, uint32_t head, bool isDp, uint32_t *percent) {
+bool nvkmsProbeBacklight(NVRMOpenAdapter *adapter,
+                         NvKmsKapiDisplay display,
+                         uint32_t head,
+                         bool isDp,
+                         uint32_t *percent,
+                         bool preserveOnFailure) {
     if (!adapter || !adapter->backlightLock || !display || !percent || head >= NVKMS_KAPI_MAX_HEADS) {
         return false;
     }
-    return NVBacklightOperation(adapter).probe(display, head, isDp, *percent);
+    return NVBacklightOperation(adapter).probe(display, head, isDp, *percent, preserveOnFailure);
 }
 
 static bool setNvkmsBacklightLocked(NVRMOpenAdapter *adapter,
@@ -1691,9 +1736,7 @@ static bool setNvkmsBacklightLocked(NVRMOpenAdapter *adapter,
         if (!getNvkmsBacklightLocked(adapter, display, current)) {
             return false;
         }
-        if (current == percent) {
-            return true;
-        }
+        // Always re-apply on restore; RM/GSP/EC can report cached brightness while hardware PWM reset across S3.
     }
     const bool ok = displayIoctlLocked(adapter, NVKMS_IOCTL_SET_DPY_ATTRIBUTE, params);
 #ifdef DEBUG
@@ -1729,6 +1772,9 @@ bool NVBacklightOperation::set(NvKmsKapiDisplay display, uint32_t percent, bool 
         }
     }
     state.lastPercent = percent;
+    const NVRMBacklightState snapshot = state;
+    route.unlock();
+    publishBacklightProperties(_adapter, snapshot);
     return true;
 }
 
@@ -1767,7 +1813,34 @@ int nvkms_copyin(void *kptr, NvU64 uaddr, size_t n) {
 
 int nvkms_copyout(NvU64 uaddr, const void *kptr, size_t n) { return copyout(kptr, static_cast<user_addr_t>(uaddr), n); }
 
-void nvkms_yield(void) { os_schedule(); }
+void nvkms_yield(void) {
+    if (os_semaphore_may_sleep() == NV_FALSE) {
+        IODelay(1);
+        return;
+    }
+    // Spin briefly for transient EVO pushbuffer drains, then back off with bounded sleeps
+    // so vblank/hang waits do not burn CPU while avoiding 1-2 ms IOSleep(1) stalls on wrap.
+    static uint8_t sYieldWaitEvent = 0;
+    static uint64_t sLastYieldNs = 0;
+    static uint32_t sYieldStreak = 0;
+    const uint64_t nowNs = os_get_monotonic_time_ns();
+    const uint64_t prevNs = __atomic_exchange_n(&sLastYieldNs, nowNs, __ATOMIC_RELAXED);
+    const uint32_t streak =
+        (nowNs >= prevNs && (nowNs - prevNs) < 2000000ULL) ? __atomic_add_fetch(&sYieldStreak, 1U, __ATOMIC_RELAXED) : 0U;
+    if (streak == 0U) {
+        __atomic_store_n(&sYieldStreak, 0U, __ATOMIC_RELAXED);
+    }
+    if (streak < 16U) {
+        IODelay(2);
+        return;
+    }
+    const uint32_t delayUs = (streak < 64U) ? 50U : ((streak < 256U) ? 250U : 1000U);
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(delayUs, kMicrosecondScale, &deadline);
+    if (assert_wait_deadline(&sYieldWaitEvent, THREAD_UNINT, deadline) == THREAD_WAITING) {
+        thread_block(THREAD_CONTINUE_NULL);
+    }
+}
 
 void nvkms_dump_stack(void) { os_dump_stack(); }
 
@@ -1822,7 +1895,7 @@ void nvkms_inc_ref(struct nvkms_ref_ptr *ref_ptr) {
     if (ref_ptr == nullptr) {
         return;
     }
-    // Primary interrupt callbacks require lock-free retention.
+    // Called from primary hard ISR (non-stall / VBlank / completion callbacks); must remain lock-free.
     __atomic_fetch_add(&ref_ptr->refCount, 1, __ATOMIC_RELAXED);
 }
 

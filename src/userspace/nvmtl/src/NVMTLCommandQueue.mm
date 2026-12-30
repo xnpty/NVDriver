@@ -5,24 +5,24 @@
 // Copyright © 2026 lzhoang2801. All rights reserved.
 //
 
-#import "NVMTLRenderPass.hpp"
+#import "nvmtl_internal.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
+#include <dlfcn.h>
 #include <map>
 #include <memory>
-#include <optional>
-#include <stdexcept>
-#include <set>
 #include <utility>
 
+static __thread int g_nvmtlInCbHandler = 0;
+static __thread int g_nvmtlInCommitOuter = 0;
+
 static constexpr size_t kScratchAlignment = 2u * 1024u * 1024u;
-static constexpr size_t kEncoderTransitionDwords = 24u;
-static constexpr size_t kPrologueBytes = 8u * 1024u;
 static constexpr size_t kCmdBufPushBytes = 64u * 1024u;
 static constexpr size_t kCmdBufPushBytesMid = 128u * 1024u;
 static constexpr size_t kCmdBufPushBytesLarge = 256u * 1024u;
-// Use the same power-of-two chunk bound for inline and indirect pushes in the 21-bit GP_ENTRY1 length field.
 static constexpr uint32_t kMaxGpfifoChunkDwords = 1u << 20;
 static constexpr size_t kTransientSlabMid = 512u * 1024u;
 static constexpr size_t kTransientSlabLarge = 1024u * 1024u;
@@ -34,10 +34,35 @@ static MTLIOAccelCommandBufferStorage *resolveCmdBufStorage(MTLIOAccelCommandBuf
     return supported ? [cb commandBufferStorage] : nullptr;
 }
 
-static bool hasSegmentList(MTLIOAccelCommandBuffer *cb) {
-    static const bool supported =
-        [MTLIOAccelCommandBuffer instancesRespondToSelector:@selector(getSegmentListHeader)];
-    return !supported || [cb getSegmentListHeader];
+// Side-effect-free check for whether Metal's storage still holds an open segment.
+// MTLIOAccelCommandBufferStorageEndSegment dereferences storage->currentSegment without a null check,
+// while GetSegmentListPointers mutates storage by opening a new chunk when closed. Probe the field
+// offset dynamically from MTLIOAccelCommandBufferStorageEndSegment's prologue (mov rax, [rdi+imm8])
+// to stay cross-version macOS ABI safe with zero hardcoded struct offsets.
+static int nvmtlStorageCurrentSegmentOffset() {
+    static int offset = -2;
+    if (offset == -2) {
+        offset = -1;
+        const auto *p = static_cast<const uint8_t *>(
+            dlsym(RTLD_DEFAULT, "MTLIOAccelCommandBufferStorageEndSegment"));
+        static const uint8_t prologue[] = {0x55, 0x48, 0x89, 0xe5, 0x48, 0x8b, 0x47};
+        if (p && memcmp(p, prologue, sizeof(prologue)) == 0) {
+            offset = p[sizeof(prologue)];
+        }
+    }
+    return offset;
+}
+
+static inline bool nvmtlStorageHasOpenSegment(const MTLIOAccelCommandBufferStorage *storage) {
+    if (!storage) {
+        return false;
+    }
+    const int offset = nvmtlStorageCurrentSegmentOffset();
+    if (offset < 0) {
+        return true;
+    }
+    const uint8_t *raw = reinterpret_cast<const uint8_t *>(storage);
+    return *reinterpret_cast<void *const *>(raw + offset) != nullptr;
 }
 
 static bool extractResourceInfo(id resource, NVIOAccelResourceInfo *outInfo) {
@@ -100,6 +125,10 @@ struct NVMTLChannelField {
 struct NVMTLChannelState {
     uint64_t submittedSequence;
     NVMTLChannelField init, shader, tic, tsc;
+    uint64_t slmGpuVa;
+    uint64_t slmSizeBytes;
+    uint64_t slmBytesPerTpc;
+    uint32_t slmBytesPerWarp;
 
     void invalidateThrough(uint64_t sequence) {
         if (submittedSequence <= sequence || (init.pending && init.pending <= sequence)) {
@@ -107,8 +136,9 @@ struct NVMTLChannelState {
             return;
         }
         for (auto *field : {&shader, &tic, &tsc}) {
-            if (field->pending && field->pending <= sequence)
+            if (field->pending && field->pending <= sequence) {
                 *field = NVMTLChannelField {};
+            }
         }
     }
 };
@@ -121,42 +151,15 @@ struct NVMTLSubmissionState {
     NVMTLChannelState compute;
 };
 
-@interface NVMTLFence (Submission)
-- (BOOL)hasPendingProducerForUse:(const NVMTLFenceUse &)use queue:(NVMTLCommandQueue *)queue;
-@end
-
 @interface NVMTLCommandBuffer ()
-@property(nonatomic, strong) NVMTLCommandBuffer *nextRejected;
+@property(nonatomic, strong, nullable) NVMTLCommandBuffer *nextRejected;
 - (void)rejectSubmission;
-- (BOOL)hasFenceOperations __attribute__((objc_direct));
-- (void)waitForFenceProducers __attribute__((objc_direct));
-- (void)patchFenceOperations __attribute__((objc_direct));
+- (BOOL)hasFenceOperations;
+- (void)waitForFenceProducers;
+- (void)patchFenceOperations;
 - (BOOL)prepareForHardwareSubmissionLockedOnQueue:(NVMTLCommandQueue *)queue
                                         candidate:(NVMTLSubmissionState &)candidate;
 @end
-
-struct NVMTLPacketPrefix {
-    NVMTLKernelCmdHeader header;
-    uint32_t operand;
-    uint32_t flags;
-};
-
-struct NVMTLPteRequirement {
-    uint32_t resourceId;
-    uint32_t kind;
-};
-static_assert(sizeof(NVMTLPacketPrefix) == 16 && sizeof(NVMTLPteRequirement) == 8);
-
-struct NVMTLSyncPacket {
-    NVMTLPacketPrefix prefix;
-    uint32_t flags, slice, level, reserved;
-    uint64_t offset, length;
-};
-
-struct NVMTLTimestampCommand {
-    NVMTLKernelCmdHeader header;
-    uint64_t time;
-};
 
 struct NVMTLPendingPacket {
     size_t offset;
@@ -165,50 +168,25 @@ struct NVMTLPendingPacket {
     uint32_t operand;
     NVMTLGpuSlabAlloc prologue;
     NVMTLSlmAllocation slm;
-    bool selectsRenderTemplates;
     bool hasInitSlot;
 };
 
 static bool validatePendingPackets(const uint8_t *start, size_t bytes, const std::vector<NVMTLPendingPacket> &packets) {
     size_t end = 0;
     for (const auto &packet : packets) {
-        if (packet.offset < end ||
-            packet.offset > bytes ||
-            packet.size > bytes - packet.offset ||
-            packet.size < sizeof(NVMTLPacketPrefix)) {
+        if (packet.offset < end || packet.offset > bytes || packet.size > bytes - packet.offset || packet.size < 16u) {
             return false;
         }
-        NVMTLPacketPrefix prefix {};
-        memcpy(&prefix, start + packet.offset, sizeof(prefix));
-        if (prefix.header.type != packet.type || prefix.header.size != packet.size || !packet.operand) {
+        uint32_t header[3];
+        memcpy(header, start + packet.offset, sizeof(header));
+        if (header[0] != packet.type || header[1] != packet.size || !packet.operand) {
             return false;
         }
         if (packet.type == NVMTL_KERNEL_CMD_GPFIFO_SUBMIT) {
-            if (prefix.operand != UINT32_MAX ||
-                prefix.flags ||
-                packet.size != sizeof(prefix) + packet.operand * sizeof(NVMTLGpfifoWireEntry))
+            if (header[2] != UINT32_MAX || packet.operand > (packet.size - 16u) / sizeof(NVMTLGpfifoWireEntry)) {
                 return false;
-            const size_t proSlots = packet.prologue.valid ? (packet.hasInitSlot ? 2u : 1u) : 0u;
-            for (size_t index = 0; index < packet.operand; ++index) {
-                NVMTLGpfifoWireEntry entry {};
-                memcpy(&entry, start + packet.offset + sizeof(prefix) + index * sizeof(entry), sizeof(entry));
-                if (index < proSlots) {
-                    if (entry.gpu_va || entry.dword_count || entry.flags || packet.operand <= proSlots)
-                        return false;
-                } else if (!entry.gpu_va ||
-                           !entry.dword_count ||
-                           (entry.flags & ~(NVMTL_GPFIFO_FLAG_SYNC | kNVGpfifoOptionalZcull))) {
-                    return false;
-                }
             }
-        } else if (packet.type == NVMTL_KERNEL_CMD_REQUIRE_PTE_KINDS) {
-            if (prefix.operand ||
-                prefix.flags != NVMTL_PTE_REQUIREMENTS_VERSION ||
-                packet.size != sizeof(prefix) + packet.operand * sizeof(NVMTLPteRequirement))
-                return false;
-        } else if (packet.type != NVMTL_KERNEL_CMD_SYNC_RESOURCE ||
-                   packet.size != sizeof(NVMTLSyncPacket) ||
-                   prefix.operand != 0u) {
+        } else if (packet.type != NVMTL_KERNEL_CMD_SYNC_RESOURCE || packet.size != 48u || header[2] != 0u) {
             return false;
         }
         end = packet.offset + packet.size;
@@ -221,13 +199,14 @@ static void publishPackets(uint8_t *start, const std::vector<NVMTLPendingPacket>
         uint8_t *dst = start + packet.offset;
         if (packet.type == NVMTL_KERNEL_CMD_GPFIFO_SUBMIT) {
             uint32_t packetFlags = flags;
-            if (packet.prologue.valid)
+            if (packet.prologue.valid) {
                 flags &= ~NVMTL_SUBMIT_FLAG_INIT_CHANNEL;
-            else
+            } else {
                 packetFlags &= ~NVMTL_SUBMIT_FLAG_INIT_CHANNEL;
-            memcpy(dst + offsetof(NVMTLPacketPrefix, flags), &packetFlags, sizeof(packetFlags));
+            }
+            memcpy(dst + 12u, &packetFlags, sizeof(packetFlags));
         }
-        memcpy(dst + offsetof(NVMTLPacketPrefix, operand), &packet.operand, sizeof(packet.operand));
+        memcpy(dst + 8u, &packet.operand, sizeof(packet.operand));
     }
 }
 
@@ -248,6 +227,7 @@ static bool supportsRejectionCallbacks() {
 @implementation NVMTLCommandQueue {
     NVMTLDevice *_nvDevice;
     BOOL _isAsyncCopyQueue;
+    BOOL _canAsyncReject;
     NVMTLSubmissionState _channelState;
     uint64_t _submissionSequence;
     uint64_t _invalidatedSequence;
@@ -258,6 +238,8 @@ static bool supportsRejectionCallbacks() {
     std::mutex _residencyLock;
     NSMutableSet<NVMTLResidencySet *> *_residencySets;
     std::atomic<uint32_t> _residencySetCount;
+    std::atomic<uint64_t> _graphicsReadyResetGen;
+    std::atomic<uint64_t> _computeReadyResetGen;
     NVMTLSlmAllocation _activeSlm;
 }
 
@@ -267,12 +249,26 @@ static bool supportsRejectionCallbacks() {
 - (BOOL)isAsyncCopyQueue {
     return _isAsyncCopyQueue;
 }
+- (BOOL)hasUsedGraphicsEngine {
+    return _channelState.usedGraphics ? YES : NO;
+}
+- (BOOL)activeChannelReadyForInlineBlitLocked {
+    const auto &state = _channelState.usedGraphics ? _channelState.graphics : _channelState.compute;
+    return state.init.matches(_nvDevice.channelInitGeneration);
+}
+
 - (void)initQueueCommonStateWithDevice:(NVMTLDevice *)device asyncCopy:(BOOL)asyncCopy {
     _nvDevice = device;
     _isAsyncCopyQueue = asyncCopy;
+    _canAsyncReject = supportsRejectionCallbacks() ? YES : NO;
+    _channelState = NVMTLSubmissionState {};
+    _submissionSequence = 0u;
+    _invalidatedSequence = 0u;
     _rejectionQueue = dispatch_queue_create("com.lzhoang2801.NVMTLDriver.rejected", DISPATCH_QUEUE_SERIAL);
     _residencySets = [[NSMutableSet alloc] init];
     _residencySetCount.store(0u, std::memory_order_relaxed);
+    _graphicsReadyResetGen.store(UINT64_MAX, std::memory_order_relaxed);
+    _computeReadyResetGen.store(UINT64_MAX, std::memory_order_relaxed);
     if (device) {
         [device commandQueueDidInit];
     }
@@ -282,12 +278,27 @@ static bool supportsRejectionCallbacks() {
     [_nvDevice commandQueueDidDealloc];
 }
 
+- (void)setIsOpenGLQueue:(BOOL)isOpenGL {
+    (void)isOpenGL;
+}
+
+- (BOOL)isPrologueSmallFastPathForGraphics:(BOOL)usedGraphicsEngine {
+    const uint64_t curReset = _nvDevice ? _nvDevice.channelInitGeneration : UINT64_MAX;
+    if (curReset == UINT64_MAX || (curReset & 1u) != 0u) {
+        return NO;
+    }
+    const uint64_t readyGen = usedGraphicsEngine ? _graphicsReadyResetGen.load(std::memory_order_acquire)
+                                                 : _computeReadyResetGen.load(std::memory_order_acquire);
+    return readyGen == curReset;
+}
+
 - (void)addResidencySet:(id<MTLResidencySet>)residencySet API_AVAILABLE(macos(15.0)) {
-    if (!residencySet || ![residencySet isKindOfClass:[NVMTLResidencySet class]]) {
+    id unwrapped = nvmtlUnwrapProxy(residencySet);
+    if (!unwrapped || ![unwrapped isKindOfClass:[NVMTLResidencySet class]]) {
         return;
     }
     std::lock_guard<std::mutex> lock(_residencyLock);
-    [_residencySets addObject:static_cast<NVMTLResidencySet *>(residencySet)];
+    [_residencySets addObject:static_cast<NVMTLResidencySet *>(unwrapped)];
     _residencySetCount.store(static_cast<uint32_t>(_residencySets.count), std::memory_order_release);
 }
 
@@ -298,19 +309,21 @@ static bool supportsRejectionCallbacks() {
     }
     std::lock_guard<std::mutex> lock(_residencyLock);
     for (NSUInteger i = 0u; i < count; ++i) {
-        if (residencySets[i] && [residencySets[i] isKindOfClass:[NVMTLResidencySet class]]) {
-            [_residencySets addObject:static_cast<NVMTLResidencySet *>(residencySets[i])];
+        id unwrapped = nvmtlUnwrapProxy(residencySets[i]);
+        if (unwrapped && [unwrapped isKindOfClass:[NVMTLResidencySet class]]) {
+            [_residencySets addObject:static_cast<NVMTLResidencySet *>(unwrapped)];
         }
     }
     _residencySetCount.store(static_cast<uint32_t>(_residencySets.count), std::memory_order_release);
 }
 
 - (void)removeResidencySet:(id<MTLResidencySet>)residencySet API_AVAILABLE(macos(15.0)) {
-    if (!residencySet || ![residencySet isKindOfClass:[NVMTLResidencySet class]]) {
+    id unwrapped = nvmtlUnwrapProxy(residencySet);
+    if (!unwrapped || ![unwrapped isKindOfClass:[NVMTLResidencySet class]]) {
         return;
     }
     std::lock_guard<std::mutex> lock(_residencyLock);
-    [_residencySets removeObject:static_cast<NVMTLResidencySet *>(residencySet)];
+    [_residencySets removeObject:static_cast<NVMTLResidencySet *>(unwrapped)];
     _residencySetCount.store(static_cast<uint32_t>(_residencySets.count), std::memory_order_release);
 }
 
@@ -321,11 +334,27 @@ static bool supportsRejectionCallbacks() {
     }
     std::lock_guard<std::mutex> lock(_residencyLock);
     for (NSUInteger i = 0u; i < count; ++i) {
-        if (residencySets[i] && [residencySets[i] isKindOfClass:[NVMTLResidencySet class]]) {
-            [_residencySets removeObject:static_cast<NVMTLResidencySet *>(residencySets[i])];
+        id unwrapped = nvmtlUnwrapProxy(residencySets[i]);
+        if (unwrapped && [unwrapped isKindOfClass:[NVMTLResidencySet class]]) {
+            [_residencySets removeObject:static_cast<NVMTLResidencySet *>(unwrapped)];
         }
     }
     _residencySetCount.store(static_cast<uint32_t>(_residencySets.count), std::memory_order_release);
+}
+
+- (void)addInternalResidencySet:(id<MTLResidencySet>)residencySet API_AVAILABLE(macos(15.0)) {
+    [self addResidencySet:residencySet];
+}
+- (void)addInternalResidencySets:(const id<MTLResidencySet> _Nonnull[_Nonnull])residencySets
+                           count:(NSUInteger)count API_AVAILABLE(macos(15.0)) {
+    [self addResidencySets:residencySets count:count];
+}
+- (void)removeInternalResidencySet:(id<MTLResidencySet>)residencySet API_AVAILABLE(macos(15.0)) {
+    [self removeResidencySet:residencySet];
+}
+- (void)removeInternalResidencySets:(const id<MTLResidencySet> _Nonnull[_Nonnull])residencySets
+                              count:(NSUInteger)count API_AVAILABLE(macos(15.0)) {
+    [self removeResidencySets:residencySets count:count];
 }
 
 - (BOOL)hasResidencySets {
@@ -341,7 +370,7 @@ static bool supportsRejectionCallbacks() {
 }
 
 - (nullable instancetype)initWithDevice:(NVMTLDevice *)device maxCommandBufferCount:(NSUInteger)maxCommandBufferCount {
-    if (!device || !supportsRejectionCallbacks()) {
+    if (!device) {
         return nil;
     }
     NSUInteger count = maxCommandBufferCount ? maxCommandBufferCount : 64u;
@@ -364,7 +393,7 @@ static bool supportsRejectionCallbacks() {
 
 - (nullable instancetype)initWithDevice:(NVMTLDevice *)device
                              descriptor:(nullable MTLCommandQueueDescriptor *)descriptor API_AVAILABLE(macos(15.0)) {
-    if (!device || !supportsRejectionCallbacks()) {
+    if (!device) {
         return nil;
     }
     if (descriptor && [MTLIOAccelCommandQueue instancesRespondToSelector:@selector(initWithDevice:descriptor:)]) {
@@ -433,7 +462,7 @@ static bool supportsRejectionCallbacks() {
     NVMTLPushBuf prologue {};
     nvmtl_push_init(&prologue, static_cast<uint32_t *>(slice.cpuPtr), slice.size / sizeof(uint32_t), slice.gpuVa);
 
-    candidate.usedGraphics |= usedGraphicsEngine;
+    candidate.usedGraphics |= (usedGraphicsEngine ? true : false);
     const bool isComputeOnly = !candidate.usedGraphics;
     auto &state = isComputeOnly ? candidate.compute : candidate.graphics;
     const uint64_t devShaderGen = _nvDevice.shaderSlabGeneration;
@@ -453,19 +482,52 @@ static bool supportsRejectionCallbacks() {
             outInitEntry->gpu_va = initVa;
             outInitEntry->dword_count = initDw;
             outInitEntry->flags = NVMTL_GPFIFO_FLAG_SYNC;
-        } else if (![_nvDevice emitChannelInit:&prologue computeOnly:isComputeOnly]) {
-            return NO;
+        } else {
+            const bool initOk = isComputeOnly ? nvmtl_emit_compute_channel_init(_nvDevice.hwInfo,
+                                                                                &prologue,
+                                                                                _nvDevice.ticPoolGpuVa,
+                                                                                _nvDevice.ticPoolCapacity,
+                                                                                _nvDevice.tscPoolGpuVa,
+                                                                                _nvDevice.tscPoolCapacity,
+                                                                                0u,
+                                                                                0u)
+                                              : nvmtl_emit_channel_init(_nvDevice.hwInfo,
+                                                                        &prologue,
+                                                                        _nvDevice.ticPoolGpuVa,
+                                                                        _nvDevice.ticPoolCapacity,
+                                                                        _nvDevice.tscPoolGpuVa,
+                                                                        _nvDevice.tscPoolCapacity,
+                                                                        _nvDevice.zeroPageGpuVa,
+                                                                        _nvDevice.drawCb0GpuVa,
+                                                                        0u,
+                                                                        0u);
+            if (!initOk) {
+                return NO;
+            }
         }
     }
-    // A fallback channel can switch queues between segments, invalidating queue-local scratch state.
+    bool emittedSlm = false;
     if (slm.buffer) {
-        const bool slmOk =
-            isComputeOnly
-                ? nvmtl_emit_slm_state_compute(_nvDevice.hwInfo, &prologue, slm.gpuVa, slm.sizeBytes, slm.bytesPerTpc)
-                : nvmtl_emit_slm_state(
-                      _nvDevice.hwInfo, &prologue, slm.gpuVa, slm.sizeBytes, slm.bytesPerTpc, slm.bytesPerWarp);
-        if (!slmOk) {
-            return NO;
+        const bool slmUnchanged = !needInit && state.slmGpuVa == slm.gpuVa && state.slmSizeBytes == slm.sizeBytes &&
+                                  state.slmBytesPerTpc == slm.bytesPerTpc &&
+                                  (isComputeOnly || state.slmBytesPerWarp == slm.bytesPerWarp) &&
+                                  ![_nvDevice hasSharedFallbackChannel];
+        if (!slmUnchanged) {
+            emittedSlm = true;
+            const bool slmOk =
+                isComputeOnly
+                    ? nvmtl_emit_slm_state_compute(_nvDevice.hwInfo, &prologue, slm.gpuVa, slm.sizeBytes, slm.bytesPerTpc)
+                    : nvmtl_emit_slm_state(
+                          _nvDevice.hwInfo, &prologue, slm.gpuVa, slm.sizeBytes, slm.bytesPerTpc, slm.bytesPerWarp);
+            if (!slmOk) {
+                return NO;
+            }
+            state.slmGpuVa = slm.gpuVa;
+            state.slmSizeBytes = slm.sizeBytes;
+            state.slmBytesPerTpc = slm.bytesPerTpc;
+            if (!isComputeOnly) {
+                state.slmBytesPerWarp = slm.bytesPerWarp;
+            }
         }
     }
 
@@ -487,51 +549,75 @@ static bool supportsRejectionCallbacks() {
                                             needTsc,
                                             usedComputeEngine ? true : false);
     const size_t dw = nvmtl_push_dwords(&prologue);
-    if (!proOk || prologue.overflowed) {
+    if (!proOk || prologue.overflowed || !dw) {
         return NO;
     }
 
     candidate.updatesChannel |= needIcache || needTic || needTsc;
     if (needInit) {
-        state.submittedSequence = 0;
+        state.submittedSequence = 0u;
         state.init = NVMTLChannelField {generation, candidate.sequence, true};
     }
-    if (needIcache)
+    if (needIcache) {
         state.shader = NVMTLChannelField {devShaderGen, candidate.sequence, true};
-    if (needTic)
-        state.tic = NVMTLChannelField {devTicGen, candidate.sequence, true};
-    if (needTsc)
-        state.tsc = NVMTLChannelField {devTscGen, candidate.sequence, true};
-    if (dw > 0u) {
-        // Stall PBDMA fetch of the user pushbuffer behind kernel prologue L2_SYSMEM_INVALIDATE /
-        // SET_OBJECT / cache invalidations whenever sysmem slabs, init, SLM, or descriptor gens apply.
-        const bool needSync = needInit || needSysmemRead || needIcache || needTic || needTsc || (slm.buffer != nil);
-        outEntry->gpu_va = slice.gpuVa;
-        outEntry->dword_count = static_cast<uint32_t>(dw);
-        outEntry->flags = needSync ? NVMTL_GPFIFO_FLAG_SYNC : 0u;
-    } else {
-        *outEntry = NVMTLGpfifoWireEntry {};
     }
+    if (needTic) {
+        state.tic = NVMTLChannelField {devTicGen, candidate.sequence, true};
+    }
+    if (needTsc) {
+        state.tsc = NVMTLChannelField {devTscGen, candidate.sequence, true};
+    }
+    outEntry->gpu_va = slice.gpuVa;
+    outEntry->dword_count = static_cast<uint32_t>(dw);
+    // Steady-state dedicated-queue CBs are already separated by kernel epilogue WFI and
+    // sync-marked prologues (barriers, sysmem reads, inter-segment WFI); drop redundant
+    // GP_ENTRY1_SYNC_WAIT unless init/sysmem/gen-bump/SLM/shared-channel applies (NVMTL_CB_NO_SYNC=0 forces sync).
+    static const bool sRelaxCbSync = []() {
+        const char *e = getenv("NVMTL_CB_NO_SYNC");
+        if (nvmtl_is_macos27_windowserver()) {
+            return (e && e[0] == '1');
+        }
+        return !(e && e[0] == '0');
+    }();
+    const bool needSync = !sRelaxCbSync || needInit || needSysmemRead || needIcache || needTic || needTsc ||
+                          emittedSlm || [_nvDevice hasSharedFallbackChannel];
+    outEntry->flags = needSync ? NVMTL_GPFIFO_FLAG_SYNC : 0u;
     return YES;
 }
 
 - (void)promoteSubmissionLocked:(const NVMTLSubmissionState &)candidate {
-    if (candidate.sequence <= _invalidatedSequence)
+    if (candidate.sequence <= _invalidatedSequence) {
         return;
+    }
     const auto &channel = candidate.usedGraphics ? candidate.graphics : candidate.compute;
     auto &submitted = candidate.usedGraphics ? _channelState.graphics : _channelState.compute;
-    if (!channel.init.matches(_nvDevice.channelInitGeneration) || candidate.sequence <= submitted.submittedSequence)
+    const uint64_t liveResetGen = _nvDevice.channelInitGeneration;
+    if (!channel.init.matches(liveResetGen) || candidate.sequence <= submitted.submittedSequence) {
         return;
+    }
     // A deferred completion cannot restore inherited state that failed while it was in flight.
-    if (channel.init.pending != candidate.sequence && !submitted.init.matches(channel.init.generation))
+    if (channel.init.pending != candidate.sequence && !submitted.init.matches(channel.init.generation)) {
         return;
+    }
     for (auto field :
          {&NVMTLChannelState::init, &NVMTLChannelState::shader, &NVMTLChannelState::tic, &NVMTLChannelState::tsc}) {
-        if ((channel.*field).pending == candidate.sequence)
+        if ((channel.*field).pending == candidate.sequence) {
             submitted.*field = channel.*field;
+        }
+    }
+    submitted.slmGpuVa = channel.slmGpuVa;
+    submitted.slmSizeBytes = channel.slmSizeBytes;
+    submitted.slmBytesPerTpc = channel.slmBytesPerTpc;
+    if (candidate.usedGraphics) {
+        submitted.slmBytesPerWarp = channel.slmBytesPerWarp;
     }
     submitted.submittedSequence = candidate.sequence;
     _channelState.usedGraphics |= candidate.usedGraphics;
+    if (candidate.usedGraphics) {
+        _graphicsReadyResetGen.store(liveResetGen, std::memory_order_release);
+    } else {
+        _computeReadyResetGen.store(liveResetGen, std::memory_order_release);
+    }
 }
 
 - (void)completeSubmission:(const NVMTLSubmissionState &)candidate success:(BOOL)success {
@@ -541,45 +627,69 @@ static bool supportsRejectionCallbacks() {
         auto &channel = candidate.usedGraphics ? _channelState.graphics : _channelState.compute;
         // Only the command that actually emitted a field can confirm it.
         for (auto *field : {&channel.init, &channel.shader, &channel.tic, &channel.tsc}) {
-            if (field->pending == candidate.sequence)
-                field->pending = 0;
+            if (field->pending == candidate.sequence) {
+                field->pending = 0u;
+            }
         }
         return;
     }
-    if (candidate.sequence <= _invalidatedSequence)
+    if (candidate.sequence <= _invalidatedSequence) {
         return;
+    }
     _invalidatedSequence = candidate.sequence;
     _channelState.graphics.invalidateThrough(_invalidatedSequence);
     _channelState.compute.invalidateThrough(_invalidatedSequence);
     _channelState.usedGraphics = _channelState.graphics.init.valid;
+    if (!_channelState.graphics.init.valid) {
+        _graphicsReadyResetGen.store(UINT64_MAX, std::memory_order_release);
+    }
+    if (!_channelState.compute.init.valid) {
+        _computeReadyResetGen.store(UINT64_MAX, std::memory_order_release);
+    }
 }
 
 - (void)forwardPreparedCommandBuffers:(const id<MTLCommandBuffer> _Nonnull *_Nonnull)buffers count:(NSUInteger)count {
-    NSUInteger first = 0;
-    for (NSUInteger i = 0; i < count; ++i) {
-        if (![buffers[i] isKindOfClass:[NVMTLCommandBuffer class]])
+    NSUInteger first = 0u;
+    for (NSUInteger i = 0u; i < count; ++i) {
+        __unsafe_unretained id cb = nvmtlUnwrapProxyUnretained(buffers[i]);
+        if (!cb || (__builtin_expect(object_getClass(cb) != gNVMTLCbClass, 0) &&
+                    ![cb isKindOfClass:[NVMTLCommandBuffer class]])) {
             continue;
-        auto *buffer = static_cast<NVMTLCommandBuffer *>(buffers[i]);
-        if (![buffer hasFenceOperations])
+        }
+        NVMTLCommandBuffer *buffer = static_cast<NVMTLCommandBuffer *>(cb);
+        if (![buffer hasFenceOperations]) {
             continue;
+        }
         // A later wait can depend on another queue consuming this prefix.
-        if (i > first)
-            [super submitCommandBuffers:buffers + first count:i - first];
+        if (i > first) {
+#if defined(__x86_64__)
+            __builtin_ia32_sfence();
+#endif
+            std::atomic_thread_fence(std::memory_order_release);
+            [super submitCommandBuffers:(buffers + first) count:(i - first)];
+        }
         auto &order = [_nvDevice fenceOrder];
         [buffer waitForFenceProducers];
         {
             // A consumer observing publication still has to acquire this lock after native submission.
             std::lock_guard<std::mutex> lock(order.submissions);
             [buffer patchFenceOperations];
+#if defined(__x86_64__)
             __builtin_ia32_sfence();
+#endif
             std::atomic_thread_fence(std::memory_order_release);
-            [super submitCommandBuffers:buffers + i count:1];
+            [super submitCommandBuffers:(buffers + i) count:1u];
         }
         order.forwarded.notify_all();
-        first = i + 1;
+        first = i + 1u;
     }
-    if (first < count)
-        [super submitCommandBuffers:buffers + first count:count - first];
+    if (first < count) {
+#if defined(__x86_64__)
+        __builtin_ia32_sfence();
+#endif
+        std::atomic_thread_fence(std::memory_order_release);
+        [super submitCommandBuffers:(buffers + first) count:(count - first)];
+    }
 }
 
 - (void)submitCommandBuffers:(const id<MTLCommandBuffer> _Nonnull *_Nonnull)commandBuffers count:(NSUInteger)count {
@@ -588,31 +698,44 @@ static bool supportsRejectionCallbacks() {
     {
         // Keep submission order without holding the channel lock across native callbacks.
         std::lock_guard<std::mutex> submit(_submitLock);
-        NSUInteger first = 0;
-        for (NSUInteger i = 0; i < count; ++i) {
-            id<MTLCommandBuffer> cb = commandBuffers[i];
-            if (![cb isKindOfClass:[NVMTLCommandBuffer class]])
+        NSUInteger first = 0u;
+        for (NSUInteger i = 0u; i < count; ++i) {
+            __unsafe_unretained id cb = nvmtlUnwrapProxyUnretained(commandBuffers[i]);
+            if (!cb || (__builtin_expect(object_getClass(cb) != gNVMTLCbClass, 0) &&
+                        ![cb isKindOfClass:[NVMTLCommandBuffer class]])) {
                 continue;
-            auto *buffer = static_cast<NVMTLCommandBuffer *>(cb);
+            }
+            NVMTLCommandBuffer *buffer = static_cast<NVMTLCommandBuffer *>(cb);
+            BOOL ok = NO;
             {
                 std::lock_guard<std::mutex> lock(_queueLock);
-                auto candidate = _channelState;
+                NVMTLSubmissionState candidate = _channelState;
                 candidate.sequence = ++_submissionSequence;
-                if ([buffer prepareForHardwareSubmissionLockedOnQueue:self candidate:candidate])
-                    continue;
+                candidate.updatesChannel = false;
+                ok = [buffer prepareForHardwareSubmissionLockedOnQueue:self candidate:candidate];
             }
-            [buffer rejectSubmission];
-            if (i > first)
-                [self forwardPreparedCommandBuffers:commandBuffers + first count:i - first];
-            first = i + 1;
-            if (tail)
-                tail.nextRejected = buffer;
-            else
-                rejected = buffer;
-            tail = buffer;
+            if (ok) {
+                continue;
+            }
+            if (_canAsyncReject && _rejectionQueue) {
+                [buffer rejectSubmission];
+                if (i > first) {
+                    [self forwardPreparedCommandBuffers:(commandBuffers + first) count:(i - first)];
+                }
+                first = i + 1u;
+                if (tail) {
+                    tail.nextRejected = buffer;
+                } else {
+                    rejected = buffer;
+                }
+                tail = buffer;
+            } else {
+                [buffer rejectSubmission];
+            }
         }
-        if (count > first)
-            [self forwardPreparedCommandBuffers:commandBuffers + first count:count - first];
+        if (count > first) {
+            [self forwardPreparedCommandBuffers:(commandBuffers + first) count:(count - first)];
+        }
     }
 
     while (rejected) {
@@ -625,9 +748,9 @@ static bool supportsRejectionCallbacks() {
                 NSError *error =
                     [NSError errorWithDomain:MTLCommandBufferErrorDomain
                                         code:MTLCommandBufferErrorInternal
-                                    userInfo:@ {NSLocalizedDescriptionKey : @"GPU command preparation failed"}];
-                [buffer didScheduleWithStartTime:0 endTime:0 error:error];
-                [self commandBufferDidComplete:buffer startTime:0 completionTime:0 error:error];
+                                    userInfo:@{NSLocalizedDescriptionKey : @"GPU command preparation failed"}];
+                [buffer didScheduleWithStartTime:0u endTime:0u error:error];
+                [self commandBufferDidComplete:buffer startTime:0u completionTime:0u error:error];
             }
         });
     }
@@ -666,110 +789,8 @@ struct NVMTLTrackedResSlot {
     uint8_t access;
 };
 
-static constexpr uint32_t kNVMTLTrackedResCacheSize = 64u;
-
-enum class NVMTLGenerationPhase : uint8_t { Recording, Preparing, Prepared, Submitted, Rejected, Retired, Failed };
-
-static bool canEncode(NVMTLGenerationPhase phase) {
-    return phase == NVMTLGenerationPhase::Recording || phase == NVMTLGenerationPhase::Preparing;
-}
-
-struct NVMTLZcullState {
-    NVMTLTexture *root;
-    NVMTLBuffer *metadata;
-    NVMTLZcullLayout layout;
-    const NVMTLTextureLayout *depthLayout;
-    uint64_t depthAddress;
-    uint64_t metadataAddress;
-    uint64_t resetGeneration;
-    bool reverse;
-    bool active;
-    bool stored;
-
-    bool backingMatches() const {
-        return root &&
-               root.hwLayout == depthLayout &&
-               root.textureGpuVa == depthAddress &&
-               (!metadata || (metadata.gpuAddress == metadataAddress && metadata.length >= layout.size));
-    }
-};
-
-struct NVMTLRecordedSegment {
-    struct Resource {
-        NVIOAccelResourceInfo info;
-        uint32_t usage;
-    };
-    struct Packet {
-        std::vector<uint8_t> bytes;
-        NVMTLGpuSlabAlloc prologue;
-        bool hasInitSlot = false;
-    };
-    uint32_t slmBytesPerLane;
-    uint32_t crsBytesPerWarp;
-    std::vector<NVMTLPteRequirement> pteRequirements;
-    std::vector<NVAirIcbRenderPrepParams *> templateDemand;
-    std::vector<Resource> resources;
-    std::vector<Packet> packets;
-};
-
-struct NVMTLBoundary {
-    enum class Kind : uint8_t { CommitEncoder, Signal, Wait, TimedWait, Abort, Timestamp };
-    Kind kind;
-    id<MTLEvent> event;
-    uint64_t value;
-    unsigned timeout;
-};
-
-struct NVMTLDeferredSegment {
-    NVMTLRecordedSegment segment;
-    NVMTLBoundary boundary;
-};
-
-struct NVMTLSegmentState : NVMTLRecordedSegment {
-    NVMTLSegmentProvider provider;
-    NVMTLZcullState zcull;
-    void *resourceList;
-    size_t firstPacket;
-    NVMTLTrackedResSlot cache[kNVMTLTrackedResCacheSize];
-
-    bool active() const { return provider != NVMTLSegmentProvider::None; }
-
-    NVMTLRecordedSegment takeRecording() {
-        std::fill_n(cache, kNVMTLTrackedResCacheSize, NVMTLTrackedResSlot {});
-        return std::exchange(static_cast<NVMTLRecordedSegment &>(*this), {});
-    }
-};
-
-struct NVMTLSealedSegment {
-    size_t firstPacket;
-    size_t endPacket;
-    NVMTLSlmAllocation scratch;
-    NVMTLRenderTemplateFrontier frontier;
-    NVMTLGpuSlabAlloc admitted;
-    std::vector<NVAirIcbRenderPrepParams *> templateDemand;
-};
-
-struct NVMTLKernelCursor {
-    uintptr_t start, current, end;
-    bool hasStart;
-};
-
-static bool readCursor(MTLIOAccelCommandBuffer *cb, NVMTLKernelCursor &cursor) {
-    void *start = nullptr, *current = nullptr, *end = nullptr;
-    cursor.hasStart = [cb respondsToSelector:@selector(getCurrentKernelCommandBufferStart:current:end:)];
-    if (cursor.hasStart)
-        [cb getCurrentKernelCommandBufferStart:&start current:&current end:&end];
-    else if ([cb respondsToSelector:@selector(getCurrentKernelCommandBufferPointer:end:)])
-        [cb getCurrentKernelCommandBufferPointer:&current end:&end];
-    else
-        return false;
-    cursor.start = reinterpret_cast<uintptr_t>(start);
-    cursor.current = reinterpret_cast<uintptr_t>(current);
-    cursor.end = reinterpret_cast<uintptr_t>(end);
-    return cursor.current &&
-           cursor.end >= cursor.current &&
-           (!cursor.hasStart || (cursor.start && cursor.start <= cursor.current));
-}
+static constexpr uint32_t kNVMTLTrackedResCacheSize = 256u;
+static std::atomic<uint64_t> gNextBusyCbId {1ull};
 
 struct NVMTLCbRtSnapEntry {
     __strong NVMTLTexture *snap = nil;
@@ -828,191 +849,97 @@ uint64_t nvmtlSubRectBackingKey(NVMTLTexture *root) {
     if (root.subRectBackingGpuVa != 0ull) {
         return (2ull << 62) | (root.subRectBackingGpuVa & ((1ull << 62) - 1ull));
     }
+    if (root.isPooledTexture && root.textureGpuVa != 0ull) {
+        return (3ull << 62) | (root.textureGpuVa & ((1ull << 62) - 1ull));
+    }
     return reinterpret_cast<uintptr_t>((__bridge const void *)root);
 }
 
 static constexpr uint32_t kNVMTLMaxPendingRtKeys = 16u;
 
-struct NVMTLRetirement {
-    uint64_t generation;
-    uint64_t commitSeq;
-    NVMTLDevice *device;
-    NSMutableArray<NVMTLBuffer *> *slabs;
-    NSMutableArray<NVMTLTexture *> *copyStages;
-    NSMutableArray<NVMTLTexture *> *freeExactStages;
-    std::vector<NVMTLCbRtSnapEntry> rtSnapEntries;
-    NSMutableArray *retained;
-    NSMutableArray *sets;
-    std::vector<NVMTLPendingPacket> packets;
-    std::vector<NVMTLFenceOp> fenceOps;
-    std::vector<NVMTLSealedSegment> segments;
-    std::vector<uint32_t> tics, tscs;
-    bool counted;
-
-    void drain() {
-        [retained removeAllObjects];
-        [sets removeAllObjects];
-        [freeExactStages removeAllObjects];
-        rtSnapEntries.clear();
-        packets.clear();
-        fenceOps.clear();
-        segments.clear();
-        if (slabs.count)
-            [device recycleTransientSlabs:slabs];
-        [slabs removeAllObjects];
-        if (copyStages.count)
-            [device recycleCopyStagingTextures:copyStages];
-        [copyStages removeAllObjects];
-        for (uint32_t slot : tics)
-            [device freeTicSlots:slot count:1];
-        for (uint32_t slot : tscs)
-            [device freeTscSlot:slot];
-        if (counted)
-            [device commandBufferDidCompleteWithSeq:commitSeq];
-    }
-};
-
-struct NVMTLResetCompletion {
-    uint64_t generation;
-    dispatch_group_t teardown = dispatch_group_create();
-    bool completed = false;
-};
-
-struct NVMTLScheduledEvent {
-    enum class Kind : uint8_t { Immediate, AtTime, AfterMinimumDuration, Options, Handler };
-    Kind kind;
-    id<MTLDrawable> drawable;
-    CFTimeInterval time;
-    id options;
-    MTLCommandBufferHandler handler;
-};
-
-struct NVMTLCommandGeneration {
-    NVMTLSubmissionState submission {};
-    std::atomic<NVMTLGenerationPhase> phase;
-    uint64_t number;
-    std::shared_ptr<NVMTLResetCompletion> resetCompletion;
-    MTLIOAccelCommandBufferStorage *storage;
-    NVMTLSegmentState segment;
-    std::vector<NVMTLDeferredSegment> deferredSegments;
-    std::vector<NVMTLSealedSegment> sealedSegments;
-    __weak id liveEncoder;
-    BOOL hasEncodedWork;
-    BOOL usedGraphicsEngine;
-    BOOL usedFragmentInterlock;
-    BOOL usedComputeEngine;
-    BOOL hadRenderStorageWrites;
-    BOOL needSysmemRead;
-    BOOL needSysmemWrite;
-    BOOL pbOverflowError;
-    BOOL computePipelineError;
-    NVMTLEncoderKind lastEncoderKind;
-    bool clearOnly;
-    uint32_t nextSegmentGen;
-    uint64_t commitSeq;
-    NVMTLPendingRtKey pendingWrittenRt[kNVMTLMaxPendingRtKeys];
-    uint32_t pendingWrittenRtCount;
-    NVMTLPendingRtKey curRenderWrittenRt[10u];
-    uint32_t curRenderWrittenRtCount;
-    BOOL curRenderHazardUnknown;
-    uint64_t pendingSampledRtKeys[kNVMTLMaxPendingRtKeys];
-    uint32_t pendingSampledRtCount;
-    BOOL pendingRtHazardUnknown;
-    std::vector<NVMTLSubRectPullEntry> pulledSubRectRoots;
-    NSMutableArray<NVMTLTexture *> *copyStagingTexs;
-    NSMutableArray<NVMTLTexture *> *freeExactStagingTexs;
-    std::vector<NVMTLCbRtSnapEntry> rtSnapEntries;
-    uint64_t rtSnapTick;
-#ifdef DEBUG
-    uint32_t zcullClears;
-    uint32_t zcullLoads;
-    uint32_t zcullStores;
-    uint32_t compressedRoots;
-    bool captureTransitions;
-    uint32_t scopedTransitions;
-    uint32_t fullTransitions;
-#endif
-    BOOL resourcesReleased;
-    std::atomic<bool> countedInFlight;
-    NSMutableArray *retainedObjects;
-    NSMutableArray<NVMTLResidencySet *> *cbResidencySets;
-    NSMutableArray<NVMTLBuffer *> *transientSlabs;
-    uint8_t *curSlabCpu;
-    uint64_t curSlabGpu;
-    size_t curSlabCap;
-    size_t curSlabCursor;
-    NVMTLGpuSlabAlloc pushSlab;
-    NVMTLGpuSlabAlloc admittedTemplates;
-    NVMTLGpuSlabAlloc admissionError;
-    NSUInteger admissionSlab;
-    NSUInteger curSlabIndex;
-    std::vector<NVMTLPendingPacket> packets;
-    std::vector<NVMTLFenceOp> fenceOps;
-    bool requiresPteAdmission;
-    std::set<NVMTLTexture *> compressedTextures;
-    std::map<NVMTLFence *, NVMTLFenceUse> fences;
-    bool enqueued;
-    bool fencesPending;
-    NVMTLPushBuf pb;
-    size_t flushedDwords;
-    std::vector<NVMTLGpfifoWireEntry> pendingGpfifo;
-    std::vector<uint32_t> deferredFreeTicSlots;
-    std::vector<uint32_t> deferredFreeTscSlots;
-    NVMTLComputeHazardState computeHazardState;
-    uint64_t blitByteVolume;
-    uintptr_t packetBase;
-    NVMTLCommandBuffer *nextRejected;
-    std::vector<NVMTLScheduledEvent> pendingScheduledEvents;
-    const NVMTLScheduledEvent *replaying;
-    bool reserveNativeCommand;
-    bool collectTimestamp;
-    bool pendingPurge;
-    NSError *failure;
-
-    bool usedNonCopyEngine() const { return usedGraphicsEngine || usedComputeEngine; }
-};
-
 @implementation NVMTLCommandBuffer {
     NVMTLDevice *_nvDevice;
     NVMTLCommandQueue *_nvQueue;
     BOOL _retainedRefs;
-    BOOL _nvSynchronousDebugMode;
+    BOOL _segmentActive;
+    uint32_t _nextSegmentGen;
+    BOOL _hasEncodedWork;
+    BOOL _needEndOfSegmentFlush;
+    BOOL _hadRenderStorageWrites;
+    BOOL _lastComputeWasConcurrent;
+    BOOL _usedNonCopyEngine;
+    BOOL _usedGraphicsEngine;
+    BOOL _usedFragmentInterlock;
+    BOOL _usedComputeEngine;
+    NVMTLPendingRtKey _pendingWrittenRt[kNVMTLMaxPendingRtKeys];
+    uint32_t _pendingWrittenRtCount;
+    NVMTLPendingRtKey _curRenderWrittenRt[10u];
+    uint32_t _curRenderWrittenRtCount;
+    BOOL _curRenderHazardUnknown;
+    uint64_t _pendingSampledRtKeys[kNVMTLMaxPendingRtKeys];
+    uint32_t _pendingSampledRtCount;
+    BOOL _pendingRtHazardUnknown;
+    BOOL _needSysmemRead;
+    BOOL _needSysmemWrite;
+    BOOL _pbOverflowError;
+    BOOL _computePipelineError;
+    NSString *_replayErrorMessage;
+    NVMTLEncoderKind _lastEncoderKind;
     std::mutex _releaseLock;
-    std::optional<NVMTLCommandGeneration> _generation;
-}
-
-- (BOOL)respondsToSelector:(SEL)selector {
-    if (selector == @selector(encodeWaitForEvent:value:timeout:) || selector == @selector(presentDrawable:options:))
-        return [MTLIOAccelCommandBuffer instancesRespondToSelector:selector];
-    return [super respondsToSelector:selector];
-}
-
-- (BOOL)nv_isRecording {
-    return _generation && _generation->phase == NVMTLGenerationPhase::Recording;
-}
-
-- (BOOL)canCreateEncoder {
-    return [self nv_isRecording] && !_generation->pbOverflowError && !_generation->computePipelineError;
-}
-
-- (MTLCommandBufferStatus)status {
-    if (_generation && _generation->phase == NVMTLGenerationPhase::Failed)
-        return MTLCommandBufferStatusError;
-    return [super status];
-}
-
-- (nullable NSError *)error {
-    if (_generation && _generation->phase == NVMTLGenerationPhase::Failed)
-        return [super error] ?: _generation->failure;
-    return [super error];
-}
-
-- (NVMTLCommandBuffer *)nextRejected {
-    return _generation->nextRejected;
-}
-
-- (void)setNextRejected:(NVMTLCommandBuffer *)next {
-    _generation->nextRejected = next;
+    BOOL _resourcesReleased;
+    BOOL _preparedForCommit;
+    std::atomic<bool> _countedInFlight;
+    uint64_t _commitSeq;
+    uint64_t _busyCbId;
+    NSMutableArray *_retainedObjects;
+    NSMutableArray<NVMTLBuffer *> *_gpuBusyBufs;
+    NSMutableArray<NVMTLTexture *> *_gpuBusyTexs;
+    __unsafe_unretained NVMTLBuffer *_inlineWriteBufs[8];
+    uint32_t _inlineWriteBufCount;
+    __unsafe_unretained NVMTLTexture *_inlineWriteTexs[8];
+    uint32_t _inlineWriteTexCount;
+    std::vector<__unsafe_unretained NVMTLBuffer *> _gpuWriteBufPtrs;
+    std::vector<__unsafe_unretained NVMTLTexture *> _gpuWriteTexPtrs;
+    BOOL _gpuBusyRefsRaised;
+    NSMutableArray<NVMTLResidencySet *> *_cbResidencySets;
+    BOOL _trackedResidencySets;
+    NSMutableArray<NVMTLBuffer *> *_transientSlabs;
+    NSMutableArray<NVMTLTexture *> *_copyStagingTexs;
+    NSMutableArray<NVMTLTexture *> *_freeExactStagingTexs;
+    std::vector<NVMTLCbRtSnapEntry> _rtSnapEntries;
+    uint64_t _rtSnapTick;
+    uint8_t *_curSlabCpu;
+    uint64_t _curSlabGpu;
+    size_t _curSlabCap;
+    size_t _curSlabCursor;
+    NVMTLGpuSlabAlloc _pushSlab;
+    std::vector<NVMTLPendingPacket> _packets;
+    NVMTLSubmissionState _submission;
+    BOOL _submissionPrepared;
+    BOOL _submissionRejected;
+    NVMTLCommandBuffer *_nextRejected;
+    NSError *_scheduleError;
+    std::vector<NVMTLFenceOp> _fenceOps;
+    std::map<NVMTLFence *, NVMTLFenceUse> _fences;
+    bool _enqueued;
+    bool _fencesPending;
+    NVMTLPushBuf _pb;
+    size_t _flushedDwords;
+    std::vector<NVMTLGpfifoWireEntry> _pendingGpfifo;
+    std::vector<uint32_t> _deferredFreeTicSlots;
+    std::vector<uint32_t> _deferredFreeTscSlots;
+    uint32_t _reqSlmBytesPerLane;
+    uint32_t _reqCrsBytesPerWarp;
+    NVMTLComputeHazardState _computeHazardState;
+    std::vector<NVMTLSubRectPullEntry> _pulledSubRectRoots;
+    uint64_t _blitByteVolume;
+    void *_segmentResourceList;
+    uint8_t *_packetBase;
+    NVMTLTrackedResSlot _trackedResCache[kNVMTLTrackedResCacheSize];
+    std::mutex _wsDoneMu;
+    std::condition_variable _wsDoneCv;
+    bool _wsGpuDone;
+    BOOL _wsHasEventWait;
 }
 
 - (NVMTLDevice *)nvDevice {
@@ -1021,135 +948,171 @@ struct NVMTLCommandGeneration {
 - (NVMTLCommandQueue *)nvQueue {
     return _nvQueue;
 }
-- (NVMTLPushBuf *)pushBuffer {
-    if (!_generation->pb.base) {
-        [self allocateFreshPushSlabForDwords:0u];
-    }
-    return &_generation->pb;
+- (nullable NVMTLCommandBuffer *)nextRejected {
+    return _nextRejected;
 }
-- (void)markNeedsSysmemWrite {
-    _generation->needSysmemWrite = YES;
+- (void)setNextRejected:(nullable NVMTLCommandBuffer *)next {
+    _nextRejected = next;
 }
-- (void)markComputePipelineError {
-    _generation->computePipelineError = YES;
-}
-- (void)markPushBufferError {
-    _generation->pbOverflowError = YES;
-}
-- (void)markReplayError:(NSString *)message {
-    _generation->pbOverflowError = YES;
-    if (!_generation->failure)
-        _generation->failure = [NSError errorWithDomain:MTLCommandBufferErrorDomain
-                                                   code:MTLCommandBufferErrorInvalidResource
-                                               userInfo:@{NSLocalizedDescriptionKey : message}];
-}
-
 - (void)cancelFenceOperations {
-    if (!_generation->fencesPending)
+    if (!_fencesPending || !_nvDevice) {
         return;
+    }
     auto &order = [_nvDevice fenceOrder];
     {
         std::lock_guard<std::mutex> lock(order.commits);
-        for (const auto &[fence, use] : _generation->fences)
+        for (const auto &[fence, use] : _fences) {
             [fence rejectUse:use];
-        _generation->fencesPending = false;
+        }
+        _fencesPending = false;
     }
     order.forwarded.notify_all();
 }
-
 - (void)rejectSubmission {
-    _generation->pbOverflowError = YES;
-    _generation->phase = NVMTLGenerationPhase::Rejected;
+    _pbOverflowError = YES;
+    _submissionRejected = YES;
     [self cancelFenceOperations];
 }
-
 - (void)registerFenceOperationsFrom:(size_t)first {
-    const auto &ops = _generation->fenceOps;
-    if (first == ops.size() || _generation->pbOverflowError || _generation->computePipelineError)
+    if (first >= _fenceOps.size() || _pbOverflowError || _computePipelineError || !_nvDevice) {
         return;
+    }
     auto &order = [_nvDevice fenceOrder];
     try {
         std::lock_guard<std::mutex> lock(order.commits);
-        _generation->fencesPending = true;
-        for (size_t i = first; i < ops.size(); ++i) {
-            const auto &op = ops[i];
-            auto &use = _generation->fences[op.fence];
-            if (use.update || (use.waitsForPrior && !op.releaseStages))
+        _fencesPending = true;
+        for (size_t i = first; i < _fenceOps.size(); ++i) {
+            const auto &op = _fenceOps[i];
+            auto &use = _fences[op.fence];
+            if (use.update || (use.waitsForPrior && !op.releaseStages)) {
                 continue;
-            if (op.releaseStages)
+            }
+            if (op.releaseStages) {
                 use.update = std::make_shared<NVMTLFenceProducer>();
-            else
+            } else {
                 use.waitsForPrior = true;
+            }
             [op.fence commitUse:use queue:_nvQueue];
         }
     } catch (const std::bad_alloc &) {
         [self cancelFenceOperations];
-        _generation->fences.clear();
-        _generation->pbOverflowError = YES;
+        _fences.clear();
+        _pbOverflowError = YES;
     }
-}
-
-- (void)keepSampler:(id<MTLSamplerState>)sampler {
-    if (_retainedRefs && sampler && _generation->retainedObjects.lastObject != sampler)
-        [_generation->retainedObjects addObject:sampler];
 }
 - (nullable NVMTLFenceOp *)recordFenceOperation:(const NVMTLFenceOp &)op {
-    if (![self canCreateEncoder])
-        return nullptr;
-    if (op.fence.device != _nvDevice) {
-        _generation->pbOverflowError = YES;
+    if (!op.fence || op.fence.device != static_cast<id<MTLDevice>>(_nvDevice)) {
+        _pbOverflowError = YES;
         return nullptr;
     }
-    [self trackResource:op.fence.semBackingBuffer access:op.releaseStages ? kNVMTLResAccessWrite : kNVMTLResAccessRead];
+    [self trackResource:op.fence.semBackingBuffer access:(op.releaseStages ? kNVMTLResAccessWrite : kNVMTLResAccessRead)];
     // The operation owns the semaphore slot through retirement, including on unretained command buffers.
-    if (_generation->pbOverflowError || !appendCommandRecord(_generation->fenceOps, op)) {
-        _generation->pbOverflowError = YES;
+    if (_pbOverflowError || !appendCommandRecord(_fenceOps, op)) {
+        _pbOverflowError = YES;
         return nullptr;
     }
-    if (_generation->enqueued) {
-        [self registerFenceOperationsFrom:_generation->fenceOps.size() - 1];
-        if (_generation->pbOverflowError)
+    if (_enqueued) {
+        [self registerFenceOperationsFrom:(_fenceOps.size() - 1u)];
+        if (_pbOverflowError) {
             return nullptr;
+        }
     }
-    return &_generation->fenceOps.back();
+    return &_fenceOps.back();
 }
-
 - (BOOL)hasFenceOperations {
-    return !_generation->fences.empty();
+    return !_fences.empty() ? YES : NO;
 }
-
 - (void)waitForFenceProducers {
+    if (!_nvDevice || _fences.empty()) {
+        return;
+    }
     auto &order = [_nvDevice fenceOrder];
     std::unique_lock<std::mutex> lock(order.commits);
     order.forwarded.wait(lock, [&] {
-        for (const auto &[fence, use] : _generation->fences) {
-            if (use.waitsForPrior && [fence hasPendingProducerForUse:use queue:_nvQueue])
+        for (const auto &[fence, use] : _fences) {
+            if (use.waitsForPrior && [fence hasPendingProducerForUse:use queue:_nvQueue]) {
                 return false;
+            }
         }
         return true;
     });
 }
-
 - (void)patchFenceOperations {
+    if (!_nvDevice) {
+        return;
+    }
     std::lock_guard<std::mutex> lock([_nvDevice fenceOrder].commits);
-    for (const auto &op : _generation->fenceOps) {
-        auto &use = _generation->fences.find(op.fence)->second;
-        if (op.releaseStages)
+    for (const auto &op : _fenceOps) {
+        auto it = _fences.find(op.fence);
+        if (it == _fences.end()) {
+            continue;
+        }
+        auto &use = it->second;
+        if (op.releaseStages) {
             use.signal = NVMTLFenceState {[op.fence reserveSignal], op.releaseStages};
-        *op.payload = use.signal.value ? use.signal.value : [op.fence waitValueForUse:use queue:_nvQueue];
+        }
+        if (op.payload) {
+            *op.payload = use.signal.value ? use.signal.value : [op.fence waitValueForUse:use queue:_nvQueue];
+        }
     }
-    for (const auto &[fence, use] : _generation->fences)
+    for (const auto &[fence, use] : _fences) {
         [fence publishUse:use];
-    _generation->fencesPending = false;
+    }
+    _fencesPending = false;
 }
-
 - (void)retireFenceSignals {
-    for (const auto &[fence, use] : _generation->fences) {
-        if (use.signal.value)
+    for (const auto &[fence, use] : _fences) {
+        if (use.signal.value) {
             [fence retireSignal:use.signal.value];
+        }
     }
 }
-
+- (BOOL)needSysmemWrite {
+    return _needSysmemWrite;
+}
+- (NVMTLPushBuf *)pushBuffer {
+    if (!_pb.base) {
+        [self allocateFreshPushSlabForDwords:0u];
+    }
+    return &_pb;
+}
+- (void)markNeedsSysmemWrite {
+    _needSysmemWrite = YES;
+}
+- (void)markRenderStorageWrite {
+    _hadRenderStorageWrites = YES;
+}
+- (void)clearPendingRenderStorageWrite {
+    _hadRenderStorageWrites = NO;
+}
+- (BOOL)hasPendingRenderStorageWrite {
+    return _hadRenderStorageWrites;
+}
+- (BOOL)hasAnyResidencySets {
+    return [_nvDevice hasActiveResidencySets] || [_nvQueue hasResidencySets] ||
+           (_cbResidencySets && _cbResidencySets.count > 0u);
+}
+- (void)markComputePipelineError {
+    _computePipelineError = YES;
+}
+- (void)markPushBufferError {
+    _pbOverflowError = YES;
+}
+- (void)markReplayError:(NSString *)message {
+    if (!_replayErrorMessage) {
+        _replayErrorMessage = message ? [message copy] : @"Metal 4 command replay error";
+    }
+}
+- (void)keepSampler:(id<MTLSamplerState>)sampler {
+    if (sampler) {
+        if (!_retainedObjects) {
+            _retainedObjects = [[NSMutableArray alloc] initWithCapacity:16];
+        }
+        if (_retainedObjects.lastObject != sampler) {
+            [_retainedObjects addObject:sampler];
+        }
+    }
+}
 - (void)deferFreeTscSlot:(uint32_t)slot {
     if (slot == 0u) {
         return;
@@ -1157,11 +1120,8 @@ struct NVMTLCommandGeneration {
     NVMTLDevice *immediateDev = nil;
     {
         std::lock_guard<std::mutex> lock(_releaseLock);
-        if (_generation && !_generation->resourcesReleased) {
-            if (!appendCommandRecord(_generation->deferredFreeTscSlots, slot)) {
-                _generation->pbOverflowError = YES;
-                immediateDev = _nvDevice;
-            }
+        if (!_resourcesReleased) {
+            _deferredFreeTscSlots.push_back(slot);
         } else {
             immediateDev = _nvDevice;
         }
@@ -1170,75 +1130,66 @@ struct NVMTLCommandGeneration {
         [immediateDev freeTscSlot:slot];
     }
 }
-- (void)markRenderStorageWrite {
-    _generation->hadRenderStorageWrites = YES;
-}
-- (void)clearPendingRenderStorageWrite {
-    _generation->hadRenderStorageWrites = NO;
-}
-- (BOOL)hasPendingRenderStorageWrite {
-    return _generation->hadRenderStorageWrites;
-}
-- (BOOL)hasAnyResidencySets {
-    return [_nvQueue hasResidencySets] || (_generation->cbResidencySets && _generation->cbResidencySets.count > 0u);
-}
-- (void)markUsedComputeEngine {
-    _generation->usedComputeEngine = YES;
+- (void)markUsedNonCopyEngine {
+    _usedNonCopyEngine = YES;
 }
 - (void)markUsedGraphicsEngine {
-    _generation->usedGraphicsEngine = YES;
+    _usedGraphicsEngine = YES;
+    _usedNonCopyEngine = YES;
 }
-
 - (void)markUsedFragmentInterlock {
-    _generation->usedFragmentInterlock = YES;
+    _usedFragmentInterlock = YES;
+}
+- (void)markUsedComputeEngine {
+    _usedComputeEngine = YES;
+    _usedNonCopyEngine = YES;
 }
 - (void)clearPendingRenderHazardState {
-    _generation->pendingWrittenRtCount = 0u;
-    _generation->pendingSampledRtCount = 0u;
-    _generation->pendingRtHazardUnknown = NO;
+    _pendingWrittenRtCount = 0u;
+    _pendingSampledRtCount = 0u;
+    _pendingRtHazardUnknown = NO;
 }
 - (void)promoteCurrentRenderPassHazards {
-    if (_generation->curRenderHazardUnknown) {
-        _generation->pendingRtHazardUnknown = YES;
-    } else if (_generation->curRenderWrittenRtCount > 0u) {
-        for (uint32_t i = 0u; i < _generation->curRenderWrittenRtCount; ++i) {
-            const NVMTLPendingRtKey &cw = _generation->curRenderWrittenRt[i];
+    if (_curRenderHazardUnknown) {
+        _pendingRtHazardUnknown = YES;
+    } else if (_curRenderWrittenRtCount > 0u) {
+        for (uint32_t i = 0u; i < _curRenderWrittenRtCount; ++i) {
+            const NVMTLPendingRtKey &cw = _curRenderWrittenRt[i];
             bool matched = false;
-            for (uint32_t j = 0u; j < _generation->pendingWrittenRtCount; ++j) {
-                const NVMTLPendingRtKey &pw = _generation->pendingWrittenRt[j];
+            for (uint32_t j = 0u; j < _pendingWrittenRtCount; ++j) {
+                const NVMTLPendingRtKey &pw = _pendingWrittenRt[j];
                 if (pw.key == cw.key) {
                     if (pw.fmt != cw.fmt || pw.level != cw.level || pw.slice != cw.slice) {
-                        _generation->pendingRtHazardUnknown = YES;
+                        _pendingRtHazardUnknown = YES;
                     }
                     matched = true;
                     break;
                 }
             }
             if (!matched) {
-                if (_generation->pendingWrittenRtCount < kNVMTLMaxPendingRtKeys) {
-                    _generation->pendingWrittenRt[_generation->pendingWrittenRtCount++] = cw;
+                if (_pendingWrittenRtCount < kNVMTLMaxPendingRtKeys) {
+                    _pendingWrittenRt[_pendingWrittenRtCount++] = cw;
                 } else {
-                    _generation->pendingRtHazardUnknown = YES;
+                    _pendingRtHazardUnknown = YES;
                 }
             }
         }
     }
-    _generation->curRenderWrittenRtCount = 0u;
-    _generation->curRenderHazardUnknown = NO;
+    _curRenderWrittenRtCount = 0u;
+    _curRenderHazardUnknown = NO;
 }
 - (void)markPendingRenderHazardUnknown {
-    _generation->pendingRtHazardUnknown = YES;
+    _pendingRtHazardUnknown = YES;
 }
 - (BOOL)flushPendingRenderBarrierIfNeeded {
-    if (_generation->pendingWrittenRtCount == 0u && !_generation->pendingRtHazardUnknown &&
-        !_generation->hadRenderStorageWrites) {
+    if (_pendingWrittenRtCount == 0u && !_pendingRtHazardUnknown && !_hadRenderStorageWrites) {
         return NO;
     }
     NVMTLPushBuf *pb = [self ensurePushSpaceDwords:24u];
     if (pb) {
-        nvmtl_emit_render_to_render_barrier(_nvDevice.hwInfo, pb, _generation->hadRenderStorageWrites ? true : false);
+        nvmtl_emit_render_to_render_barrier(_nvDevice.hwInfo, pb, _hadRenderStorageWrites ? true : false);
     }
-    _generation->hadRenderStorageWrites = NO;
+    _hadRenderStorageWrites = NO;
     [self clearPendingRenderHazardState];
     return YES;
 }
@@ -1248,18 +1199,17 @@ struct NVMTLCommandGeneration {
                        checkPrevRender:(BOOL)checkPrevRender {
     BOOL emitted = NO;
     if (checkPrevRender) {
-        BOOL needBarrier =
-            _generation->hadRenderStorageWrites || _generation->pendingRtHazardUnknown || unknown;
+        BOOL needBarrier = _hadRenderStorageWrites || _pendingRtHazardUnknown || unknown;
         for (uint32_t i = 0u; !needBarrier && i < count; ++i) {
             const NVMTLPendingRtKey &cw = keys[i];
-            for (uint32_t j = 0u; j < _generation->pendingSampledRtCount; ++j) {
-                if (_generation->pendingSampledRtKeys[j] == cw.key) {
+            for (uint32_t j = 0u; j < _pendingSampledRtCount; ++j) {
+                if (_pendingSampledRtKeys[j] == cw.key) {
                     needBarrier = YES;
                     break;
                 }
             }
-            for (uint32_t j = 0u; !needBarrier && j < _generation->pendingWrittenRtCount; ++j) {
-                const NVMTLPendingRtKey &pw = _generation->pendingWrittenRt[j];
+            for (uint32_t j = 0u; !needBarrier && j < _pendingWrittenRtCount; ++j) {
+                const NVMTLPendingRtKey &pw = _pendingWrittenRt[j];
                 if (pw.key == cw.key && (pw.fmt != cw.fmt || pw.level != cw.level || pw.slice != cw.slice)) {
                     needBarrier = YES;
                     break;
@@ -1268,19 +1218,18 @@ struct NVMTLCommandGeneration {
         }
         if (needBarrier) {
             NVMTLPushBuf *pb = [self ensurePushSpaceDwords:24u];
-            nvmtl_emit_render_to_render_barrier(
-                _nvDevice.hwInfo, pb, _generation->hadRenderStorageWrites ? true : false);
-            _generation->hadRenderStorageWrites = NO;
+            nvmtl_emit_render_to_render_barrier(_nvDevice.hwInfo, pb, _hadRenderStorageWrites ? true : false);
+            _hadRenderStorageWrites = NO;
             [self clearPendingRenderHazardState];
             emitted = YES;
         }
     }
     const uint32_t n = (keys && count <= 10u) ? count : 0u;
-    _generation->curRenderWrittenRtCount = n;
+    _curRenderWrittenRtCount = n;
     for (uint32_t i = 0u; i < n; ++i) {
-        _generation->curRenderWrittenRt[i] = keys[i];
+        _curRenderWrittenRt[i] = keys[i];
     }
-    _generation->curRenderHazardUnknown = unknown || (count > 10u);
+    _curRenderHazardUnknown = unknown || (count > 10u);
     return emitted;
 }
 - (BOOL)noteAndFlushRenderReadTexture:(nullable id)texture {
@@ -1289,26 +1238,27 @@ struct NVMTLCommandGeneration {
     }
     if (![texture isKindOfClass:[NVMTLTexture class]]) {
         const BOOL flushed = [self flushPendingRenderBarrierIfNeeded];
-        _generation->pendingRtHazardUnknown = YES;
+        _pendingRtHazardUnknown = YES;
         return flushed;
     }
     NVMTLTexture *tex = static_cast<NVMTLTexture *>(texture);
     NVMTLTexture *root = tex.rootTexture;
     const BOOL hasZeroSid = (root.surfaceRef != nullptr && IOSurfaceGetID(root.surfaceRef) == 0u);
-    if (root.parentHeap || root.backingBuffer || hasZeroSid) {
+    const BOOL isUserHeapTex = (root.parentHeap != nil && !root.isPooledTexture);
+    if (isUserHeapTex || root.backingBuffer || hasZeroSid) {
         const BOOL flushed = [self flushPendingRenderBarrierIfNeeded];
-        _generation->pendingRtHazardUnknown = YES;
+        _pendingRtHazardUnknown = YES;
         return flushed;
     }
     const uint64_t key = nvmtlSubRectBackingKey(root);
     if (key == 0ull) {
         const BOOL flushed = [self flushPendingRenderBarrierIfNeeded];
-        _generation->pendingRtHazardUnknown = YES;
+        _pendingRtHazardUnknown = YES;
         return flushed;
     }
-    BOOL needFlush = _generation->pendingRtHazardUnknown || _generation->hadRenderStorageWrites;
-    for (uint32_t i = 0u; !needFlush && i < _generation->pendingWrittenRtCount; ++i) {
-        if (_generation->pendingWrittenRt[i].key == key) {
+    BOOL needFlush = _pendingRtHazardUnknown || _hadRenderStorageWrites;
+    for (uint32_t i = 0u; !needFlush && i < _pendingWrittenRtCount; ++i) {
+        if (_pendingWrittenRt[i].key == key) {
             needFlush = YES;
         }
     }
@@ -1317,20 +1267,26 @@ struct NVMTLCommandGeneration {
         flushed = [self flushPendingRenderBarrierIfNeeded];
     }
     bool found = false;
-    for (uint32_t i = 0u; i < _generation->pendingSampledRtCount; ++i) {
-        if (_generation->pendingSampledRtKeys[i] == key) {
+    for (uint32_t i = 0u; i < _pendingSampledRtCount; ++i) {
+        if (_pendingSampledRtKeys[i] == key) {
             found = true;
             break;
         }
     }
     if (!found) {
-        if (_generation->pendingSampledRtCount < kNVMTLMaxPendingRtKeys) {
-            _generation->pendingSampledRtKeys[_generation->pendingSampledRtCount++] = key;
+        if (_pendingSampledRtCount < kNVMTLMaxPendingRtKeys) {
+            _pendingSampledRtKeys[_pendingSampledRtCount++] = key;
         } else {
-            _generation->pendingRtHazardUnknown = YES;
+            _pendingRtHazardUnknown = YES;
         }
     }
     return flushed;
+}
+- (NVMTLComputeHazardState *)computeHazardState {
+    return &_computeHazardState;
+}
+- (void)resetComputeHazardState {
+    _computeHazardState.resetAll();
 }
 - (BOOL)subRectNeedsPullForRoot:(NVMTLTexture *)root outSeed:(uint32_t *)outSeed {
     if (!root || !root.subRectShadowTex) {
@@ -1342,14 +1298,14 @@ struct NVMTLCommandGeneration {
     }
     const uint64_t bKey = nvmtlSubRectBackingKey(root);
     const void *rPtr = (__bridge const void *)root;
-    for (const NVMTLSubRectPullEntry &e : _generation->pulledSubRectRoots) {
-        if (e.backingKey == bKey && e.rootPtr == rPtr) {
-            if (!root.surfaceRef || e.seed == curSeed) {
-                return NO;
-            }
-            return YES;
+    for (const auto &entry : _pulledSubRectRoots) {
+        if (entry.backingKey == bKey && entry.rootPtr == rPtr) {
+            return (entry.seed != curSeed) ? YES : NO;
         }
     }
+    // Always pull on first use in a command buffer so cross-process or cross-wrapper
+    // GPU writes to the backing IOSurface (which do not increment IOSurfaceGetSeed)
+    // are never shadowed by stale copy-shadow pixels.
     return YES;
 }
 - (void)markSubRectSyncedForRoot:(NVMTLTexture *)root seed:(uint32_t)seed {
@@ -1361,21 +1317,20 @@ struct NVMTLCommandGeneration {
     const uint64_t bKey = nvmtlSubRectBackingKey(root);
     const void *rPtr = (__bridge const void *)root;
     bool updated = false;
-    for (auto it = _generation->pulledSubRectRoots.begin(); it != _generation->pulledSubRectRoots.end();) {
-        if (it->backingKey == bKey) {
-            if (it->rootPtr == rPtr) {
-                it->seed = seed;
-                updated = true;
-                ++it;
-            } else {
-                it = _generation->pulledSubRectRoots.erase(it);
-            }
-        } else {
-            ++it;
+    for (auto it = _pulledSubRectRoots.begin(); it != _pulledSubRectRoots.end();) {
+        if (it->backingKey == bKey && it->rootPtr != rPtr) {
+            // Another wrapper aliasing this IOSurface must re-pull after writes through this wrapper.
+            it = _pulledSubRectRoots.erase(it);
+            continue;
         }
+        if (it->backingKey == bKey && it->rootPtr == rPtr) {
+            it->seed = seed;
+            updated = true;
+        }
+        ++it;
     }
     if (!updated) {
-        _generation->pulledSubRectRoots.push_back({bKey, rPtr, seed});
+        _pulledSubRectRoots.push_back(NVMTLSubRectPullEntry {bKey, rPtr, seed});
     }
 }
 - (void)invalidateSubRectBackingForRoot:(NVMTLTexture *)root {
@@ -1383,55 +1338,537 @@ struct NVMTLCommandGeneration {
         return;
     }
     const uint64_t bKey = nvmtlSubRectBackingKey(root);
-    for (auto it = _generation->pulledSubRectRoots.begin(); it != _generation->pulledSubRectRoots.end();) {
+    for (auto it = _pulledSubRectRoots.begin(); it != _pulledSubRectRoots.end();) {
         if (it->backingKey == bKey) {
-            it = _generation->pulledSubRectRoots.erase(it);
+            it = _pulledSubRectRoots.erase(it);
         } else {
             ++it;
         }
     }
 }
+- (void)addBlitBytes:(uint64_t)bytes {
+    if (UINT64_MAX - _blitByteVolume < bytes) {
+        _blitByteVolume = UINT64_MAX;
+    } else {
+        _blitByteVolume += bytes;
+    }
+}
+
+- (void)useResidencySet:(id<MTLResidencySet>)residencySet API_AVAILABLE(macos(15.0)) {
+    id unwrapped = nvmtlUnwrapProxy(residencySet);
+    if (!unwrapped || ![unwrapped isKindOfClass:[NVMTLResidencySet class]]) {
+        return;
+    }
+    if (!_cbResidencySets) {
+        _cbResidencySets = [[NSMutableArray alloc] initWithCapacity:4];
+    }
+    [_cbResidencySets addObject:static_cast<NVMTLResidencySet *>(unwrapped)];
+}
+
+- (void)useResidencySets:(const id<MTLResidencySet> _Nonnull[_Nonnull])residencySets
+                   count:(NSUInteger)count API_AVAILABLE(macos(15.0)) {
+    if (!residencySets || count == 0u) {
+        return;
+    }
+    if (!_cbResidencySets) {
+        _cbResidencySets = [[NSMutableArray alloc] initWithCapacity:count];
+    }
+    for (NSUInteger i = 0u; i < count; ++i) {
+        id unwrapped = nvmtlUnwrapProxy(residencySets[i]);
+        if (unwrapped && [unwrapped isKindOfClass:[NVMTLResidencySet class]]) {
+            [_cbResidencySets addObject:static_cast<NVMTLResidencySet *>(unwrapped)];
+        }
+    }
+}
+
+- (void)useInternalResidencySet:(id<MTLResidencySet>)residencySet API_AVAILABLE(macos(15.0)) {
+    [self useResidencySet:residencySet];
+}
+- (void)useInternalResidencySets:(const id<MTLResidencySet> _Nonnull[_Nonnull])residencySets
+                           count:(NSUInteger)count API_AVAILABLE(macos(15.0)) {
+    [self useResidencySets:residencySets count:count];
+}
+
+- (NVMTLPushBuf *)ensurePushSpaceDwords:(size_t)needDwords {
+    if (!_pb.base || _pb.overflowed || static_cast<size_t>(_pb.limit - _pb.cur) < needDwords) {
+        [self flushPushBufferToGpfifoWithSync:NO];
+        if (!_pb.base || _pb.overflowed || static_cast<size_t>(_pb.limit - _pb.cur) < needDwords) {
+            [self allocateFreshPushSlabForDwords:needDwords];
+        }
+    }
+    return &_pb;
+}
+
+- (void)allocateFreshPushSlabForDwords:(size_t)needDwords {
+    if (needDwords > kMaxGpfifoChunkDwords) {
+        _pbOverflowError = YES;
+        nvmtl_push_init(&_pb, nullptr, 0u, 0u);
+        return;
+    }
+    // Constants and QMDs can occupy a transient slab before the first push packet.
+    size_t pushBytes = kCmdBufPushBytes;
+    if (_pushSlab.size >= kCmdBufPushBytesMid || needDwords > kCmdBufPushBytesMid / sizeof(uint32_t)) {
+        pushBytes = std::max(kCmdBufPushBytesLarge, needDwords * sizeof(uint32_t));
+    } else if (_pushSlab.size || needDwords > kCmdBufPushBytes / sizeof(uint32_t)) {
+        pushBytes = kCmdBufPushBytesMid;
+    }
+    _pushSlab = [self allocTransientBytes:pushBytes align:256u];
+    _flushedDwords = 0u;
+    if (_pushSlab.valid && _pushSlab.cpuPtr && _pushSlab.gpuVa != 0u) {
+        nvmtl_push_init(
+            &_pb, static_cast<uint32_t *>(_pushSlab.cpuPtr), _pushSlab.size / sizeof(uint32_t), _pushSlab.gpuVa);
+    } else {
+        _pbOverflowError = YES;
+        nvmtl_push_init(&_pb, nullptr, 0u, 0u);
+    }
+}
+
+- (nullable instancetype)initWithQueue:(NVMTLCommandQueue *)queue
+                    retainedReferences:(BOOL)retainedReferences
+                  synchronousDebugMode:(BOOL)synchronousDebugMode {
+    if (!queue) {
+        return nil;
+    }
+    self = [super initWithQueue:queue retainedReferences:retainedReferences synchronousDebugMode:synchronousDebugMode];
+    if (!self) {
+        return nil;
+    }
+
+    _nvQueue = queue;
+    _nvDevice = queue.nvDevice;
+    _retainedRefs = retainedReferences;
+    if (_retainedRefs) {
+        _retainedObjects = [[NSMutableArray alloc] initWithCapacity:32];
+    }
+    _transientSlabs = [[NSMutableArray alloc] initWithCapacity:4];
+    _curSlabCpu = nullptr;
+    _curSlabGpu = 0u;
+    _curSlabCap = 0u;
+    _curSlabCursor = 0u;
+    _reqSlmBytesPerLane = 0u;
+    _reqCrsBytesPerWarp = 0u;
+    _resourcesReleased = NO;
+    _preparedForCommit = NO;
+    _busyCbId = gNextBusyCbId.fetch_add(1ull, std::memory_order_relaxed);
+    _gpuBusyBufs = nil;
+    _gpuBusyTexs = nil;
+    _inlineWriteBufCount = 0u;
+    _inlineWriteTexCount = 0u;
+    _gpuWriteBufPtrs.clear();
+    _gpuWriteTexPtrs.clear();
+    _gpuBusyRefsRaised = NO;
+    _countedInFlight.store(false, std::memory_order_relaxed);
+    _usedNonCopyEngine = NO;
+    _usedGraphicsEngine = NO;
+    _usedFragmentInterlock = NO;
+    _usedComputeEngine = NO;
+    _pendingWrittenRtCount = 0u;
+    _curRenderWrittenRtCount = 0u;
+    _curRenderHazardUnknown = NO;
+    _pendingSampledRtCount = 0u;
+    _pendingRtHazardUnknown = NO;
+    _needEndOfSegmentFlush = NO;
+    _hadRenderStorageWrites = NO;
+    _lastComputeWasConcurrent = NO;
+    _trackedResidencySets = NO;
+    _needSysmemRead = NO;
+    _needSysmemWrite = NO;
+    _pbOverflowError = NO;
+    _computePipelineError = NO;
+    _replayErrorMessage = nil;
+    _submission = NVMTLSubmissionState {};
+    _submissionPrepared = NO;
+    _submissionRejected = NO;
+    _nextRejected = nil;
+    _scheduleError = nil;
+    _enqueued = false;
+    _fencesPending = false;
+    _blitByteVolume = 0u;
+    _segmentGen = 0u;
+    _nextSegmentGen = 0u;
+    memset(_trackedResCache, 0, sizeof(_trackedResCache));
+    _wsGpuDone = false;
+    _wsHasEventWait = NO;
+
+    return self;
+}
+
+- (void)recordGpuBusyBuffer:(nullable NVMTLBuffer *)buf isWrite:(BOOL)isWrite {
+    if (!buf) {
+        return;
+    }
+    if (buf->_lastBusyCbId.load(std::memory_order_relaxed) != _busyCbId &&
+        buf->_lastBusyCbId.exchange(_busyCbId, std::memory_order_relaxed) != _busyCbId) {
+        if (!_gpuBusyBufs) {
+            _gpuBusyBufs = [[NSMutableArray alloc] initWithCapacity:16];
+        }
+        [_gpuBusyBufs addObject:buf];
+    }
+    if (isWrite &&
+        buf->_lastWriteCbId.load(std::memory_order_relaxed) != _busyCbId &&
+        buf->_lastWriteCbId.exchange(_busyCbId, std::memory_order_relaxed) != _busyCbId) {
+        if (_inlineWriteBufCount < 8u) {
+            _inlineWriteBufs[_inlineWriteBufCount++] = buf;
+        } else {
+            _gpuWriteBufPtrs.push_back(buf);
+        }
+    }
+}
+
+- (void)recordGpuBusyTextureRoot:(nullable NVMTLTexture *)root isWrite:(BOOL)isWrite {
+    if (!root) {
+        return;
+    }
+    if (root->_lastBusyCbId.load(std::memory_order_relaxed) != _busyCbId &&
+        root->_lastBusyCbId.exchange(_busyCbId, std::memory_order_relaxed) != _busyCbId) {
+        if (!_gpuBusyTexs) {
+            _gpuBusyTexs = [[NSMutableArray alloc] initWithCapacity:8];
+        }
+        [_gpuBusyTexs addObject:root];
+    }
+    if (isWrite &&
+        root->_lastWriteCbId.load(std::memory_order_relaxed) != _busyCbId &&
+        root->_lastWriteCbId.exchange(_busyCbId, std::memory_order_relaxed) != _busyCbId) {
+        if (_inlineWriteTexCount < 8u) {
+            _inlineWriteTexs[_inlineWriteTexCount++] = root;
+        } else {
+            _gpuWriteTexPtrs.push_back(root);
+        }
+    }
+}
+
+- (void)raiseInFlightGpuRefs {
+    std::lock_guard<std::mutex> lock(_releaseLock);
+    if (_resourcesReleased || _gpuBusyRefsRaised ||
+        (_gpuBusyBufs.count == 0u && _gpuBusyTexs.count == 0u &&
+         _inlineWriteBufCount == 0u && _inlineWriteTexCount == 0u &&
+         _gpuWriteBufPtrs.empty() && _gpuWriteTexPtrs.empty())) {
+        return;
+    }
+    _gpuBusyRefsRaised = YES;
+    for (NVMTLBuffer *buf in _gpuBusyBufs) {
+        buf->_inFlightGpuRefs.fetch_add(1, std::memory_order_acq_rel);
+    }
+    for (NVMTLTexture *tex in _gpuBusyTexs) {
+        tex->_inFlightGpuRefs.fetch_add(1, std::memory_order_acq_rel);
+        if (tex.surfaceRef) {
+            nvmtlSurfaceGpuRefAdd(IOSurfaceGetID(tex.surfaceRef));
+        }
+    }
+    for (uint32_t i = 0u; i < _inlineWriteBufCount; ++i) {
+        _inlineWriteBufs[i]->_inFlightWriteRefs.fetch_add(1, std::memory_order_acq_rel);
+    }
+    for (NVMTLBuffer *buf : _gpuWriteBufPtrs) {
+        buf->_inFlightWriteRefs.fetch_add(1, std::memory_order_acq_rel);
+    }
+    for (uint32_t i = 0u; i < _inlineWriteTexCount; ++i) {
+        NVMTLTexture *tex = _inlineWriteTexs[i];
+        tex->_inFlightWriteRefs.fetch_add(1, std::memory_order_acq_rel);
+        if (tex.surfaceRef) {
+            nvmtlSurfaceWriteRefAdd(IOSurfaceGetID(tex.surfaceRef));
+        }
+    }
+    for (NVMTLTexture *tex : _gpuWriteTexPtrs) {
+        tex->_inFlightWriteRefs.fetch_add(1, std::memory_order_acq_rel);
+        if (tex.surfaceRef) {
+            nvmtlSurfaceWriteRefAdd(IOSurfaceGetID(tex.surfaceRef));
+        }
+    }
+}
+
+- (void)releaseTransientAndRetainedResources {
+    NSMutableArray<NVMTLBuffer *> *slabs = nil;
+    NSMutableArray<NVMTLTexture *> *copyStages = nil;
+    NSMutableArray<NVMTLTexture *> *freeExactStages = nil;
+    std::vector<NVMTLCbRtSnapEntry> rtSnapEntries;
+    std::vector<NVMTLPendingPacket> packets;
+    std::vector<NVMTLFenceOp> fenceOps;
+    std::map<NVMTLFence *, NVMTLFenceUse> fences;
+    std::vector<uint32_t> tics;
+    std::vector<uint32_t> tscs;
+    NSMutableArray *retained = nil;
+    NSMutableArray<NVMTLBuffer *> *busyBufs = nil;
+    NSMutableArray<NVMTLTexture *> *busyTexs = nil;
+    __unsafe_unretained NVMTLBuffer *inlineWriteBufs[8];
+    uint32_t inlineWriteBufCount = 0u;
+    __unsafe_unretained NVMTLTexture *inlineWriteTexs[8];
+    uint32_t inlineWriteTexCount = 0u;
+    std::vector<__unsafe_unretained NVMTLBuffer *> writeBufPtrs;
+    std::vector<__unsafe_unretained NVMTLTexture *> writeTexPtrs;
+    bool releaseBusyRefs = false;
+    NSMutableArray *resSets = nil;
+    NVMTLDevice *dev = nil;
+    {
+        std::lock_guard<std::mutex> lock(_releaseLock);
+        if (_resourcesReleased) {
+            return;
+        }
+        _resourcesReleased = YES;
+        [self cancelFenceOperations];
+        dev = _nvDevice;
+        slabs = _transientSlabs;
+        _transientSlabs = nil;
+        copyStages = _copyStagingTexs;
+        _copyStagingTexs = nil;
+        freeExactStages = _freeExactStagingTexs;
+        _freeExactStagingTexs = nil;
+        rtSnapEntries.swap(_rtSnapEntries);
+        tics.swap(_deferredFreeTicSlots);
+        tscs.swap(_deferredFreeTscSlots);
+        retained = _retainedObjects;
+        _retainedObjects = nil;
+        busyBufs = _gpuBusyBufs;
+        _gpuBusyBufs = nil;
+        busyTexs = _gpuBusyTexs;
+        _gpuBusyTexs = nil;
+        inlineWriteBufCount = _inlineWriteBufCount;
+        for (uint32_t i = 0u; i < inlineWriteBufCount; ++i) {
+            inlineWriteBufs[i] = _inlineWriteBufs[i];
+        }
+        _inlineWriteBufCount = 0u;
+        inlineWriteTexCount = _inlineWriteTexCount;
+        for (uint32_t i = 0u; i < inlineWriteTexCount; ++i) {
+            inlineWriteTexs[i] = _inlineWriteTexs[i];
+        }
+        _inlineWriteTexCount = 0u;
+        writeBufPtrs.swap(_gpuWriteBufPtrs);
+        writeTexPtrs.swap(_gpuWriteTexPtrs);
+        releaseBusyRefs = _gpuBusyRefsRaised ? true : false;
+        _gpuBusyRefsRaised = NO;
+        resSets = _cbResidencySets;
+        _cbResidencySets = nil;
+        _pendingGpfifo.clear();
+        _pulledSubRectRoots.clear();
+        packets.swap(_packets);
+        fenceOps.swap(_fenceOps);
+        fences.swap(_fences);
+        _curSlabCpu = nullptr;
+        _curSlabGpu = 0u;
+        _curSlabCap = 0u;
+        _curSlabCursor = 0u;
+        _segmentGen = 0u;
+        memset(_trackedResCache, 0, sizeof(_trackedResCache));
+    }
+    if (releaseBusyRefs) {
+        for (NVMTLBuffer *buf in busyBufs) {
+            buf->_inFlightGpuRefs.fetch_sub(1, std::memory_order_acq_rel);
+        }
+        for (NVMTLTexture *tex in busyTexs) {
+            tex->_inFlightGpuRefs.fetch_sub(1, std::memory_order_acq_rel);
+            if (tex.surfaceRef) {
+                nvmtlSurfaceGpuRefSub(IOSurfaceGetID(tex.surfaceRef));
+            }
+        }
+        for (uint32_t i = 0u; i < inlineWriteBufCount; ++i) {
+            inlineWriteBufs[i]->_inFlightWriteRefs.fetch_sub(1, std::memory_order_acq_rel);
+        }
+        for (NVMTLBuffer *buf : writeBufPtrs) {
+            buf->_inFlightWriteRefs.fetch_sub(1, std::memory_order_acq_rel);
+        }
+        for (uint32_t i = 0u; i < inlineWriteTexCount; ++i) {
+            NVMTLTexture *tex = inlineWriteTexs[i];
+            tex->_inFlightWriteRefs.fetch_sub(1, std::memory_order_acq_rel);
+            if (tex.surfaceRef) {
+                nvmtlSurfaceWriteRefSub(IOSurfaceGetID(tex.surfaceRef));
+            }
+        }
+        for (NVMTLTexture *tex : writeTexPtrs) {
+            tex->_inFlightWriteRefs.fetch_sub(1, std::memory_order_acq_rel);
+            if (tex.surfaceRef) {
+                nvmtlSurfaceWriteRefSub(IOSurfaceGetID(tex.surfaceRef));
+            }
+        }
+        nvmtlNotifyGpuCompletionWaiters();
+    }
+    writeBufPtrs.clear();
+    writeTexPtrs.clear();
+    [busyBufs removeAllObjects];
+    busyBufs = nil;
+    [busyTexs removeAllObjects];
+    busyTexs = nil;
+    // Drain collections explicitly outside _releaseLock so tracked GPU resources are freed immediately
+    // even if a container is retained by an outer autoreleasepool.
+    [retained removeAllObjects];
+    retained = nil;
+    [resSets removeAllObjects];
+    resSets = nil;
+    [freeExactStages removeAllObjects];
+    freeExactStages = nil;
+    rtSnapEntries.clear();
+    if (dev) {
+        if (slabs.count > 0u) {
+            [dev recycleTransientSlabs:slabs];
+        }
+        if (copyStages.count > 0u) {
+            [dev recycleCopyStagingTextures:copyStages];
+        }
+        for (uint32_t slot : tics) {
+            [dev freeTicSlot:slot];
+        }
+        for (uint32_t slot : tscs) {
+            [dev freeTscSlot:slot];
+        }
+        if (_countedInFlight.exchange(false, std::memory_order_acq_rel)) {
+            const uint64_t seq = _commitSeq;
+            _commitSeq = 0u;
+            [dev commandBufferDidCompleteWithSeq:seq];
+        }
+    }
+    [slabs removeAllObjects];
+    slabs = nil;
+    [copyStages removeAllObjects];
+    copyStages = nil;
+}
+
+- (nullable NVMTLTexture *)acquireCopyStagingTextureForSource:(NVMTLTexture *)srcTex
+                                                        width:(uint32_t)width
+                                                       height:(uint32_t)height {
+    if (!_nvDevice || !srcTex || !srcTex.hwLayout || width == 0u || height == 0u) {
+        return nil;
+    }
+    const NVMTLTextureLayout *lay = srcTex.hwLayout;
+    const MTLPixelFormat fmt = srcTex.pixelFormat;
+    const uint32_t effH = (lay->dim == NVMTL_TEX_DIM_1D) ? 1u : height;
+    const uint32_t sc = (lay->sample_count > 1u) ? lay->sample_count : 1u;
+    const MTLTextureType ttype =
+        (lay->dim == NVMTL_TEX_DIM_1D) ? MTLTextureType1D : ((sc > 1u) ? MTLTextureType2DMultisample : MTLTextureType2D);
+
+    // All Copy Engine ops inside a single command buffer are serialized with copy barriers,
+    // so reuse an already-owned staging texture of matching format/type and sufficient size.
+    const uint64_t maxW = static_cast<uint64_t>(width) * 2ull;
+    const uint64_t maxH = static_cast<uint64_t>(effH) * 2ull;
+    for (NVMTLTexture *cand in _copyStagingTexs) {
+        if (cand.pixelFormat == fmt && cand.sampleCount == sc && cand.textureType == ttype &&
+            cand.width >= width && cand.height >= effH && cand.width <= maxW && cand.height <= maxH) {
+            [self flushPendingRenderBarrierIfNeeded];
+            return cand;
+        }
+    }
+
+    NVMTLTexture *tex = [_nvDevice acquireCopyStagingTextureWithFormat:fmt
+                                                                 width:width
+                                                                height:effH
+                                                           sampleCount:sc
+                                                           textureType:ttype
+                                                      needRenderTarget:NO];
+    if (!tex) {
+        // Bucket 2D staging dimensions to 64px multiples so smooth window resize hits the pool.
+        const uint32_t allocW = (ttype == MTLTextureType2D) ? ((width + 63u) & ~63u) : width;
+        const uint32_t allocH = (ttype == MTLTextureType2D) ? ((effH + 63u) & ~63u) : effH;
+        MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
+        desc.pixelFormat = fmt;
+        desc.width = allocW;
+        desc.height = allocH;
+        desc.depth = 1u;
+        desc.mipmapLevelCount = 1u;
+        desc.arrayLength = 1u;
+        desc.sampleCount = sc;
+        desc.textureType = ttype;
+        desc.storageMode = MTLStorageModePrivate;
+        // PixelFormatView guarantees uncompressed block-linear VRAM so Copy Engine never touches CBC metadata.
+        desc.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+        id<MTLTexture> raw = [_nvDevice newTextureWithDescriptor:desc];
+        if (!raw || ![raw isKindOfClass:[NVMTLTexture class]]) {
+            return nil;
+        }
+        tex = static_cast<NVMTLTexture *>(raw);
+    }
+    if (!_copyStagingTexs) {
+        _copyStagingTexs = [[NSMutableArray alloc] initWithCapacity:2];
+    }
+    [_copyStagingTexs addObject:tex];
+    [self trackResource:tex access:kNVMTLResAccessReadWrite];
+    return tex;
+}
+
+- (nullable NVMTLTexture *)acquireRenderCopyStagingTextureWithFormat:(MTLPixelFormat)format
+                                                               width:(uint32_t)width
+                                                              height:(uint32_t)height
+                                                           excluding:(nullable NVMTLTexture *)excluded {
+    if (!_nvDevice || width == 0u || height == 0u) {
+        return nil;
+    }
+    const uint64_t maxW = static_cast<uint64_t>(width) * 2ull;
+    const uint64_t maxH = static_cast<uint64_t>(height) * 2ull;
+    for (NVMTLTexture *cand in _copyStagingTexs) {
+        if (cand != excluded && cand.pixelFormat == format && cand.sampleCount == 1u &&
+            cand.textureType == MTLTextureType2D && cand.mipmapLevelCount == 1u && !cand.isCompressedVram &&
+            (cand.usage & MTLTextureUsageRenderTarget) != 0u &&
+            cand.width >= width && cand.height >= height && cand.width <= maxW && cand.height <= maxH) {
+            [self flushPendingRenderBarrierIfNeeded];
+            return cand;
+        }
+    }
+    NVMTLTexture *tex = [_nvDevice acquireCopyStagingTextureWithFormat:format
+                                                                 width:width
+                                                                height:height
+                                                           sampleCount:1u
+                                                           textureType:MTLTextureType2D
+                                                      needRenderTarget:YES];
+    if (!tex) {
+        const uint32_t allocW = (width + 63u) & ~63u;
+        const uint32_t allocH = (height + 63u) & ~63u;
+        MTLTextureDescriptor *desc =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:allocW height:allocH mipmapped:NO];
+        desc.storageMode = MTLStorageModePrivate;
+        // PixelFormatView guarantees canUseCompressedVramTexture() returns NO (uncompressed block-linear VRAM).
+        desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+        id<MTLTexture> raw = [_nvDevice newTextureWithDescriptor:desc];
+        if (!raw || ![raw isKindOfClass:[NVMTLTexture class]]) {
+            return nil;
+        }
+        tex = static_cast<NVMTLTexture *>(raw);
+    }
+    if (!_copyStagingTexs) {
+        _copyStagingTexs = [[NSMutableArray alloc] initWithCapacity:2];
+    }
+    [_copyStagingTexs addObject:tex];
+    [self trackResource:tex access:kNVMTLResAccessReadWrite];
+    return tex;
+}
+
 - (nullable NVMTLTexture *)acquireExactCopyStagingTextureForSource:(NVMTLTexture *)srcTex
                                                              width:(uint32_t)width
                                                             height:(uint32_t)height
                                                          mipLevels:(uint32_t)mipLevels
                                                   needStorageWrite:(BOOL)needStorageWrite {
-    if (!srcTex || !_nvDevice || width == 0u || height == 0u) {
-        return nil;
-    }
-    const NVMTLTextureLayout *lay = srcTex.hwLayout;
-    if (!lay) {
+    if (!_nvDevice || !srcTex || !srcTex.hwLayout || width == 0u || height == 0u) {
         return nil;
     }
     if (mipLevels == 0u) {
         mipLevels = 1u;
     }
+    const NVMTLTextureLayout *lay = srcTex.hwLayout;
     const MTLPixelFormat fmt = srcTex.pixelFormat;
     const uint32_t effH = (lay->dim == NVMTL_TEX_DIM_1D) ? 1u : height;
     const MTLTextureType ttype = (lay->dim == NVMTL_TEX_DIM_1D) ? MTLTextureType1D : MTLTextureType2D;
 
-    if (_generation->freeExactStagingTexs) {
-        for (NSUInteger i = _generation->freeExactStagingTexs.count; i > 0u; --i) {
-            NVMTLTexture *cand = _generation->freeExactStagingTexs[i - 1u];
+    // Reuse an exact-dimensions snapshot already owned by this command buffer whose prior
+    // render encoder has finished (endEncoding). Sequential encoders share the same channel and
+    // emit nvmtl_emit_barrier before overwriting the snapshot, while keeping active MRT slots distinct.
+    if (_freeExactStagingTexs) {
+        for (NSUInteger i = _freeExactStagingTexs.count; i > 0u; --i) {
+            NVMTLTexture *cand = _freeExactStagingTexs[i - 1u];
             if (cand.pixelFormat == fmt && cand.sampleCount == 1u && cand.textureType == ttype &&
                 cand.width == width && cand.height == effH && cand.mipmapLevelCount == mipLevels &&
                 (!needStorageWrite || (cand.usage & MTLTextureUsageShaderWrite) != 0u)) {
                 [self flushPendingRenderBarrierIfNeeded];
-                [_generation->freeExactStagingTexs removeObjectAtIndex:i - 1u];
+                [_freeExactStagingTexs removeObjectAtIndex:i - 1u];
                 [self trackResource:cand access:kNVMTLResAccessReadWrite];
                 return cand;
             }
         }
     }
 
-    for (size_t i = _generation->rtSnapEntries.size(); i > 0u; --i) {
-        const NVMTLCbRtSnapEntry &e = _generation->rtSnapEntries[i - 1u];
+    // Reclaim an invalidated (fullDirty) idle cached snapshot of identical shape before pooling/allocating.
+    for (size_t i = _rtSnapEntries.size(); i > 0u; --i) {
+        const NVMTLCbRtSnapEntry &e = _rtSnapEntries[i - 1u];
         if (!e.inUse && e.fullDirty && e.snap && e.snap.pixelFormat == fmt && e.snap.sampleCount == 1u &&
             e.snap.textureType == ttype && e.snapW == width && e.snapH == effH && e.mips == mipLevels &&
             (!needStorageWrite || (e.snap.usage & MTLTextureUsageShaderWrite) != 0u)) {
             [self flushPendingRenderBarrierIfNeeded];
             NVMTLTexture *cand = e.snap;
-            _generation->rtSnapEntries.erase(_generation->rtSnapEntries.begin() + static_cast<ptrdiff_t>(i - 1u));
+            _rtSnapEntries.erase(_rtSnapEntries.begin() + static_cast<ptrdiff_t>(i - 1u));
             [self trackResource:cand access:kNVMTLResAccessReadWrite];
             return cand;
         }
@@ -1440,12 +1877,12 @@ struct NVMTLCommandGeneration {
     NVMTLTexture *tex = [_nvDevice acquireExactCopyStagingTextureWithFormat:fmt
                                                                       width:width
                                                                      height:effH
-                                                                  mipLevels:mipLevels
+                                                                sampleCount:1u
                                                                 textureType:ttype
+                                                                  mipLevels:mipLevels
                                                            needStorageWrite:needStorageWrite];
     if (!tex) {
         MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
-        desc.textureType = ttype;
         desc.pixelFormat = fmt;
         desc.width = width;
         desc.height = effH;
@@ -1453,36 +1890,40 @@ struct NVMTLCommandGeneration {
         desc.mipmapLevelCount = mipLevels;
         desc.arrayLength = 1u;
         desc.sampleCount = 1u;
+        desc.textureType = ttype;
         desc.storageMode = MTLStorageModePrivate;
-        desc.allowGPUOptimizedContents = NO;
         desc.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView |
                      (needStorageWrite ? MTLTextureUsageShaderWrite : 0u);
-        tex = [NVMTLTexture newTextureWithDevice:_nvDevice descriptor:desc];
-        if (!tex) {
+        id<MTLTexture> raw = [_nvDevice newTextureWithDescriptor:desc];
+        if (!raw || ![raw isKindOfClass:[NVMTLTexture class]]) {
             return nil;
         }
+        tex = static_cast<NVMTLTexture *>(raw);
     }
-    if (!_generation->copyStagingTexs) {
-        _generation->copyStagingTexs = [[NSMutableArray alloc] initWithCapacity:4];
+    if (!_copyStagingTexs) {
+        _copyStagingTexs = [[NSMutableArray alloc] initWithCapacity:4];
     }
-    [_generation->copyStagingTexs addObject:tex];
+    [_copyStagingTexs addObject:tex];
     [self trackResource:tex access:kNVMTLResAccessReadWrite];
     return tex;
 }
+
 - (void)releaseExactCopyStagingTexture:(nullable NVMTLTexture *)tex {
     if (!tex) {
         return;
     }
-    if (!_generation->freeExactStagingTexs) {
-        _generation->freeExactStagingTexs = [[NSMutableArray alloc] initWithCapacity:4];
-    } else if ([_generation->freeExactStagingTexs indexOfObjectIdenticalTo:tex] != NSNotFound) {
+    if (!_freeExactStagingTexs) {
+        _freeExactStagingTexs = [[NSMutableArray alloc] initWithCapacity:4];
+    } else if ([_freeExactStagingTexs indexOfObjectIdenticalTo:tex] != NSNotFound) {
         return;
     }
-    [_generation->freeExactStagingTexs addObject:tex];
+    [_freeExactStagingTexs addObject:tex];
 }
+
 - (BOOL)hasCachedRtSnapshots {
-    return !_generation->rtSnapEntries.empty() ? YES : NO;
+    return !_rtSnapEntries.empty() ? YES : NO;
 }
+
 - (nullable NVMTLTexture *)checkoutCachedRtSnapshotForEffective:(NVMTLTexture *)eff
                                                           level:(uint32_t)lvl
                                                           slice:(uint32_t)slice
@@ -1494,18 +1935,18 @@ struct NVMTLCommandGeneration {
                                                    outFullDirty:(bool *)outFullDirty
                                                   outDirtyRects:(NVMTLRtSnapRect *)outRects
                                                   outDirtyCount:(uint32_t *)outCount {
-    if (!eff || eff.textureGpuVa == 0ull || _generation->rtSnapEntries.empty()) {
+    if (!eff || eff.textureGpuVa == 0ull || _rtSnapEntries.empty()) {
         return nil;
     }
     const uint64_t effVa = eff.textureGpuVa;
     const uint32_t fmt = static_cast<uint32_t>(eff.pixelFormat);
-    for (NVMTLCbRtSnapEntry &e : _generation->rtSnapEntries) {
+    for (NVMTLCbRtSnapEntry &e : _rtSnapEntries) {
         if (!e.inUse && e.snap && e.effVa == effVa && e.lvl == lvl && e.slice == slice &&
             e.rtW == w && e.rtH == h && e.snapW == w && e.snapH == h &&
             e.mips == mips && e.pixelFormat == fmt &&
             (!needStorageWrite || (e.snap.usage & MTLTextureUsageShaderWrite) != 0u)) {
             e.inUse = true;
-            e.lastUseTick = ++_generation->rtSnapTick;
+            e.lastUseTick = ++_rtSnapTick;
             if (outHasFullBase) *outHasFullBase = e.hasFullBase;
             if (outFullDirty) *outFullDirty = e.fullDirty;
             if (outRects && outCount) {
@@ -1521,6 +1962,7 @@ struct NVMTLCommandGeneration {
     }
     return nil;
 }
+
 - (void)returnCachedRtSnapshot:(NVMTLTexture *)snap
                   forEffective:(NVMTLTexture *)eff
                         attach:(nullable NVMTLTexture *)att
@@ -1541,7 +1983,7 @@ struct NVMTLCommandGeneration {
     static constexpr uint64_t kMaxCachedSnapBytes = 48ull * 1024ull * 1024ull;
     const uint32_t safeCount = (rects && !fullDirty) ? std::min<uint32_t>(count, kNVMTLRtSnapMaxRects) : 0u;
     if (wroteAny && (eff || att)) {
-        for (NVMTLCbRtSnapEntry &o : _generation->rtSnapEntries) {
+        for (NVMTLCbRtSnapEntry &o : _rtSnapEntries) {
             if (o.snap == snap) {
                 continue;
             }
@@ -1551,10 +1993,10 @@ struct NVMTLCommandGeneration {
             }
         }
     }
-    for (NVMTLCbRtSnapEntry &e : _generation->rtSnapEntries) {
+    for (NVMTLCbRtSnapEntry &e : _rtSnapEntries) {
         if (e.snap == snap) {
             e.inUse = false;
-            e.lastUseTick = ++_generation->rtSnapTick;
+            e.lastUseTick = ++_rtSnapTick;
             e.hasFullBase = hasFullBase ? true : false;
             e.fullDirty = (!hasFullBase || fullDirty) ? true : false;
             e.dirtyCount = e.fullDirty ? 0u : safeCount;
@@ -1572,28 +2014,28 @@ struct NVMTLCommandGeneration {
         return;
     }
     const uint32_t fmt = static_cast<uint32_t>(eff.pixelFormat);
-    for (size_t i = _generation->rtSnapEntries.size(); i > 0u; --i) {
-        const NVMTLCbRtSnapEntry &e = _generation->rtSnapEntries[i - 1u];
+    for (size_t i = _rtSnapEntries.size(); i > 0u; --i) {
+        const NVMTLCbRtSnapEntry &e = _rtSnapEntries[i - 1u];
         if (!e.inUse && e.effVa == effVa && e.lvl == lvl && e.slice == slice &&
             e.snapW == rtW && e.snapH == rtH && e.mips == mips && e.pixelFormat == fmt) {
             NVMTLTexture *oldSnap = e.snap;
-            _generation->rtSnapEntries.erase(_generation->rtSnapEntries.begin() + static_cast<ptrdiff_t>(i - 1u));
+            _rtSnapEntries.erase(_rtSnapEntries.begin() + static_cast<ptrdiff_t>(i - 1u));
             [self releaseExactCopyStagingTexture:oldSnap];
         }
     }
     auto totalBytes = [&]() -> uint64_t {
         uint64_t s = 0ull;
-        for (const NVMTLCbRtSnapEntry &e : _generation->rtSnapEntries) {
+        for (const NVMTLCbRtSnapEntry &e : _rtSnapEntries) {
             s += e.sizeBytes;
         }
         return s;
     };
-    while (_generation->rtSnapEntries.size() >= kMaxCachedSnaps || totalBytes() + snapBytes > kMaxCachedSnapBytes) {
+    while (_rtSnapEntries.size() >= kMaxCachedSnaps || totalBytes() + snapBytes > kMaxCachedSnapBytes) {
         size_t victim = SIZE_MAX;
         uint64_t oldest = UINT64_MAX;
-        for (size_t i = 0u; i < _generation->rtSnapEntries.size(); ++i) {
-            if (!_generation->rtSnapEntries[i].inUse && _generation->rtSnapEntries[i].lastUseTick < oldest) {
-                oldest = _generation->rtSnapEntries[i].lastUseTick;
+        for (size_t i = 0u; i < _rtSnapEntries.size(); ++i) {
+            if (!_rtSnapEntries[i].inUse && _rtSnapEntries[i].lastUseTick < oldest) {
+                oldest = _rtSnapEntries[i].lastUseTick;
                 victim = i;
             }
         }
@@ -1601,8 +2043,8 @@ struct NVMTLCommandGeneration {
             [self releaseExactCopyStagingTexture:snap];
             return;
         }
-        NVMTLTexture *oldSnap = _generation->rtSnapEntries[victim].snap;
-        _generation->rtSnapEntries.erase(_generation->rtSnapEntries.begin() + static_cast<ptrdiff_t>(victim));
+        NVMTLTexture *oldSnap = _rtSnapEntries[victim].snap;
+        _rtSnapEntries.erase(_rtSnapEntries.begin() + static_cast<ptrdiff_t>(victim));
         [self releaseExactCopyStagingTexture:oldSnap];
     }
     NVMTLTexture *root = (att ? att : eff).rootTexture;
@@ -1621,7 +2063,7 @@ struct NVMTLCommandGeneration {
     ne.mips = mips;
     ne.pixelFormat = fmt;
     ne.sizeBytes = snapBytes;
-    ne.lastUseTick = ++_generation->rtSnapTick;
+    ne.lastUseTick = ++_rtSnapTick;
     ne.hasFullBase = true;
     ne.fullDirty = fullDirty ? true : false;
     ne.inUse = false;
@@ -1629,8 +2071,9 @@ struct NVMTLCommandGeneration {
     for (uint32_t i = 0u; i < ne.dirtyCount; ++i) {
         ne.dirtyRects[i] = rects[i];
     }
-    _generation->rtSnapEntries.push_back(std::move(ne));
+    _rtSnapEntries.push_back(std::move(ne));
 }
+
 - (void)noteRtWriteForEffective:(NVMTLTexture *)eff
                          attach:(nullable NVMTLTexture *)att
                           level:(uint32_t)lvl
@@ -1640,12 +2083,12 @@ struct NVMTLCommandGeneration {
                       fullDirty:(BOOL)fullDirty
                      dirtyRects:(const NVMTLRtSnapRect *)rects
                      dirtyCount:(uint32_t)count {
-    if (_generation->rtSnapEntries.empty() || (!eff && !att)) {
+    if (_rtSnapEntries.empty() || (!eff && !att)) {
         return;
     }
     const uint64_t effVa = eff ? eff.textureGpuVa : 0ull;
     const uint32_t fmt = eff ? static_cast<uint32_t>(eff.pixelFormat) : 0u;
-    for (NVMTLCbRtSnapEntry &e : _generation->rtSnapEntries) {
+    for (NVMTLCbRtSnapEntry &e : _rtSnapEntries) {
         if (e.fullDirty) {
             continue;
         }
@@ -1669,301 +2112,161 @@ struct NVMTLCommandGeneration {
         }
     }
 }
+
 - (void)invalidateRtSnapshotsForTexture:(nullable NVMTLTexture *)tex {
-    if (_generation->rtSnapEntries.empty() || !tex) {
+    if (_rtSnapEntries.empty() || !tex) {
         return;
     }
-    for (NVMTLCbRtSnapEntry &e : _generation->rtSnapEntries) {
+    for (NVMTLCbRtSnapEntry &e : _rtSnapEntries) {
         if (!e.fullDirty && nvmtlRtSnapMatchesTex(e, tex)) {
             e.fullDirty = true;
             e.dirtyCount = 0u;
         }
     }
 }
+
 - (void)invalidateAllRtSnapshots {
-    for (NVMTLCbRtSnapEntry &e : _generation->rtSnapEntries) {
+    for (NVMTLCbRtSnapEntry &e : _rtSnapEntries) {
         e.fullDirty = true;
         e.dirtyCount = 0u;
     }
 }
-- (NVMTLComputeHazardState *)computeHazardState {
-    return &_generation->computeHazardState;
-}
-- (void)resetComputeHazardState {
-    _generation->computeHazardState.resetAll();
-}
-- (void)addBlitBytes:(uint64_t)bytes {
-    if (UINT64_MAX - _generation->blitByteVolume < bytes) {
-        _generation->blitByteVolume = UINT64_MAX;
-    } else {
-        _generation->blitByteVolume += bytes;
+
+- (void)wsSignalGpuDone {
+    {
+        std::lock_guard<std::mutex> lock(_wsDoneMu);
+        _wsGpuDone = true;
     }
+    _wsDoneCv.notify_all();
 }
 
-- (void)useResidencySet:(id<MTLResidencySet>)residencySet API_AVAILABLE(macos(15.0)) {
-    if (![self nv_isRecording])
-        return;
-    if (!residencySet || ![residencySet isKindOfClass:[NVMTLResidencySet class]]) {
+- (void)wsWaitForGpuCompletionIfNeeded {
+    if (!nvmtl_is_macos27_windowserver() || !_hasEncodedWork || _wsHasEventWait || g_nvmtlInCbHandler != 0) {
         return;
     }
-    if (!_generation->cbResidencySets) {
-        _generation->cbResidencySets = [[NSMutableArray alloc] initWithCapacity:4];
-    }
-    [_generation->cbResidencySets addObject:static_cast<NVMTLResidencySet *>(residencySet)];
-}
-
-- (void)useResidencySets:(const id<MTLResidencySet> _Nonnull[_Nonnull])residencySets
-                   count:(NSUInteger)count API_AVAILABLE(macos(15.0)) {
-    if (![self nv_isRecording])
-        return;
-    if (!residencySets || count == 0u) {
-        return;
-    }
-    if (!_generation->cbResidencySets) {
-        _generation->cbResidencySets = [[NSMutableArray alloc] initWithCapacity:count];
-    }
-    for (NSUInteger i = 0u; i < count; ++i) {
-        if (residencySets[i] && [residencySets[i] isKindOfClass:[NVMTLResidencySet class]]) {
-            [_generation->cbResidencySets addObject:static_cast<NVMTLResidencySet *>(residencySets[i])];
-        }
-    }
-}
-
-static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
-    return pb &&
-           pb->base &&
-           pb->gpu_va &&
-           !pb->overflowed &&
-           pb->cur >= pb->base &&
-           pb->cur <= pb->limit &&
-           static_cast<size_t>(pb->limit - pb->cur) >= dwords;
-}
-
-- (NVMTLPushBuf *)ensurePushSpaceDwords:(size_t)needDwords {
-    // Any command after the pass header can introduce shader writes or explicit synchronization.
-    if (_generation->clearOnly && _generation->liveEncoder)
-        _generation->clearOnly = false;
-    auto &pb = _generation->pb;
-    if (!hasPushSpace(&pb, needDwords)) {
-        [self flushPushBufferWithFlags:0];
-        if (!_generation->pbOverflowError && !hasPushSpace(&pb, needDwords))
-            [self allocateFreshPushSlabForDwords:needDwords];
-    }
-    return &pb;
-}
-
-- (void)allocateFreshPushSlabForDwords:(size_t)needDwords {
-    if (needDwords > kMaxGpfifoChunkDwords) {
-        _generation->pbOverflowError = YES;
+    // Default OFF in V4: synchronous CPU wait on every WindowServer commit stalls desktop frame pacing.
+    // Opt-in only via NVMTL_WS_COMMIT_WAIT=1 for debugging.
+    static const bool sWsCommitWait = []() {
+        const char *e = getenv("NVMTL_WS_COMMIT_WAIT");
+        return (e && e[0] == '1');
+    }();
+    // Marker for build verification: NVMTL_MAC27_WS_GLASS_SYNC_V4
+    static const char *const kGlassSyncMarker __attribute__((used)) = "NVMTL_MAC27_WS_GLASS_SYNC_V4";
+    (void)kGlassSyncMarker;
+    if (!sWsCommitWait) {
         return;
     }
-    // Constants and QMDs can occupy a transient slab before the first push packet.
-    size_t pushBytes = kCmdBufPushBytes;
-    if (_generation->pushSlab.size >= kCmdBufPushBytesMid || needDwords > kCmdBufPushBytesMid / sizeof(uint32_t)) {
-        pushBytes = std::max(kCmdBufPushBytesLarge, needDwords * sizeof(uint32_t));
-    } else if (_generation->pushSlab.size || needDwords > kCmdBufPushBytes / sizeof(uint32_t)) {
-        pushBytes = kCmdBufPushBytesMid;
+    const MTLCommandBufferStatus st = [static_cast<id<MTLCommandBuffer>>(self) status];
+    if (st < MTLCommandBufferStatusCommitted || st >= MTLCommandBufferStatusCompleted) {
+        return;
     }
-    _generation->pushSlab = [self allocTransientBytes:pushBytes align:kNVMTLSlabAlignment];
-    _generation->flushedDwords = 0u;
-    if (_generation->pushSlab.valid && _generation->pushSlab.cpuPtr && _generation->pushSlab.gpuVa != 0u) {
-        nvmtl_push_init(&_generation->pb,
-                        static_cast<uint32_t *>(_generation->pushSlab.cpuPtr),
-                        _generation->pushSlab.size / sizeof(uint32_t),
-                        _generation->pushSlab.gpuVa);
-    } else {
-        _generation->pbOverflowError = YES;
-        nvmtl_push_init(&_generation->pb, nullptr, 0u, 0u);
+    std::unique_lock<std::mutex> lock(_wsDoneMu);
+    if (!_wsGpuDone) {
+        _wsDoneCv.wait_for(lock, std::chrono::milliseconds(25), [&]() { return _wsGpuDone; });
     }
-}
-
-- (nullable instancetype)initWithQueue:(NVMTLCommandQueue *)queue
-                    retainedReferences:(BOOL)retainedReferences
-                  synchronousDebugMode:(BOOL)synchronousDebugMode {
-    if (!queue) {
-        return nil;
-    }
-    self = [super initWithQueue:queue retainedReferences:retainedReferences synchronousDebugMode:synchronousDebugMode];
-    if (!self) {
-        return nil;
-    }
-
-    _nvQueue = queue;
-    _nvDevice = queue.nvDevice;
-    _retainedRefs = retainedReferences;
-    _nvSynchronousDebugMode = synchronousDebugMode;
-    [self armGeneration:resolveCmdBufStorage(self)];
-    return self;
-}
-
-- (void)armGeneration:(MTLIOAccelCommandBufferStorage *)storage {
-    const uint64_t next = _generation ? _generation->number + 1 : 1;
-    auto &generation = _generation.emplace();
-    generation.number = next;
-    generation.storage = storage;
-    _segmentGen = 0u;
-    if (_retainedRefs)
-        generation.retainedObjects = [[NSMutableArray alloc] initWithCapacity:32];
-    generation.transientSlabs = [[NSMutableArray alloc] initWithCapacity:4];
-    generation.phase = NVMTLGenerationPhase::Recording;
-}
-
-- (BOOL)detachGeneration:(NVMTLRetirement &)retirement {
-    std::lock_guard<std::mutex> lock(_releaseLock);
-    if (!_generation || _generation->resourcesReleased)
-        return NO;
-    [self cancelFenceOperations];
-    _generation->resourcesReleased = YES;
-    if (_generation->phase != NVMTLGenerationPhase::Failed)
-        _generation->phase = NVMTLGenerationPhase::Retired;
-    retirement.generation = _generation->number;
-    retirement.commitSeq = _generation->commitSeq;
-    retirement.device = _nvDevice;
-    retirement.slabs = _generation->transientSlabs;
-    _generation->transientSlabs = nil;
-    retirement.copyStages = _generation->copyStagingTexs;
-    _generation->copyStagingTexs = nil;
-    retirement.freeExactStages = _generation->freeExactStagingTexs;
-    _generation->freeExactStagingTexs = nil;
-    retirement.rtSnapEntries.swap(_generation->rtSnapEntries);
-    retirement.retained = _generation->retainedObjects;
-    _generation->retainedObjects = nil;
-    retirement.sets = _generation->cbResidencySets;
-    _generation->cbResidencySets = nil;
-    retirement.tics.swap(_generation->deferredFreeTicSlots);
-    retirement.tscs.swap(_generation->deferredFreeTscSlots);
-    retirement.packets.swap(_generation->packets);
-    retirement.fenceOps.swap(_generation->fenceOps);
-    retirement.segments.swap(_generation->sealedSegments);
-    retirement.counted = _generation->countedInFlight.exchange(false, std::memory_order_acq_rel);
-    _generation->pendingGpfifo.clear();
-    _generation->pulledSubRectRoots.clear();
-    _generation->curSlabCpu = nullptr;
-    _generation->curSlabGpu = _generation->curSlabCap = _generation->curSlabCursor = 0;
-    _generation->pb = NVMTLPushBuf {};
-    _generation->pushSlab = NVMTLGpuSlabAlloc {};
-    _generation->admittedTemplates = NVMTLGpuSlabAlloc {};
-    _generation->segment = NVMTLSegmentState {};
-    _segmentGen = 0u;
-    return YES;
 }
 
 - (void)didScheduleWithStartTime:(unsigned long long)startTime
                          endTime:(unsigned long long)endTime
                            error:(nullable NSError *)error {
-    if (error && _generation && _generation->phase == NVMTLGenerationPhase::Submitted) {
+    if (error && _submissionPrepared && !_submissionRejected) {
         {
             std::lock_guard<std::mutex> lock(_releaseLock);
-            if (!_generation->resourcesReleased) {
-                _generation->failure = error;
+            if (!_resourcesReleased) {
+                _scheduleError = error;
                 [self retireFenceSignals];
             }
         }
-        [_nvQueue completeSubmission:_generation->submission success:NO];
+        [_nvQueue completeSubmission:_submission success:NO];
     }
-    [super didScheduleWithStartTime:startTime endTime:endTime error:error];
+    if (error) {
+        [self wsSignalGpuDone];
+    }
+    static const BOOL sHasSuper =
+        [MTLIOAccelCommandBuffer instancesRespondToSelector:@selector(didScheduleWithStartTime:endTime:error:)];
+    if (sHasSuper) {
+        g_nvmtlInCbHandler++;
+        [super didScheduleWithStartTime:startTime endTime:endTime error:error];
+        g_nvmtlInCbHandler--;
+    }
 }
 
 - (void)didCompleteWithStartTime:(unsigned long long)startTime
                          endTime:(unsigned long long)endTime
                            error:(nullable NSError *)error {
-    const auto phase = _generation->phase.load();
-    if (phase != NVMTLGenerationPhase::Submitted && phase != NVMTLGenerationPhase::Rejected)
-        return;
-    NVMTLRetirement retirement {};
-    const auto reset = std::atomic_load(&_generation->resetCompletion);
-    if (![self detachGeneration:retirement])
-        return;
-    NSError *effError = error ?: _generation->failure;
-    if (!effError && _generation->pbOverflowError && !_generation->computePipelineError) {
+    // Wake any WindowServer commit waiter BEFORE running Metal completion handlers so a
+    // completion handler taking a WindowServer lock can never deadlock against the waiter.
+    [self wsSignalGpuDone];
+    const BOOL wasSubmitted = _submissionPrepared && !_submissionRejected;
+    const NVMTLSubmissionState submission = _submission;
+    NSError *effError = error ?: _scheduleError;
+    if (!effError && _replayErrorMessage) {
+        effError = [NSError errorWithDomain:MTLCommandBufferErrorDomain
+                                       code:MTLCommandBufferErrorInternal
+                                   userInfo:@{NSLocalizedDescriptionKey : _replayErrorMessage}];
+    }
+    if (!effError && _pbOverflowError && !_computePipelineError) {
         effError =
             [NSError errorWithDomain:MTLCommandBufferErrorDomain
                                 code:MTLCommandBufferErrorInternal
                             userInfo:@{NSLocalizedDescriptionKey : @"Failed to encode or prepare a GPU command"}];
     }
-    if (!effError && _generation->computePipelineError) {
+    if (!effError && _computePipelineError) {
         effError =
             [NSError errorWithDomain:MTLCommandBufferErrorDomain
                                 code:MTLCommandBufferErrorInternal
                             userInfo:@{NSLocalizedDescriptionKey : @"No valid compute pipeline variant for dispatch"}];
     }
-    // The completion stamp makes the GPU result visible before the retirement slabs return to the pool.
-    if (!effError &&
-        _generation->admissionError.valid &&
-        *static_cast<const volatile uint32_t *>(_generation->admissionError.cpuPtr)) {
-        effError = [NSError
-            errorWithDomain:MTLCommandBufferErrorDomain
-                       code:MTLCommandBufferErrorInvalidResource
-                   userInfo:@{NSLocalizedDescriptionKey : @"Indirect render pipeline exceeds registered resources"}];
+    if (wasSubmitted) {
+        {
+            std::lock_guard<std::mutex> lock(_releaseLock);
+            if (!_resourcesReleased) {
+                [self retireFenceSignals];
+            }
+        }
+        if (effError || submission.updatesChannel) {
+            [_nvQueue completeSubmission:submission success:(effError == nil)];
+        }
     }
-    if (effError) {
-        for (NVMTLTexture *root : _generation->compressedTextures)
-            [root invalidateCompressedKind];
-    }
-    _generation->compressedTextures.clear();
-    if (phase == NVMTLGenerationPhase::Submitted) {
-        [self retireFenceSignals];
-        if (effError || _generation->submission.updatesChannel)
-            [_nvQueue completeSubmission:_generation->submission success:!effError];
-    }
-    _generation->fences.clear();
-    if (reset)
-        dispatch_group_enter(reset->teardown);
-    retirement.drain();
+    // Release retained resources and recycle transient slabs upon GPU completion so completed
+    // command buffers parked in an undrained autoreleasepool do not pin VRAM or host RAM.
+    [self releaseTransientAndRetainedResources];
+    _computePipelineError = NO;
+    _replayErrorMessage = nil;
+    _scheduleError = nil;
+    _submissionPrepared = NO;
+    _submissionRejected = NO;
+    g_nvmtlInCbHandler++;
     [super didCompleteWithStartTime:startTime endTime:endTime error:effError];
-    if (reset) {
-        reset->completed = retirement.generation == reset->generation && !effError && !resolveCmdBufStorage(self);
-        dispatch_group_leave(reset->teardown);
-    }
-}
-
-- (void)waitUntilScheduled {
-    if (_generation && _generation->phase == NVMTLGenerationPhase::Failed)
-        return;
-    [super waitUntilScheduled];
-}
-
-- (void)waitUntilCompleted {
-    if (!_generation || _generation->phase == NVMTLGenerationPhase::Failed)
-        return;
-    const auto reset = std::atomic_load(&_generation->resetCompletion);
-    [super waitUntilCompleted];
-    // The native completion flag precedes return of the old storage to its pool.
-    if (reset && _generation->phase == NVMTLGenerationPhase::Retired)
-        dispatch_group_wait(reset->teardown, DISPATCH_TIME_FOREVER);
+    g_nvmtlInCbHandler--;
 }
 
 - (void)dealloc {
-    NVMTLRetirement retirement {};
-    if ([self detachGeneration:retirement])
-        retirement.drain();
+    [self wsSignalGpuDone];
+    [self releaseTransientAndRetainedResources];
 }
 
 - (NVMTLGpuSlabAlloc)allocTransientBytes:(size_t)size align:(size_t)align {
     NVMTLGpuSlabAlloc out {};
-    if (size == 0u || !_nvDevice || !canEncode(_generation->phase)) {
+    if (size == 0u || !_nvDevice) {
         return out;
     }
     if (align < 16u) {
         align = 16u;
     }
 
-    if ((align & (align - 1u)) || _generation->curSlabCursor > SIZE_MAX - (align - 1u)) {
-        _generation->pbOverflowError = YES;
+    if ((align & (align - 1u)) || _curSlabCursor > SIZE_MAX - (align - 1u)) {
+        _pbOverflowError = YES;
         return out;
     }
-    size_t off = (_generation->curSlabCursor + align - 1u) & ~(align - 1u);
-    if (!_generation->curSlabCpu ||
-        _generation->curSlabGpu == 0u ||
-        off > _generation->curSlabCap ||
-        size > _generation->curSlabCap - off) {
+    size_t off = (_curSlabCursor + align - 1u) & ~(align - 1u);
+    if (!_curSlabCpu || _curSlabGpu == 0u || off > _curSlabCap || size > _curSlabCap - off) {
         // Count the command buffer as active before acquiring a slab so concurrent completions
-        // do not drop active CB count to zero and trim the slab pool mid-burst.
-        if (!_generation->countedInFlight.exchange(true, std::memory_order_acq_rel)) {
-            _generation->commitSeq = [_nvDevice commandBufferAssignCommitSeq];
-            [_nvDevice commandBufferDidCommit];
+        // do not drop active CB count to zero and evict the BAR1 slab pool mid-burst.
+        if (!_countedInFlight.exchange(true, std::memory_order_acq_rel)) {
+            [_nvDevice commandBufferDidBeginActive];
         }
-        const NSUInteger slabCount = _generation->transientSlabs.count;
+        const NSUInteger slabCount = _transientSlabs.count;
         size_t reqBytes = size;
         if (slabCount >= 2u && reqBytes < kTransientSlabLarge) {
             reqBytes = kTransientSlabLarge;
@@ -1972,31 +2275,31 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
         }
         NVMTLBuffer *slab = [_nvDevice acquireTransientSlabMinBytes:reqBytes];
         if (!slab) {
-            _generation->pbOverflowError = YES;
+            _pbOverflowError = YES;
             return out;
         }
         if (!slab.isBar1Vram) {
-            _generation->needSysmemRead = YES;
+            _needSysmemRead = YES;
         }
-        _generation->curSlabIndex = slabCount;
-        [_generation->transientSlabs addObject:slab];
-        if (_generation->segment.active()) {
-            [self addResourceToActiveSegment:slab access:kNVMTLResAccessRead];
+        [_transientSlabs addObject:slab];
+        if (_segmentActive) {
+            MTLIOAccelCommandBufferStorage *storage = resolveCmdBufStorage(self);
+            if (storage && nvmtlStorageHasOpenSegment(storage)) {
+                [self addResourceToActiveSegment:slab access:kNVMTLResAccessRead];
+            } else {
+                [self resetSegmentTrackingState];
+            }
         }
-        _generation->curSlabCpu = static_cast<uint8_t *>([slab contents]);
-        _generation->curSlabGpu = [slab gpuAddress];
-        _generation->curSlabCap = [slab length];
-        _generation->curSlabCursor = 0u;
-        if (!_generation->curSlabCpu || !_generation->curSlabGpu || _generation->curSlabCap < size) {
-            _generation->pbOverflowError = YES;
-            return out;
-        }
+        _curSlabCpu = static_cast<uint8_t *>([slab contents]);
+        _curSlabGpu = [slab gpuAddress];
+        _curSlabCap = [slab length];
+        _curSlabCursor = 0u;
         off = 0u;
     }
 
-    _generation->curSlabCursor = off + size;
-    out.gpuVa = _generation->curSlabGpu + off;
-    out.cpuPtr = _generation->curSlabCpu + off;
+    _curSlabCursor = off + size;
+    out.gpuVa = _curSlabGpu + off;
+    out.cpuPtr = _curSlabCpu + off;
     out.size = size;
     out.valid = true;
     return out;
@@ -2012,9 +2315,9 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
     }
     for (NVMTLBuffer *slab in slabs) {
         if (!slab.isBar1Vram) {
-            _generation->needSysmemRead = YES;
+            _needSysmemRead = YES;
         }
-        [_generation->transientSlabs addObject:slab];
+        [_transientSlabs addObject:slab];
         if (storage) {
             [self addResourceToActiveSegment:slab access:kNVMTLResAccessRead];
         }
@@ -2022,75 +2325,72 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
 }
 
 - (void)deferFreeTicSlot:(uint32_t)slot {
-    if (slot && !appendCommandRecord(_generation->deferredFreeTicSlots, slot)) {
-        _generation->pbOverflowError = YES;
-        [_nvDevice freeTicSlots:slot count:1];
-    }
-}
-
-- (void)recordRenderTemplateDemand:(NVAirIcbRenderPrepParams *)params {
-    if (!params || ![self ensureSegmentBegunWithStorage:resolveCmdBufStorage(self)]) {
-        _generation->pbOverflowError = YES;
+    if (slot == 0u) {
         return;
     }
-    // A GPU-selected pipeline may be published into resident storage after submission.
-    if (_nvDevice.hwInfo->fragment_interlock)
-        _generation->usedFragmentInterlock = YES;
-    if (!appendCommandRecord(_generation->segment.templateDemand, params))
-        _generation->pbOverflowError = YES;
+    NVMTLDevice *immediateDev = nil;
+    {
+        std::lock_guard<std::mutex> lock(_releaseLock);
+        if (!_resourcesReleased) {
+            _deferredFreeTicSlots.push_back(slot);
+        } else {
+            immediateDev = _nvDevice;
+        }
+    }
+    if (immediateDev) {
+        [immediateDev freeTicSlot:slot];
+    }
 }
 
 - (void)recordSlmForBytesPerLane:(uint32_t)slmBytesPerLane crsBytesPerWarp:(uint32_t)crsBytesPerWarp {
-    const auto &segment = _generation->segment;
-    if (segment.active() && slmBytesPerLane <= segment.slmBytesPerLane && crsBytesPerWarp <= segment.crsBytesPerWarp)
-        return;
-    if (![self ensureSegmentBegunWithStorage:resolveCmdBufStorage(self)])
-        return;
-    if (slmBytesPerLane > _generation->segment.slmBytesPerLane) {
-        _generation->segment.slmBytesPerLane = slmBytesPerLane;
+    if (slmBytesPerLane > _reqSlmBytesPerLane) {
+        _reqSlmBytesPerLane = slmBytesPerLane;
     }
-    if (crsBytesPerWarp > _generation->segment.crsBytesPerWarp) {
-        _generation->segment.crsBytesPerWarp = crsBytesPerWarp;
+    if (crsBytesPerWarp > _reqCrsBytesPerWarp) {
+        _reqCrsBytesPerWarp = crsBytesPerWarp;
     }
-}
-
-- (void)registerResource:(const NVIOAccelResourceInfo &)info usage:(uint32_t)usage {
-    const NVMTLDynamicABI *abi = nvmtl_get_abi();
-    NVIOAccelResListAddFn addFn = abi->resourceListAddResourceNoThreshold ? abi->resourceListAddResourceNoThreshold
-                                                                          : abi->resourceListAddResource;
-    if (![self ownsOpenSegment:resolveCmdBufStorage(self)])
-        return;
-    if (!addFn || addFn(_generation->segment.resourceList, &info, usage) < 0)
-        _generation->pbOverflowError = YES;
 }
 
 - (void)addResourceToActiveSegment:(nullable id)resource access:(uint32_t)access {
-    if (!resource)
+    if (!resource) {
         return;
-    const uint32_t usage = access ? (access & kNVMTLResAccessReadWrite) : kNVMTLResAccessRead;
+    }
+    const NVMTLDynamicABI *abi = nvmtl_get_abi();
+    NVIOAccelResListAddFn addFn = abi->resourceListAddResourceNoThreshold ? abi->resourceListAddResourceNoThreshold
+                                                                          : abi->resourceListAddResource;
+    if (!addFn) {
+        _pbOverflowError = YES;
+        return;
+    }
     NVIOAccelResourceInfo resInfo {};
-    if (!usage || !extractResourceInfo(resource, &resInfo)) {
-        _generation->pbOverflowError = YES;
+    if (!extractResourceInfo(resource, &resInfo)) {
+        _pbOverflowError = YES;
         return;
     }
-    if (!_generation->deferredSegments.empty()) {
-        if (!appendCommandRecord(_generation->segment.resources, {resInfo, usage}))
-            _generation->pbOverflowError = YES;
+    void *resList = _segmentResourceList;
+    if (!resList && [self respondsToSelector:@selector(ioAccelResourceList)]) {
+        resList = [self ioAccelResourceList];
+        _segmentResourceList = resList;
+    }
+    if (!resList) {
+        _pbOverflowError = YES;
         return;
     }
-    [self registerResource:resInfo usage:usage];
+    // IOAccelResourceFlags: bit 0 = WRITE (0x1), bit 1 = READ (0x2).
+    uint32_t usage = access ? (access & 0x3u) : kNVMTLResAccessRead;
+    if (addFn(resList, &resInfo, usage) < 0) {
+        _pbOverflowError = YES;
+    }
 }
 
 - (void)trackHeap:(nullable id<MTLHeap>)heap access:(uint32_t)access {
     if (!heap) {
         return;
     }
-    if (_retainedRefs && _generation->retainedObjects) {
-        [_generation->retainedObjects addObject:heap];
-    }
+    [self retainDriverObject:heap];
     MTLIOAccelCommandBufferStorage *storage = resolveCmdBufStorage(self);
     if (!storage) {
-        _generation->pbOverflowError = YES;
+        _pbOverflowError = YES;
         return;
     }
     [self ensureSegmentBegunWithStorage:storage];
@@ -2100,59 +2400,16 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
             [self addResourceToActiveSegment:nvHeap.backingResource access:access];
             if (!nvHeap.isVramBacked) {
                 if ((access & kNVMTLResAccessRead)) {
-                    _generation->needSysmemRead = YES;
+                    _needSysmemRead = YES;
                 }
                 if (access & kNVMTLResAccessWrite)
-                    _generation->needSysmemWrite = YES;
+                    _needSysmemWrite = YES;
             }
         }
-    }
-}
-
-- (BOOL)trackCompressedAttachment:(NVMTLTexture *)texture {
-    NVMTLTexture *root = texture.rootTexture;
-    if (!root.compressionCandidate || !_generation->segment.active() || _generation->pbOverflowError)
-        return NO;
-    const auto *layout = root.hwLayout;
-    const auto format = texture.pixelFormat;
-    if (format != root.pixelFormat &&
-        !(format == MTLPixelFormatX24_Stencil8 && root.pixelFormat == MTLPixelFormatDepth24Unorm_Stencil8) &&
-        !(format == MTLPixelFormatX32_Stencil8 && root.pixelFormat == MTLPixelFormatDepth32Float_Stencil8))
-        return NO;
-    const uint32_t resourceId = extractResourceId(root);
-    if (!resourceId || !layout || !layout->compressed_pte_kind)
-        return NO;
-    auto &requirements = _generation->segment.pteRequirements;
-    auto it = std::lower_bound(requirements.begin(),
-                               requirements.end(),
-                               resourceId,
-                               [](const NVMTLPteRequirement &entry, uint32_t id) { return entry.resourceId < id; });
-    // All uses in this segment share the same pinned root at admission.
-    if (it != requirements.end() && it->resourceId == resourceId)
-        return it->kind == layout->compressed_pte_kind;
-    if (![root verifyCompressedKind:layout->compressed_pte_kind])
-        return NO;
-    try {
-        _generation->compressedTextures.insert(root);
-        requirements.insert(it, NVMTLPteRequirement {resourceId, layout->compressed_pte_kind});
-    } catch (const std::bad_alloc &) {
-        return NO;
-    } catch (const std::length_error &) {
-        return NO;
-    }
-#ifdef DEBUG
-    if (_generation->captureTransitions)
-        ++_generation->compressedRoots;
-#endif
-    return YES;
-}
-
-- (void)trackInternalResource:(id)resource {
-    [self trackResource:resource access:kNVMTLResAccessReadWrite];
-    if (!_retainedRefs) {
-        if (!_generation->retainedObjects)
-            _generation->retainedObjects = [[NSMutableArray alloc] init];
-        [_generation->retainedObjects addObject:resource];
+        NSArray<NVMTLTexture *> *extraBackings = [nvHeap depthPteBackingsSnapshot];
+        for (NVMTLTexture *bk in extraBackings) {
+            [self addResourceToActiveSegment:bk access:access];
+        }
     }
 }
 
@@ -2161,36 +2418,26 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
     if (!raw) {
         return;
     }
-    const uint8_t reqAcc = static_cast<uint8_t>(access ? (access & kNVMTLResAccessReadWrite) : kNVMTLResAccessRead);
-    const auto &zcull = _generation->segment.zcull;
+    const uint8_t reqAcc = static_cast<uint8_t>(access ? (access & 0x3u) : kNVMTLResAccessRead);
     const void *rawPtr = (__bridge const void *)raw;
     const uintptr_t bits = reinterpret_cast<uintptr_t>(rawPtr);
     const uint32_t slot = static_cast<uint32_t>(((bits >> 4) ^ (bits >> 11)) & (kNVMTLTrackedResCacheSize - 1u));
-    // The segment already lists this resource with this access. Zcull still has to see every depth alias.
-    if (_generation->segment.active() &&
-        !zcull.root &&
-        _generation->segment.cache[slot].ptr == rawPtr &&
-        (_generation->segment.cache[slot].access & reqAcc) == reqAcc)
+    const bool sameSlotPtr = (_segmentActive && _trackedResCache[slot].ptr == rawPtr);
+    if (sameSlotPtr && (_trackedResCache[slot].access & reqAcc) == reqAcc) {
         return;
+    }
     id strongRes = raw;
-    if (![self ensureSegmentBegunWithStorage:resolveCmdBufStorage(self)])
-        return;
-    if (zcull.root && [strongRes isKindOfClass:[NVMTLTexture class]]) {
-        auto *texture = static_cast<NVMTLTexture *>(strongRes);
-        const bool externalWrite = (reqAcc & kNVMTLResAccessWrite) && !(access & kNVMTLDepthAttachment);
-        if (texture.rootTexture == zcull.root && (externalWrite || texture != zcull.root))
-            [self finishZcullWithStore:NO];
-    }
-    const bool sameSlotPtr = (_generation->segment.active() && _generation->segment.cache[slot].ptr == rawPtr);
-    if (sameSlotPtr && (_generation->segment.cache[slot].access & reqAcc) == reqAcc) {
-        return;
-    }
-    const uint8_t mergedAcc =
-        sameSlotPtr ? static_cast<uint8_t>(_generation->segment.cache[slot].access | reqAcc) : reqAcc;
+    const uint8_t mergedAcc = sameSlotPtr ? static_cast<uint8_t>(_trackedResCache[slot].access | reqAcc) : reqAcc;
 
-    if (_retainedRefs && _generation->retainedObjects && !sameSlotPtr) {
-        [_generation->retainedObjects addObject:strongRes];
+    if (_retainedRefs && _retainedObjects && !sameSlotPtr) {
+        [_retainedObjects addObject:strongRes];
     }
+    MTLIOAccelCommandBufferStorage *storage = resolveCmdBufStorage(self);
+    if (!storage) {
+        _pbOverflowError = YES;
+        return;
+    }
+    [self ensureSegmentBegunWithStorage:storage];
 
     Class resCls = object_getClass(strongRes);
     static Class sClsBuf = [NVMTLBuffer class];
@@ -2198,29 +2445,43 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
     static Class sClsHeap = [NVMTLHeap class];
     static Class sClsIcb = [NVMTLIndirectCommandBuffer class];
     static Class sClsVft = [NVMTLVisibleFunctionTable class];
+    static Class sClsIft = objc_lookUpClass("MTLIOAccelIntersectionFunctionTable");
+    static Class sClsAS = objc_lookUpClass("MTLIOAccelAccelerationStructure");
     static Class sClsCsb = [NVMTLCounterSampleBuffer class];
 
+    const BOOL isWrite = (reqAcc & kNVMTLResAccessWrite) != 0u;
     if (resCls == sClsBuf || [strongRes isKindOfClass:sClsBuf]) {
         NVMTLBuffer *buf = static_cast<NVMTLBuffer *>(strongRes);
+        [self recordGpuBusyBuffer:buf isWrite:isWrite];
         if (buf.parentHeap) {
             [self trackHeap:static_cast<id<MTLHeap>>(buf.parentHeap) access:reqAcc];
         } else {
             [self addResourceToActiveSegment:buf access:reqAcc];
             if (!buf.isVramBacked) {
                 if ((reqAcc & kNVMTLResAccessRead)) {
-                    _generation->needSysmemRead = YES;
+                    _needSysmemRead = YES;
                 }
                 if (reqAcc & kNVMTLResAccessWrite)
-                    _generation->needSysmemWrite = YES;
+                    _needSysmemWrite = YES;
             }
         }
     } else if (resCls == sClsTex || [strongRes isKindOfClass:sClsTex]) {
         NVMTLTexture *tex = static_cast<NVMTLTexture *>(strongRes);
         NVMTLTexture *root = tex.rootTexture;
+        if (!_retainedRefs && !sameSlotPtr && tex != root) {
+            [self retainDriverObject:tex];
+        }
+        [self recordGpuBusyTextureRoot:root isWrite:isWrite];
+        if (root.backingBuffer && root.usesLinearShadow) {
+            [self recordGpuBusyBuffer:root.backingBuffer isWrite:isWrite];
+        }
         if (root.backingBuffer && !root.usesLinearShadow) {
             [self trackResource:root.backingBuffer access:reqAcc];
         } else if (root.parentHeap) {
             [self trackHeap:static_cast<id<MTLHeap>>(root.parentHeap) access:reqAcc];
+            if (root.depthPteBacking) {
+                [self addResourceToActiveSegment:root.depthPteBacking access:reqAcc];
+            }
         } else {
             [self addResourceToActiveSegment:root access:reqAcc];
             if (root.subRectShadowTex && root.subRectShadowTex != root) {
@@ -2228,10 +2489,10 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
             }
             if (!root.isVramBacked) {
                 if ((reqAcc & kNVMTLResAccessRead)) {
-                    _generation->needSysmemRead = YES;
+                    _needSysmemRead = YES;
                 }
                 if (reqAcc & kNVMTLResAccessWrite)
-                    _generation->needSysmemWrite = YES;
+                    _needSysmemWrite = YES;
             }
         }
     } else if ([strongRes isKindOfClass:sClsHeap]) {
@@ -2246,26 +2507,53 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
         if (vft.backingBuffer) {
             [self trackResource:vft.backingBuffer access:reqAcc];
         }
+    } else if (sClsIft && [strongRes isKindOfClass:sClsIft]) {
+        MTLIOAccelVisibleFunctionTable *vft =
+            static_cast<MTLIOAccelIntersectionFunctionTable *>(strongRes).visibleFunctionTable;
+        if (vft) {
+            [self trackResource:vft access:reqAcc];
+        }
+    } else if (sClsAS && [strongRes isKindOfClass:sClsAS]) {
+        MTLIOAccelBuffer *backing = static_cast<MTLIOAccelAccelerationStructure *>(strongRes).buffer;
+        if (backing) {
+            [self trackResource:backing access:reqAcc];
+        }
     } else if ([strongRes isKindOfClass:sClsCsb]) {
         NVMTLCounterSampleBuffer *csb = static_cast<NVMTLCounterSampleBuffer *>(strongRes);
         if (csb.backingBuffer) {
             [self trackResource:csb.backingBuffer access:reqAcc];
         }
-    } else if ([strongRes respondsToSelector:@selector(descriptorBuffer)]) {
-        id<NVMTLBufferBacked> tensor = strongRes;
-        [self trackResource:tensor.backingBuffer access:reqAcc];
-        [self trackResource:tensor.descriptorBuffer access:kNVMTLResAccessRead];
+    } else if ([strongRes conformsToProtocol:@protocol(NVMTLTensorResource)]) {
+        id<NVMTLTensorResource> tensor = static_cast<id<NVMTLTensorResource>>(strongRes);
+        if (tensor.backingBuffer) {
+            [self trackResource:tensor.backingBuffer access:reqAcc];
+        }
+        if (tensor.descriptorBuffer) {
+            [self trackResource:tensor.descriptorBuffer access:kNVMTLResAccessRead];
+        }
     } else {
         [self addResourceToActiveSegment:strongRes access:reqAcc];
         if (reqAcc & kNVMTLResAccessRead)
-            _generation->needSysmemRead = YES;
+            _needSysmemRead = YES;
         if (reqAcc & kNVMTLResAccessWrite)
-            _generation->needSysmemWrite = YES;
+            _needSysmemWrite = YES;
     }
 
-    if (_generation->segment.active() && !_generation->pbOverflowError) {
-        _generation->segment.cache[slot].ptr = rawPtr;
-        _generation->segment.cache[slot].access = mergedAcc;
+    if (_segmentActive) {
+        _trackedResCache[slot].ptr = rawPtr;
+        _trackedResCache[slot].access = mergedAcc;
+    }
+}
+
+- (void)retainDriverObject:(nullable id)obj {
+    if (!obj) {
+        return;
+    }
+    if (!_retainedObjects) {
+        _retainedObjects = [[NSMutableArray alloc] initWithCapacity:8];
+    }
+    if (_retainedObjects.lastObject != obj) {
+        [_retainedObjects addObject:obj];
     }
 }
 
@@ -2273,12 +2561,26 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
     if (!resource) {
         return;
     }
-    if (_retainedRefs && _generation->retainedObjects) {
-        [_generation->retainedObjects addObject:resource];
+    const BOOL isWrite = (access == 0u || (access & kNVMTLResAccessWrite) != 0u);
+    if ([resource isKindOfClass:[NVMTLBuffer class]]) {
+        [self recordGpuBusyBuffer:static_cast<NVMTLBuffer *>(resource) isWrite:isWrite];
+    } else if ([resource isKindOfClass:[NVMTLTexture class]]) {
+        NVMTLTexture *tex = static_cast<NVMTLTexture *>(resource);
+        NVMTLTexture *root = tex.rootTexture;
+        if (!_retainedRefs && tex != root) {
+            [self retainDriverObject:tex];
+        }
+        [self recordGpuBusyTextureRoot:root isWrite:isWrite];
+        if (root.backingBuffer) {
+            [self recordGpuBusyBuffer:root.backingBuffer isWrite:isWrite];
+        }
+    }
+    if (_retainedRefs && _retainedObjects) {
+        [_retainedObjects addObject:resource];
     }
     MTLIOAccelCommandBufferStorage *storage = resolveCmdBufStorage(self);
     if (!storage) {
-        _generation->pbOverflowError = YES;
+        _pbOverflowError = YES;
         return;
     }
     [self ensureSegmentBegunWithStorage:storage];
@@ -2295,243 +2597,122 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
     [self trackResource:resource access:kNVMTLResAccessReadWrite];
 }
 
-- (BOOL)ownsOpenSegment:(MTLIOAccelCommandBufferStorage *)storage {
-    if (!_generation->segment.active() ||
-        !storage ||
-        storage != _generation->storage ||
-        !_generation->segment.resourceList ||
-        !hasSegmentList(self)) {
-        _generation->pbOverflowError = YES;
-        return NO;
-    }
-    return YES;
+- (void)resetSegmentTrackingState {
+    _segmentResourceList = nullptr;
+    _segmentActive = NO;
+    _segmentGen = 0u;
+    memset(_trackedResCache, 0, sizeof(_trackedResCache));
 }
 
-- (BOOL)ensureSegmentBegunWithStorage:(MTLIOAccelCommandBufferStorage *)storage {
-    if (_generation->pbOverflowError ||
-        !canEncode(_generation->phase) ||
-        !storage ||
-        (_generation->storage && storage != _generation->storage)) {
-        _generation->pbOverflowError = YES;
-        return NO;
+- (void)ensureSegmentBegunWithStorage:(MTLIOAccelCommandBufferStorage *)storage {
+    if (!storage) {
+        return;
     }
-    if (_generation->segment.active())
-        return [self ownsOpenSegment:storage];
-
-    const auto &abi = *nvmtl_get_abi();
-    const auto provider = nvmtl_segment_provider([self respondsToSelector:@selector(beginSegment:)],
-                                                 [self respondsToSelector:@selector(endCurrentSegment)],
-                                                 abi);
-    NVMTLKernelCursor cursor {};
-    if (provider == NVMTLSegmentProvider::None ||
-        ![self respondsToSelector:@selector(ioAccelResourceList)] ||
-        !readCursor(self, cursor)) {
-        _generation->pbOverflowError = YES;
-        return NO;
+    if (_segmentActive) {
+        if (nvmtlStorageHasOpenSegment(storage)) {
+            return;
+        }
+        // Metal's superclass closed the segment list (e.g. BeginKernelCommands);
+        // reset stale tracking state and open a fresh segment below.
+        [self resetSegmentTrackingState];
     }
-    _generation->storage = storage;
-    void *current = reinterpret_cast<void *>(cursor.current);
-    if (provider == NVMTLSegmentProvider::ObjectiveC)
-        [self beginSegment:current];
-    else
-        abi.beginSegment(storage, current);
-    if (resolveCmdBufStorage(self) != storage || !hasSegmentList(self)) {
-        _generation->pbOverflowError = YES;
-        return NO;
+    void *start = nullptr;
+    void *cur = nullptr;
+    void *end = nullptr;
+    if ([self respondsToSelector:@selector(getCurrentKernelCommandBufferStart:current:end:)]) {
+        [self getCurrentKernelCommandBufferStart:&start current:&cur end:&end];
+    } else if ([self respondsToSelector:@selector(getCurrentKernelCommandBufferPointer:end:)]) {
+        [self getCurrentKernelCommandBufferPointer:&cur end:&end];
+    } else {
+        _pbOverflowError = YES;
+        return;
     }
-    _generation->segment.provider = provider;
-    _generation->segment.firstPacket = _generation->packets.size();
-    _generation->segment.resourceList = [self ioAccelResourceList];
-    if (![self ownsOpenSegment:resolveCmdBufStorage(self)])
-        return NO;
-    if (++_generation->nextSegmentGen == 0u) {
-        _generation->nextSegmentGen = 1u;
+    if ([self respondsToSelector:@selector(beginSegment:)]) {
+        [self beginSegment:cur];
+        _segmentActive = YES;
+    } else {
+        const NVMTLDynamicABI *abi = nvmtl_get_abi();
+        if (abi->beginSegment) {
+            abi->beginSegment(storage, cur);
+            _segmentActive = YES;
+        }
     }
-    _segmentGen = _generation->nextSegmentGen;
-    for (NVMTLBuffer *slab in _generation->transientSlabs)
-        [self addResourceToActiveSegment:slab access:kNVMTLResAccessRead];
-    return !_generation->pbOverflowError;
+    if (_segmentActive) {
+        if (++_nextSegmentGen == 0u) {
+            _nextSegmentGen = 1u;
+        }
+        _segmentGen = _nextSegmentGen;
+        _segmentResourceList =
+            [self respondsToSelector:@selector(ioAccelResourceList)] ? [self ioAccelResourceList] : nullptr;
+        for (NVMTLBuffer *slab in _transientSlabs) {
+            [self addResourceToActiveSegment:slab access:kNVMTLResAccessRead];
+        }
+    }
 }
 
-- (NSArray<NSArray *> *)residencySnapshot NS_RETURNS_RETAINED {
-    NSArray *queueSets = [_nvQueue hasResidencySets] ? [_nvQueue residencySetsSnapshot] : nil;
-    NSArray *localSets = _generation->cbResidencySets;
-    if (!queueSets.count && !localSets.count)
-        return nil;
-    auto *snapshot = [[NSMutableArray alloc] initWithCapacity:queueSets.count + localSets.count];
-    for (NSArray *sets : {queueSets, localSets}) {
-        for (NVMTLResidencySet *set in sets)
-            [snapshot addObject:[set committedAllocationsSnapshot]];
+- (void)finishActiveSegmentWithStorage:(MTLIOAccelCommandBufferStorage *)storage {
+    if (!_segmentActive || !storage) {
+        return;
     }
-    // Membership may change before retirement, including on unretained command buffers.
-    if (!_generation->retainedObjects)
-        _generation->retainedObjects = [[NSMutableArray alloc] init];
-    [_generation->retainedObjects addObject:snapshot];
-    return snapshot;
-}
-
-- (BOOL)sealRequirements:(NVMTLSealedSegment &)record {
-    const auto &requirements = _generation->segment.pteRequirements;
-    if (!requirements.empty()) {
-        if (requirements.size() > (UINT32_MAX - sizeof(NVMTLPacketPrefix)) / sizeof(NVMTLPteRequirement))
-            return NO;
-        const size_t bytes = requirements.size() * sizeof(NVMTLPteRequirement);
-        const uint32_t size = static_cast<uint32_t>(sizeof(NVMTLPacketPrefix) + bytes);
-        NVMTLPacketPrefix prefix {{NVMTL_KERNEL_CMD_REQUIRE_PTE_KINDS, size},
-                                  static_cast<uint32_t>(requirements.size()),
-                                  NVMTL_PTE_REQUIREMENTS_VERSION};
-        std::vector<uint8_t> packet(size);
-        memcpy(packet.data(), &prefix, sizeof(prefix));
-        memcpy(packet.data() + sizeof(prefix), requirements.data(), bytes);
-        [self stagePacket:packet.data() size:size storage:_generation->storage prologue:{}];
-        if (_generation->pbOverflowError)
-            return NO;
-    }
-    record.firstPacket = _generation->segment.firstPacket;
-    record.endPacket = _generation->packets.size();
-    auto slmBytesPerLane = _generation->segment.slmBytesPerLane;
-    auto crsBytesPerWarp = _generation->segment.crsBytesPerWarp;
-    record.templateDemand.swap(_generation->segment.templateDemand);
-    bool needsPrologue = false;
-    for (size_t i = record.firstPacket; i < record.endPacket; ++i)
-        needsPrologue |= _generation->packets[i].prologue.valid;
-    if (!needsPrologue)
-        return record.templateDemand.empty();
-
-    NVMTLBuffer *descriptors = _nvDevice.descriptorBuffer;
-    if (!descriptors)
-        return NO;
-    [self addResourceToActiveSegment:descriptors access:kNVMTLResAccessRead];
-    if (!descriptors.isBar1Vram)
-        _generation->needSysmemRead = YES;
-    if (!record.templateDemand.empty()) {
-        record.frontier = [_nvDevice renderTemplateFrontier];
-        slmBytesPerLane = std::max(slmBytesPerLane, record.frontier.slmBytesPerLane);
-        crsBytesPerWarp = std::max(crsBytesPerWarp, record.frontier.crsBytesPerWarp);
-        const auto count = record.frontier.templates.count;
-        if (count > UINT32_MAX || record.frontier.shaders.count > UINT32_MAX)
-            return NO;
-        // Later segments register prior transient slabs. A longer render prefix needs a distinct table.
-        auto &table = _generation->admittedTemplates;
-        if (count * sizeof(uint64_t) > table.size) {
-            table = [self allocTransientBytes:count * sizeof(uint64_t) align:alignof(uint64_t)];
-            if (!table.valid)
-                return NO;
-            // A later logical segment may have acquired the slab before this list was sealed.
-            [self addResourceToActiveSegment:_generation->transientSlabs[_generation->curSlabIndex]
-                                      access:kNVMTLResAccessRead];
-        }
-        record.admitted = table;
-        auto &error = _generation->admissionError;
-        if (!error.valid) {
-            error = [self allocTransientBytes:sizeof(uint32_t) align:alignof(uint32_t)];
-            if (!error.valid)
-                return NO;
-            *static_cast<uint32_t *>(error.cpuPtr) = 0;
-            _generation->admissionSlab = _generation->curSlabIndex;
-        }
-        NVMTLBuffer *status = _generation->transientSlabs[_generation->admissionSlab];
-        [self addResourceToActiveSegment:status access:kNVMTLResAccessReadWrite];
-        if (!status.isBar1Vram)
-            _generation->needSysmemWrite = YES;
-        for (NVMTLBuffer *buffer in record.frontier.templates)
-            [self trackResource:buffer access:kNVMTLResAccessRead];
-        for (NVMTLBuffer *buffer in record.frontier.shaders)
-            [self trackResource:buffer access:kNVMTLResAccessRead];
-    }
-    if (_generation->pbOverflowError)
-        return NO;
-    if (slmBytesPerLane || crsBytesPerWarp || _generation->usedGraphicsEngine || !record.templateDemand.empty()) {
-        record.scratch = [_nvQueue ensureSlmForBytesPerLane:slmBytesPerLane crsBytesPerWarp:crsBytesPerWarp];
-        if (!record.scratch.buffer)
-            return NO;
-        if (!record.templateDemand.empty()) {
-            // The registered allocation may also fit shaders published after this segment closes.
-            const auto capacity = nvmtl_slm_warp_capacity(_nvDevice.hwInfo, record.scratch.sizeBytes);
-            if (capacity < record.scratch.bytesPerWarp)
-                return NO;
-            record.scratch.bytesPerWarp = capacity;
-        }
-        [self addResourceToActiveSegment:record.scratch.buffer access:kNVMTLResAccessWrite];
-        if (!record.scratch.buffer.isVramBacked)
-            _generation->needSysmemWrite = YES;
-        for (size_t i = record.firstPacket; i < record.endPacket; ++i) {
-            auto &packet = _generation->packets[i];
-            if (packet.prologue.valid) {
-                packet.slm = record.scratch;
-                packet.selectsRenderTemplates = !record.templateDemand.empty();
+    if (nvmtlStorageHasOpenSegment(storage)) {
+        if ([self respondsToSelector:@selector(endCurrentSegment)]) {
+            [self endCurrentSegment];
+        } else {
+            const NVMTLDynamicABI *abi = nvmtl_get_abi();
+            if (abi->endSegment) {
+                abi->endSegment(storage);
             }
         }
-    }
-    return !_generation->pbOverflowError;
-}
-
-- (void)finishActiveSegmentWithStorage:(MTLIOAccelCommandBufferStorage *)storage
-                             residency:(NSArray<NSArray *> *)residency {
-    if (!_generation->segment.active())
-        return;
-    NVMTLSealedSegment record {};
-    try {
-        if ([self ownsOpenSegment:storage] && !_generation->pbOverflowError) {
-            for (NSArray *allocations in residency) {
-                for (id allocation in allocations) {
-                    if (!NVMTLVisitPipelineBuffers(allocation, ^(NVMTLBuffer *buffer) {
-                            [self trackResource:buffer access:kNVMTLResAccessRead];
-                        }))
-                        [self trackResource:allocation access:kNVMTLResAccessReadWrite];
+        void *segStart = nullptr;
+        void *segCur = nullptr;
+        void *segEnd = nullptr;
+        if ([self respondsToSelector:@selector(getSegmentListPointerStart:current:end:)] &&
+            [self respondsToSelector:@selector(growSegmentList)]) {
+            [self getSegmentListPointerStart:&segStart current:&segCur end:&segEnd];
+            if (segCur &&
+                segEnd &&
+                static_cast<size_t>(static_cast<uint8_t *>(segEnd) - static_cast<uint8_t *>(segCur)) <= 0x3ffu) {
+                [self growSegmentList];
+            }
+        } else {
+            const NVMTLDynamicABI *abi = nvmtl_get_abi();
+            if (abi->getSegmentListPointers && abi->growSegmentList) {
+                abi->getSegmentListPointers(storage, &segStart, &segCur, &segEnd);
+                if (segCur &&
+                    segEnd &&
+                    static_cast<size_t>(static_cast<uint8_t *>(segEnd) - static_cast<uint8_t *>(segCur)) <= 0x3ffu) {
+                    abi->growSegmentList(storage);
                 }
             }
-            if (!_generation->pbOverflowError && ![self sealRequirements:record])
-                _generation->pbOverflowError = YES;
         }
-
-    } catch (const std::bad_alloc &) {
-        _generation->pbOverflowError = YES;
-    } catch (const std::length_error &) {
-        _generation->pbOverflowError = YES;
     }
-    if (storage == _generation->storage && [self ownsOpenSegment:resolveCmdBufStorage(self)]) {
-        const auto provider = _generation->segment.provider;
-        if (!_generation->pbOverflowError && !appendCommandRecord(_generation->sealedSegments, std::move(record)))
-            _generation->pbOverflowError = YES;
-        _generation->segment = NVMTLSegmentState {};
-        _segmentGen = 0u;
-        if (provider == NVMTLSegmentProvider::ObjectiveC)
-            [self endCurrentSegment];
-        else
-            nvmtl_get_abi()->endSegment(storage);
-    } else {
-        _generation->segment = NVMTLSegmentState {};
-        _segmentGen = 0u;
-    }
+    [self resetSegmentTrackingState];
 }
 
-- (void)flushPushBufferWithFlags:(uint32_t)flags {
-    if (!_generation->pb.base) {
+- (void)flushPushBufferToGpfifoWithSync:(BOOL)sync {
+    if (!_pb.base) {
         return;
     }
-    if (_generation->pb.overflowed) {
-        _generation->pbOverflowError = YES;
+    if (_pb.overflowed) {
+        _pbOverflowError = YES;
         [self allocateFreshPushSlabForDwords:0u];
         return;
     }
-    size_t totalDw = nvmtl_push_dwords(&_generation->pb);
-    if (totalDw <= _generation->flushedDwords || _generation->pb.gpu_va == 0u) {
+    size_t totalDw = nvmtl_push_dwords(&_pb);
+    if (totalDw <= _flushedDwords || _pb.gpu_va == 0u) {
         return;
     }
 
-    size_t pendingDw = totalDw - _generation->flushedDwords;
+    size_t pendingDw = totalDw - _flushedDwords;
     NVMTLGpfifoWireEntry entry {};
-    entry.gpu_va = _generation->pb.gpu_va + static_cast<uint64_t>(_generation->flushedDwords) * sizeof(uint32_t);
+    entry.gpu_va = _pb.gpu_va + static_cast<uint64_t>(_flushedDwords) * sizeof(uint32_t);
     entry.dword_count = static_cast<uint32_t>(pendingDw);
-    entry.flags = flags;
-    if (!appendCommandRecord(_generation->pendingGpfifo, entry)) {
-        _generation->pbOverflowError = YES;
-        return;
-    }
+    entry.flags = sync ? NVMTL_GPFIFO_FLAG_SYNC : 0u;
+    _pendingGpfifo.push_back(entry);
 
-    _generation->flushedDwords = totalDw;
-    if (_generation->pb.limit - _generation->pb.cur < 4096) {
+    _flushedDwords = totalDw;
+    _computeHazardState.gdqHeadVa = 0u;
+    if (_pb.limit - _pb.cur < 4096) {
         [self allocateFreshPushSlabForDwords:0u];
     }
 }
@@ -2540,148 +2721,129 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
     if (gpuVa == 0u || dwords == 0u) {
         return;
     }
-    [self flushPushBufferWithFlags:0];
+    [self flushPushBufferToGpfifoWithSync:NO];
+    // Split into chunks under the 21-bit GP_ENTRY1 dword count field limit.
+    static constexpr uint32_t kMaxChunkDw = 0x100000u;
     uint32_t rem = dwords;
     uint64_t curVa = gpuVa;
     BOOL first = YES;
     while (rem > 0u) {
-        uint32_t chunk = std::min(rem, kMaxGpfifoChunkDwords);
+        uint32_t chunk = (rem > kMaxChunkDw) ? kMaxChunkDw : rem;
         NVMTLGpfifoWireEntry entry {};
         entry.gpu_va = curVa;
         entry.dword_count = chunk;
         entry.flags = (first && syncWait) ? NVMTL_GPFIFO_FLAG_SYNC : 0u;
-        if (!appendCommandRecord(_generation->pendingGpfifo, entry)) {
-            _generation->pbOverflowError = YES;
-            return;
-        }
+        _pendingGpfifo.push_back(entry);
         curVa += static_cast<uint64_t>(chunk) * sizeof(uint32_t);
         rem -= chunk;
         first = NO;
     }
 }
 
-- (BOOL)ensureKernelRoom:(NSUInteger)size {
-    NVMTLKernelCursor before {}, after {};
-    if (!readCursor(self, before) || size > UINT32_MAX)
-        return NO;
-    if (size <= before.end - before.current)
-        return YES;
-    auto *storage = resolveCmdBufStorage(self);
-    if (!storage || (_generation->storage && storage != _generation->storage))
-        return NO;
-    if ([self respondsToSelector:@selector(growKernelCommandBuffer:)])
-        [self growKernelCommandBuffer:size];
-    else if (auto grow = nvmtl_get_abi()->growKernelCommandBuffer)
-        grow(storage, static_cast<uint32_t>(size));
-    else
-        return NO;
-    if (!readCursor(self, after) || size > after.end - after.current || storage != resolveCmdBufStorage(self))
-        return NO;
-    return [self relocatePrefixFrom:before to:after.current];
-}
-
-- (BOOL)relocatePrefixFrom:(const NVMTLKernelCursor &)before to:(uintptr_t)destination {
-    if (!destination)
-        return NO;
-    if (!before.hasStart && _generation->packetBase) {
-        if (before.current < _generation->packetBase || destination <= before.current - _generation->packetBase)
-            return NO;
-        _generation->packetBase = destination - (before.current - _generation->packetBase);
+- (void)getPacketStart:(uint8_t **)start current:(uint8_t **)cur {
+    if ([self respondsToSelector:@selector(getCurrentKernelCommandBufferStart:current:end:)]) {
+        void *first = nullptr;
+        void *current = nullptr;
+        void *end = nullptr;
+        [self getCurrentKernelCommandBufferStart:&first current:&current end:&end];
+        *start = static_cast<uint8_t *>(first);
+        *cur = static_cast<uint8_t *>(current);
+    } else if ([self respondsToSelector:@selector(getCurrentKernelCommandBufferPointer:end:)]) {
+        void *current = nullptr;
+        void *end = nullptr;
+        [self getCurrentKernelCommandBufferPointer:&current end:&end];
+        *start = _packetBase;
+        *cur = static_cast<uint8_t *>(current);
+    } else {
+        *start = nullptr;
+        *cur = nullptr;
     }
-    return YES;
 }
 
-- (BOOL)hasKernelReservation {
-    return [MTLIOAccelCommandBuffer instancesRespondToSelector:@selector(_reserveKernelCommandBufferSpace:)];
-}
-
-- (void *)_reserveKernelCommandBufferSpace:(NSUInteger)size {
-    if (![self nv_isRecording] && (!_generation || !std::exchange(_generation->reserveNativeCommand, false)))
-        return nullptr;
-    return [self reservePacketSpace:size];
-}
-
-- (void *)reservePacketSpace:(NSUInteger)size {
-    NVMTLKernelCursor before {};
-    const bool track = _generation->packetBase != 0;
-    const bool valid = !track || readCursor(self, before);
-    void *result = [super _reserveKernelCommandBufferSpace:size];
-    if (track && (!valid || ![self relocatePrefixFrom:before to:reinterpret_cast<uintptr_t>(result)]))
-        _generation->pbOverflowError = YES;
-    return result;
-}
-
-- (void)stagePacket:(uint8_t *)bytes
-               size:(size_t)size
-            storage:(MTLIOAccelCommandBufferStorage *)storage
-           prologue:(NVMTLGpuSlabAlloc)prologue
-        hasInitSlot:(BOOL)hasInitSlot {
-    if (_generation->pbOverflowError ||
-        !bytes ||
-        size < sizeof(NVMTLPacketPrefix) ||
-        size > UINT32_MAX ||
-        ![self ownsOpenSegment:storage]) {
-        _generation->pbOverflowError = YES;
+- (void)stagePacket:(uint8_t *)bytes size:(size_t)size storage:(MTLIOAccelCommandBufferStorage *)storage {
+    if (!bytes || size < 16u || size > UINT32_MAX || !storage || _pbOverflowError) {
+        _pbOverflowError = YES;
         return;
     }
-    if (!_generation->deferredSegments.empty()) {
-        try {
-            _generation->segment.packets.push_back(
-                {std::vector<uint8_t>(bytes, bytes + size), prologue, hasInitSlot ? true : false});
-        } catch (const std::bad_alloc &) {
-            _generation->pbOverflowError = YES;
-        } catch (const std::length_error &) {
-            _generation->pbOverflowError = YES;
+    uint32_t type;
+    uint32_t operand;
+    memcpy(&type, bytes, sizeof(type));
+    memcpy(&operand, bytes + 8u, sizeof(operand));
+    // IOAccel owns submission and completion. Keep every packet invalid until the entire batch is ready.
+    const uint32_t pending = type == NVMTL_KERNEL_CMD_GPFIFO_SUBMIT ? UINT32_MAX : 0u;
+    memcpy(bytes + 8u, &pending, sizeof(pending));
+    const BOOL hasStartApi = [self respondsToSelector:@selector(getCurrentKernelCommandBufferStart:current:end:)];
+    const BOOL hasPtrApi = [self respondsToSelector:@selector(getCurrentKernelCommandBufferPointer:end:)];
+    size_t usedBefore = 0u;
+    if (!hasStartApi) {
+        if (!hasPtrApi) {
+            _pbOverflowError = YES;
+            return;
         }
-        return;
+        void *preCur = nullptr;
+        void *preEnd = nullptr;
+        [self getCurrentKernelCommandBufferPointer:&preCur end:&preEnd];
+        if (!preCur) {
+            _pbOverflowError = YES;
+            return;
+        }
+        auto *preCurBytes = static_cast<uint8_t *>(preCur);
+        if (!_packetBase) {
+            _packetBase = preCurBytes;
+        } else if (preCurBytes < _packetBase) {
+            _pbOverflowError = YES;
+            return;
+        }
+        usedBefore = static_cast<size_t>(preCurBytes - _packetBase);
     }
-    NVMTLPacketPrefix prefix {};
-    memcpy(&prefix, bytes, sizeof(prefix));
-    const uint32_t operand = prefix.operand;
-    prefix.operand = prefix.header.type == NVMTL_KERNEL_CMD_GPFIFO_SUBMIT ? UINT32_MAX : 0u;
-    memcpy(bytes, &prefix, sizeof(prefix));
-
     uint8_t *dst = nullptr;
-    NVMTLKernelCursor cursor {};
-    if ([self hasKernelReservation]) {
-        dst = static_cast<uint8_t *>([self reservePacketSpace:size]);
-    } else if ([self respondsToSelector:@selector(setCurrentKernelCommandBufferPointer:)] &&
-               [self ensureKernelRoom:size] &&
-               readCursor(self, cursor) &&
-               size <= cursor.end - cursor.current) {
-        dst = reinterpret_cast<uint8_t *>(cursor.current);
-        [self setCurrentKernelCommandBufferPointer:dst + size];
+    if ([self respondsToSelector:@selector(_reserveKernelCommandBufferSpace:)]) {
+        dst = static_cast<uint8_t *>([self _reserveKernelCommandBufferSpace:size]);
+    } else if (hasPtrApi && [self respondsToSelector:@selector(setCurrentKernelCommandBufferPointer:)]) {
+        void *curPtr = nullptr;
+        void *endPtr = nullptr;
+        [self getCurrentKernelCommandBufferPointer:&curPtr end:&endPtr];
+        const auto fits = [&] {
+            return curPtr &&
+                   endPtr >= curPtr &&
+                   static_cast<size_t>(static_cast<uint8_t *>(endPtr) - static_cast<uint8_t *>(curPtr)) >= size;
+        };
+        if (!fits()) {
+            const NSUInteger growBytes = static_cast<NSUInteger>(size < 1024u ? 1024u : size);
+            if ([self respondsToSelector:@selector(growKernelCommandBuffer:)]) {
+                [self growKernelCommandBuffer:growBytes];
+            } else if (auto grow = nvmtl_get_abi()->growKernelCommandBuffer) {
+                grow(storage, static_cast<uint32_t>(growBytes));
+            }
+            [self getCurrentKernelCommandBufferPointer:&curPtr end:&endPtr];
+        }
+        if (fits()) {
+            dst = static_cast<uint8_t *>(curPtr);
+            [self setCurrentKernelCommandBufferPointer:dst + size];
+        }
     }
-    uintptr_t address = reinterpret_cast<uintptr_t>(dst);
-    if (!dst ||
-        _generation->pbOverflowError ||
-        ![self ownsOpenSegment:resolveCmdBufStorage(self)] ||
-        !readCursor(self, cursor) ||
-        cursor.current < address ||
-        cursor.current - address != size) {
-        _generation->pbOverflowError = YES;
+    if (!dst) {
+        _pbOverflowError = YES;
         return;
     }
-    if (!cursor.hasStart && !_generation->packetBase)
-        _generation->packetBase = address;
-    const uintptr_t base = cursor.hasStart ? cursor.start : _generation->packetBase;
-    if (base > address) {
-        _generation->pbOverflowError = YES;
-        return;
+    if (!hasStartApi) {
+        if (reinterpret_cast<uintptr_t>(dst) < usedBefore) {
+            _pbOverflowError = YES;
+            return;
+        }
+        // Rebase after a potential grow reallocation because the prefix before dst moved verbatim.
+        _packetBase = dst - usedBefore;
     }
     memcpy(dst, bytes, size);
-    if (!appendCommandRecord(
-            _generation->packets,
-            {address - base, prefix.header.type, static_cast<uint32_t>(size), operand, prologue, {}, false,
-             hasInitSlot ? true : false}))
-        _generation->pbOverflowError = YES;
-}
-
-- (void)stagePacket:(uint8_t *)bytes
-               size:(size_t)size
-            storage:(MTLIOAccelCommandBufferStorage *)storage
-           prologue:(NVMTLGpuSlabAlloc)prologue {
-    [self stagePacket:bytes size:size storage:storage prologue:prologue hasInitSlot:NO];
+    uint8_t *start = nullptr;
+    uint8_t *cur = nullptr;
+    [self getPacketStart:&start current:&cur];
+    if (!start || !cur || dst < start || cur < dst || static_cast<size_t>(cur - dst) < size) {
+        _pbOverflowError = YES;
+        return;
+    }
+    _packets.push_back(
+        NVMTLPendingPacket {static_cast<size_t>(dst - start), type, static_cast<uint32_t>(size), operand, {}, {}});
 }
 
 - (void)emitKernelSyncPacketForRawResource:(id)rawResource
@@ -2693,23 +2855,23 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
                                     length:(uint64_t)length
                                    storage:(MTLIOAccelCommandBufferStorage *)storage {
     if (!rawResource || !storage) {
-        _generation->pbOverflowError = YES;
+        _pbOverflowError = YES;
         return;
     }
-    if (_retainedRefs && _generation->retainedObjects) {
-        [_generation->retainedObjects addObject:rawResource];
+    if (_retainedObjects) {
+        [_retainedObjects addObject:rawResource];
     }
     const uint32_t access = (op == NVMTL_SYNC_OP_SYS_TO_VID) ? kNVMTLResAccessWrite : kNVMTLResAccessRead;
     [self addResourceToActiveSegment:rawResource access:access];
     const uint32_t resId = extractResourceId(rawResource);
     if (resId == 0u) {
-        _generation->pbOverflowError = YES;
+        _pbOverflowError = YES;
         return;
     }
-    uint8_t pkt[sizeof(NVMTLSyncPacket)] {};
+    uint8_t pkt[48] {};
     const size_t pktSize =
         nvmtl_encode_sync_resource_kernel_cmd(pkt, sizeof(pkt), resId, op, flags, slice, level, offset, length);
-    [self stagePacket:pkt size:pktSize storage:storage prologue:{}];
+    [self stagePacket:pkt size:pktSize storage:storage];
 }
 
 - (void)encodeKernelSyncResource:(id)rawResource
@@ -2725,7 +2887,7 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
     [self flushPendingGpfifoToStorage];
     MTLIOAccelCommandBufferStorage *storage = resolveCmdBufStorage(self);
     if (!storage) {
-        _generation->pbOverflowError = YES;
+        _pbOverflowError = YES;
         return;
     }
     [self ensureSegmentBegunWithStorage:storage];
@@ -2737,557 +2899,416 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
                                       offset:offset
                                       length:length
                                      storage:storage];
-    _generation->hasEncodedWork = YES;
-    _generation->computeHazardState.resetAll();
+    _hasEncodedWork = YES;
+    _computeHazardState.resetAll();
+}
+
+- (void)trackPendingResidencySets {
+    if (_trackedResidencySets) {
+        return;
+    }
+    _trackedResidencySets = YES;
+    const BOOL devHas = [_nvDevice hasActiveResidencySets];
+    const BOOL qHas = [_nvQueue hasResidencySets];
+    const BOOL cbHas = (_cbResidencySets && _cbResidencySets.count > 0u);
+    if (!devHas && !qHas && !cbHas) {
+        return;
+    }
+    auto trackSet = ^(NVMTLResidencySet *rs) {
+        if (!rs) {
+            return;
+        }
+        for (id rawAlloc in [rs committedAllocationsSnapshot]) {
+            id alloc = nvmtlUnwrapProxy(rawAlloc);
+            if (!alloc) {
+                continue;
+            }
+            if (!NVMTLVisitPipelineBuffers(alloc, ^(NVMTLBuffer *buffer) {
+                    [self trackResource:buffer access:kNVMTLResAccessRead];
+                })) {
+                [self trackResource:alloc access:kNVMTLResAccessReadWrite];
+            }
+        }
+    };
+    if (devHas) {
+        NSArray<NVMTLResidencySet *> *dSets = [_nvDevice activeResidencySetsSnapshot];
+        for (NVMTLResidencySet *rs in dSets) {
+            trackSet(rs);
+        }
+    }
+    if (qHas) {
+        NSArray<NVMTLResidencySet *> *qSets = [_nvQueue residencySetsSnapshot];
+        for (NVMTLResidencySet *rs in qSets) {
+            trackSet(rs);
+        }
+    }
+    if (cbHas) {
+        for (NVMTLResidencySet *rs in _cbResidencySets) {
+            trackSet(rs);
+        }
+    }
 }
 
 - (void)flushPendingGpfifoToStorage {
-    // Each packet takes a new channel lock and reset generation at admission.
-    if (_generation->segment.zcull.root)
-        [self finishZcullWithStore:NO];
+    if (_needEndOfSegmentFlush && _hasEncodedWork) {
+        NVMTLPushBuf *pb = [self ensurePushSpaceDwords:16u];
+        if (pb) {
+            if ((_nvQueue.isAsyncCopyQueue && !_usedNonCopyEngine) || _lastEncoderKind == NVMTLEncoderKind::Blit) {
+                nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pb);
+            } else if (_lastEncoderKind == NVMTLEncoderKind::Render) {
+                nvmtl_emit_render_epilogue_flush(_nvDevice.hwInfo, pb, _hadRenderStorageWrites ? true : false);
+            } else if (_lastEncoderKind == NVMTLEncoderKind::Compute) {
+                nvmtl_emit_compute_barrier_scoped(_nvDevice.hwInfo, pb, true, true, false, false);
+            }
+        }
+        _needEndOfSegmentFlush = NO;
+        _hadRenderStorageWrites = NO;
+    }
     [self promoteCurrentRenderPassHazards];
     [self clearPendingRenderHazardState];
-    [self flushPushBufferWithFlags:0];
-    if (_generation->pendingGpfifo.empty()) {
+    [self flushPushBufferToGpfifoWithSync:NO];
+    if (_pendingGpfifo.empty()) {
         return;
     }
 
     MTLIOAccelCommandBufferStorage *storage = resolveCmdBufStorage(self);
     if (!storage) {
-        _generation->pbOverflowError = YES;
+        _pbOverflowError = YES;
         return;
     }
     [self ensureSegmentBegunWithStorage:storage];
+    [self trackPendingResidencySets];
 
+    // An event can split one command buffer into segments with different scratch requirements.
+    NVMTLSlmAllocation slm {};
     NVMTLGpuSlabAlloc prologue {};
     bool usePrebakedInitSlot = false;
-    if (_generation->usedNonCopyEngine()) {
-        usePrebakedInitSlot = _nvDevice.hasPrebakedChannelInit ? true : false;
-        const size_t proBytes = usePrebakedInitSlot ? 512u : kPrologueBytes;
-        prologue = [self allocTransientBytes:proBytes align:kNVMTLSlabAlignment];
-        if (!prologue.valid || _generation->pbOverflowError) {
-            _generation->pbOverflowError = YES;
+    if (_usedNonCopyEngine) {
+        NVMTLBuffer *descriptors = _nvDevice.descriptorBuffer;
+        if (!descriptors) {
+            _pbOverflowError = YES;
+            return;
+        }
+        [self addResourceToActiveSegment:descriptors access:kNVMTLResAccessRead];
+        if (!descriptors.isBar1Vram) {
+            _needSysmemRead = YES;
+        }
+        if (_reqSlmBytesPerLane || _reqCrsBytesPerWarp || _usedGraphicsEngine) {
+            slm = [_nvQueue ensureSlmForBytesPerLane:_reqSlmBytesPerLane crsBytesPerWarp:_reqCrsBytesPerWarp];
+            if (!slm.buffer) {
+                _pbOverflowError = YES;
+                return;
+            }
+            [self addResourceToActiveSegment:slm.buffer access:kNVMTLResAccessWrite];
+        }
+        // When _descriptorBuffer holds pre-baked immutable channel-init pushbuffers, reserve a
+        // zero-initialized placeholder slot for optional init (skipped by kernel when dwordCount==0)
+        // and only allocate 512 B for SLM + per-CB cache invalidation (vs 8 KiB fallback).
+        usePrebakedInitSlot = _nvDevice.hasPrebakedChannelInit &&
+                              [_nvQueue isPrologueSmallFastPathForGraphics:(_usedGraphicsEngine ||
+                                                                            [_nvQueue hasUsedGraphicsEngine])];
+        const size_t proBytes = usePrebakedInitSlot ? 512u : 8192u;
+        prologue = [self allocTransientBytes:proBytes align:256u];
+        if (!prologue.valid || _pbOverflowError) {
+            _pbOverflowError = YES;
             return;
         }
     }
-    try {
-        const bool reservePrologueSlot = prologue.valid;
-        const size_t prologueSlots = reservePrologueSlot ? (usePrebakedInitSlot ? 2u : 1u) : 0u;
-        std::vector<NVMTLGpfifoWireEntry> batch;
-        batch.reserve(_generation->pendingGpfifo.size() + prologueSlots);
+    const bool reservePrologueSlot = prologue.valid;
+    const size_t prologueSlots = reservePrologueSlot ? (usePrebakedInitSlot ? 2u : 1u) : 0u;
+    const size_t totalEntries = _pendingGpfifo.size() + prologueSlots;
+    static constexpr size_t kStackGpfifoCap = 32u;
+    if (totalEntries <= kStackGpfifoCap) {
+        NVMTLGpfifoWireEntry stackBatch[kStackGpfifoCap];
+        size_t idx = 0u;
         for (size_t s = 0u; s < prologueSlots; ++s) {
-            NVMTLGpfifoWireEntry placeholder {};
-            batch.push_back(placeholder);
+            stackBatch[idx++] = NVMTLGpfifoWireEntry {};
         }
-        batch.insert(batch.end(), _generation->pendingGpfifo.begin(), _generation->pendingGpfifo.end());
-        _generation->pendingGpfifo.clear();
-
-        if (batch.size() > (UINT32_MAX - sizeof(NVMTLPacketPrefix)) / sizeof(NVMTLGpfifoWireEntry)) {
-            _generation->pbOverflowError = YES;
-            return;
+        for (const auto &e : _pendingGpfifo) {
+            stackBatch[idx++] = e;
         }
-        const size_t pktCap = sizeof(NVMTLPacketPrefix) + batch.size() * sizeof(NVMTLGpfifoWireEntry);
-        std::vector<uint8_t> packet(pktCap);
+        _pendingGpfifo.clear();
+        uint8_t stackPkt[16u + kStackGpfifoCap * sizeof(NVMTLGpfifoWireEntry)];
         const size_t pktSize = nvmtl_encode_gpfifo_kernel_cmd(
-            packet.data(), packet.size(), batch.data(), static_cast<uint32_t>(batch.size()));
-        [self stagePacket:packet.data()
-                     size:pktSize
-                  storage:storage
-                 prologue:prologue
-              hasInitSlot:(reservePrologueSlot && usePrebakedInitSlot) ? YES : NO];
-    } catch (const std::bad_alloc &) {
-        _generation->pbOverflowError = YES;
-    } catch (const std::length_error &) {
-        _generation->pbOverflowError = YES;
+            stackPkt, sizeof(stackPkt), stackBatch, static_cast<uint32_t>(totalEntries));
+        [self stagePacket:stackPkt size:pktSize storage:storage];
+    } else {
+        std::vector<NVMTLGpfifoWireEntry> batch;
+        batch.reserve(totalEntries);
+        for (size_t s = 0u; s < prologueSlots; ++s) {
+            batch.push_back(NVMTLGpfifoWireEntry {});
+        }
+        batch.insert(batch.end(), _pendingGpfifo.begin(), _pendingGpfifo.end());
+        _pendingGpfifo.clear();
+
+        const size_t pktCap = 16u + batch.size() * sizeof(NVMTLGpfifoWireEntry);
+        std::vector<uint8_t> packet(pktCap);
+        const size_t pktSize =
+            nvmtl_encode_gpfifo_kernel_cmd(packet.data(), packet.size(), batch.data(), static_cast<uint32_t>(batch.size()));
+        [self stagePacket:packet.data() size:pktSize storage:storage];
     }
+    if (!_pbOverflowError && reservePrologueSlot) {
+        _packets.back().slm = slm;
+        _packets.back().prologue = prologue;
+        _packets.back().hasInitSlot = usePrebakedInitSlot;
+    }
+}
+
+- (BOOL)prepareForHardwareSubmissionLockedOnQueue:(NVMTLCommandQueue *)queue flushFence:(BOOL)flushFence {
+    NVMTLSubmissionState candidate {};
+    candidate.sequence = 1u;
+    const BOOL ok = [self prepareForHardwareSubmissionLockedOnQueue:queue candidate:candidate];
+    if (ok && flushFence) {
+#if defined(__x86_64__)
+        __builtin_ia32_sfence();
+#endif
+        std::atomic_thread_fence(std::memory_order_release);
+    }
+    return ok;
 }
 
 - (BOOL)prepareForHardwareSubmissionLockedOnQueue:(NVMTLCommandQueue *)queue
                                         candidate:(NVMTLSubmissionState &)candidate {
-    if (!queue ||
-        queue != _nvQueue ||
-        _generation->phase != NVMTLGenerationPhase::Submitted ||
-        _generation->pbOverflowError ||
-        _generation->computePipelineError)
-        return NO;
-    auto &prepared = _generation->submission;
-    prepared.sequence = candidate.sequence;
-    if (std::atomic_load(&_generation->resetCompletion)) {
-        // Synchronous reset prepared a cold prologue before the queue assigned its sequence.
-        auto &channel = prepared.usedGraphics ? prepared.graphics : prepared.compute;
-        if (channel.init.valid) {
-            for (auto *field : {&channel.init, &channel.shader, &channel.tic, &channel.tsc})
-                field->pending = candidate.sequence;
-        }
-    } else if (![self prepareSubmission:candidate]) {
+    if (_pbOverflowError || _computePipelineError || _replayErrorMessage != nil || !queue || queue != _nvQueue) {
         return NO;
     }
-    // A failed PTE prepass can discard initialization or new cache invalidations before the doorbell.
-    _generation->requiresPteAdmission &= _generation->submission.updatesChannel;
-    if (!_generation->requiresPteAdmission)
-        [queue promoteSubmissionLocked:_generation->submission];
-    return YES;
-}
-
-- (BOOL)prepareSubmission:(NVMTLSubmissionState &)candidate {
-    NVMTLCommandQueue *queue = _nvQueue;
-    if (_generation->pbOverflowError ||
-        _generation->computePipelineError ||
-        _generation->segment.active() ||
-        !_generation->pendingGpfifo.empty())
-        return NO;
-    auto *storage = resolveCmdBufStorage(self);
-    if (!storage || storage != _generation->storage)
-        return NO;
-    try {
-        size_t end = 0;
-        std::vector<uint64_t> admitted;
-        for (auto &record : _generation->sealedSegments) {
-            if (record.firstPacket != end || record.endPacket < end || record.endPacket > _generation->packets.size())
-                return NO;
-            end = record.endPacket;
-            if (record.templateDemand.empty())
-                continue;
-            if (record.frontier.templates.count != admitted.size()) {
-                admitted.clear();
-                admitted.reserve(record.frontier.templates.count);
-                for (NVMTLBuffer *buffer in record.frontier.templates)
-                    admitted.push_back(buffer.gpuAddress);
-                std::sort(admitted.begin(), admitted.end());
-                memcpy(record.admitted.cpuPtr, admitted.data(), record.admitted.size);
-            }
+    if (_packets.empty()) {
+        if (!_fenceOps.empty()) {
+            return NO;
         }
-        if (end != _generation->packets.size())
-            return NO;
-        if (_generation->packets.empty())
-            return _generation->fenceOps.empty();
-        NVMTLKernelCursor cursor {};
-        if (!readCursor(self, cursor))
-            return NO;
-        uintptr_t base = cursor.hasStart ? cursor.start : _generation->packetBase;
-        uint8_t *start = reinterpret_cast<uint8_t *>(base);
-        if (!base ||
-            cursor.current <= base ||
-            !validatePendingPackets(start, cursor.current - base, _generation->packets))
-            return NO;
-        struct PreparedEntry {
-            uint8_t *destination;
-            NVMTLGpfifoWireEntry value;
-        };
-        // All packets share one INIT/REUSE decision.
-        const uint64_t generation = _nvDevice.channelInitGeneration;
-        if (generation & 1U)
-            return NO;
-        std::vector<PreparedEntry> entries;
-        for (const auto &packet : _generation->packets) {
-            if (packet.type == NVMTL_KERNEL_CMD_REQUIRE_PTE_KINDS)
-                _generation->requiresPteAdmission = true;
-            if (packet.type != NVMTL_KERNEL_CMD_GPFIFO_SUBMIT)
-                continue;
-            uint8_t *firstEntry = start + packet.offset + sizeof(NVMTLPacketPrefix);
-            if (!packet.prologue.valid) {
-                if (_generation->needSysmemRead) {
-                    NVMTLGpfifoWireEntry entry {};
-                    memcpy(&entry, firstEntry, sizeof(entry));
-                    entry.flags |= NVMTL_GPFIFO_FLAG_SYNC;
-                    entries.push_back({firstEntry, entry});
-                }
-                continue;
-            }
+        _submission = candidate;
+        _submissionPrepared = YES;
+        return YES;
+    }
+    MTLIOAccelCommandBufferStorage *storage = resolveCmdBufStorage(self);
+    if (!storage) {
+        return NO;
+    }
+    uint8_t *start = nullptr;
+    uint8_t *cur = nullptr;
+    [self getPacketStart:&start current:&cur];
+    if (!start || !cur || cur <= start || !validatePendingPackets(start, static_cast<size_t>(cur - start), _packets)) {
+        return NO;
+    }
+    // All packets share one INIT/REUSE decision. Odd generation denotes suspend in progress.
+    const uint64_t generation = _nvDevice.channelInitGeneration;
+    if (generation & 1u) {
+        return NO;
+    }
+    for (const auto &packet : _packets) {
+        if (packet.type != NVMTL_KERNEL_CMD_GPFIFO_SUBMIT) {
+            continue;
+        }
+        uint8_t *firstEntry = start + packet.offset + 16u;
+        NVMTLGpfifoWireEntry entry {};
+        if (packet.prologue.valid) {
             NVMTLGpfifoWireEntry initEntry {};
-            NVMTLGpfifoWireEntry entry {};
-            if (packet.selectsRenderTemplates) {
-                // A later publication can upload new instructions and inline samplers before execution.
-                candidate.graphics.shader.valid = false;
-                candidate.graphics.tsc.valid = false;
-            }
             if (![queue emitQueuePrologueIntoSlice:packet.prologue
                                          candidate:candidate
                                         generation:generation
                                            scratch:packet.slm
-                                usedGraphicsEngine:_generation->usedGraphicsEngine
-                                 usedComputeEngine:_generation->usedComputeEngine
-                                    needSysmemRead:_generation->needSysmemRead
+                                usedGraphicsEngine:_usedGraphicsEngine
+                                 usedComputeEngine:_usedComputeEngine
+                                    needSysmemRead:_needSysmemRead
                                       outInitEntry:(packet.hasInitSlot ? &initEntry : nullptr)
                                           outEntry:&entry]) {
                 return NO;
             }
-            _generation->submission = candidate;
             if (packet.hasInitSlot) {
-                entries.push_back({firstEntry, initEntry});
-                entries.push_back({firstEntry + sizeof(NVMTLGpfifoWireEntry), entry});
-                if (!initEntry.dword_count && !entry.dword_count && _generation->needSysmemRead && packet.operand > 2u) {
-                    uint8_t *payloadEntry = firstEntry + 2u * sizeof(NVMTLGpfifoWireEntry);
-                    NVMTLGpfifoWireEntry pEntry {};
-                    memcpy(&pEntry, payloadEntry, sizeof(pEntry));
-                    pEntry.flags |= NVMTL_GPFIFO_FLAG_SYNC;
-                    entries.push_back({payloadEntry, pEntry});
-                }
-            } else {
-                entries.push_back({firstEntry, entry});
-                if (!entry.dword_count && _generation->needSysmemRead && packet.operand > 1u) {
-                    uint8_t *payloadEntry = firstEntry + sizeof(NVMTLGpfifoWireEntry);
-                    NVMTLGpfifoWireEntry pEntry {};
-                    memcpy(&pEntry, payloadEntry, sizeof(pEntry));
-                    pEntry.flags |= NVMTL_GPFIFO_FLAG_SYNC;
-                    entries.push_back({payloadEntry, pEntry});
-                }
+                memcpy(firstEntry, &initEntry, sizeof(initEntry));
+                memcpy(firstEntry + sizeof(NVMTLGpfifoWireEntry), &entry, sizeof(entry));
+                continue;
             }
-        }
-
-        uint32_t submitFlags = NVMTL_SUBMIT_FLAG_EXPLICIT_COH;
-        if (_generation->usedFragmentInterlock)
-            submitFlags |= NVMTL_SUBMIT_FLAG_FRAGMENT_INTERLOCK;
-        if (_generation->needSysmemRead) {
-            submitFlags |= NVMTL_SUBMIT_FLAG_SYSMEM_READ;
-        }
-        if (_generation->needSysmemWrite) {
-            submitFlags |= NVMTL_SUBMIT_FLAG_SYSMEM_WRITE;
-        }
-        if (generation != _nvDevice.channelInitGeneration)
-            return NO;
-        static constexpr uint64_t kInlineSmallBlitMaxBytes = 1ULL << 20;
-        const auto &channel = candidate.usedGraphics ? candidate.graphics : candidate.compute;
-        const BOOL wsForceInlineBlit = nvmtl_is_macos27_windowserver() && !queue.isAsyncCopyQueue;
-        const BOOL channelReady = channel.init.matches(generation);
-        const BOOL inlineSmallBlit = !queue.isAsyncCopyQueue &&
-                                     !_generation->usedNonCopyEngine() &&
-                                     _generation->hasEncodedWork &&
-                                     (wsForceInlineBlit || (channelReady && _generation->blitByteVolume < kInlineSmallBlitMaxBytes));
-        if (!_generation->usedNonCopyEngine() &&
-            (queue.isAsyncCopyQueue || (_generation->hasEncodedWork && !inlineSmallBlit))) {
-            submitFlags |= NVMTL_SUBMIT_FLAG_ASYNC_COPY;
-        } else if (_generation->usedNonCopyEngine()) {
-            if (!candidate.usedGraphics)
-                submitFlags |= NVMTL_SUBMIT_FLAG_COMPUTE_ONLY;
-            else if (_generation->usedGraphicsEngine && !_generation->usedComputeEngine)
-                submitFlags |= NVMTL_SUBMIT_FLAG_NO_COMPUTE;
-            submitFlags |= channel.submittedSequence ? NVMTL_SUBMIT_FLAG_REUSE_CHANNEL
-                                                     : NVMTL_SUBMIT_FLAG_INIT_CHANNEL;
-        } else if (inlineSmallBlit && channelReady) {
-            submitFlags |= NVMTL_SUBMIT_FLAG_REUSE_CHANNEL;
-        }
-
-        for (const auto &record : _generation->sealedSegments) {
-            for (auto *params : record.templateDemand) {
-                params->admitted_templates_va = record.admitted.gpuVa;
-                params->admission_error_va = _generation->admissionError.gpuVa;
-                params->admitted_template_count = static_cast<uint32_t>(record.frontier.templates.count);
-                params->shader_slab_count = static_cast<uint32_t>(record.frontier.shaders.count);
-                params->scratch_bytes_per_warp = record.scratch.bytesPerWarp;
-            }
-        }
-
-        __builtin_ia32_sfence();
-        std::atomic_thread_fence(std::memory_order_release);
-
-        for (const auto &entry : entries)
-            memcpy(entry.destination, &entry.value, sizeof(entry.value));
-        publishPackets(start, _generation->packets, submitFlags);
-        return YES;
-    } catch (const std::bad_alloc &) {
-        return NO;
-    } catch (const std::length_error &) {
-        return NO;
-    }
-}
-
-- (nullable NVMTLPushBuf *)reserveEncoderSpace:(size_t)dwords {
-    if (![self canCreateEncoder])
-        return nullptr;
-    const size_t transition = _generation->hasEncodedWork ? kEncoderTransitionDwords : 0;
-    if (dwords > kMaxGpfifoChunkDwords - transition) {
-        _generation->pbOverflowError = YES;
-        return nullptr;
-    }
-    dwords += transition;
-    if (!dwords)
-        return &_generation->pb;
-
-    // Rollover can consume the last GPFIFO slot. Reserve the new slab's entry before any barriers.
-    auto *pb = [self ensurePushSpaceDwords:dwords];
-    auto &entries = _generation->pendingGpfifo;
-    if (_generation->pbOverflowError || !hasPushSpace(pb, dwords) || entries.size() == entries.max_size()) {
-        _generation->pbOverflowError = YES;
-        return nullptr;
-    }
-    if (entries.size() == entries.capacity()) {
-        try {
-            entries.reserve(std::clamp(entries.size() * 2, size_t {1}, entries.max_size()));
-        } catch (const std::bad_alloc &) {
-            _generation->pbOverflowError = YES;
-            return nullptr;
-        }
-    }
-    return pb;
-}
-
-- (nullable id)activateEncoder:(nullable id)encoder {
-    if (!encoder)
-        return nil;
-    auto &pb = _generation->pb;
-    if (_generation->pbOverflowError || (pb.base && !hasPushSpace(&pb, 0))) {
-        _generation->pbOverflowError = YES;
-        return nil;
-    }
-    [self setCurrentCommandEncoder:encoder];
-    _generation->liveEncoder = encoder;
-    return encoder;
-}
-
-- (BOOL)beginZcullForPass:(const NVMTLRenderPass &)pass {
-    auto &z = _generation->segment.zcull;
-    const auto &ds = pass.hw.depth_stencil;
-    if (pass.zcullCandidate &&
-        ds.depth_load_action == NVMTL_LOAD_LOAD &&
-        z.stored &&
-        z.resetGeneration == _nvDevice.liveChannelResetGeneration &&
-        z.root == pass.depth.texture &&
-        z.metadata &&
-        z.depthLayout == ds.layout &&
-        z.depthAddress == ds.gpu_va &&
-        z.backingMatches()) {
-        z.stored = false;
-        return YES;
-    }
-    z = NVMTLZcullState {};
-    if (!pass.zcullCandidate || ds.depth_load_action != NVMTL_LOAD_CLEAR || !_generation->segment.active())
-        return NO;
-    z.root = pass.depth.texture;
-    z.depthLayout = ds.layout;
-    z.depthAddress = ds.gpu_va;
-    z.reverse = ds.clear_depth == 0.f;
-    return YES;
-}
-
-- (void)selectZcullDirection:(BOOL)reverse {
-    auto &z = _generation->segment.zcull;
-    if (!z.root)
-        return;
-    if (z.reverse != bool(reverse) || !z.backingMatches()) {
-        [self finishZcullWithStore:NO];
-        return;
-    }
-    if (z.active)
-        return;
-
-    const auto *dev = _nvDevice.hwInfo;
-    const bool load = z.metadata != nil;
-    const auto resetGeneration = _nvDevice.liveChannelResetGeneration;
-    if (load && z.resetGeneration != resetGeneration) {
-        z = NVMTLZcullState {};
-        return;
-    }
-    if (!load) {
-        z.resetGeneration = resetGeneration;
-        if (!nvmtl_zcull_layout(dev, z.depthLayout->width, z.depthLayout->height, &z.layout)) {
-            z = NVMTLZcullState {};
-            return;
-        }
-        z.metadata = [z.root zcullMetadataForLayout:z.layout];
-        z.metadataAddress = z.metadata.gpuAddress;
-        if (!z.metadata) {
-            z = NVMTLZcullState {};
-            return;
-        }
-        [self trackInternalResource:z.metadata];
-    }
-    [self flushPushBufferWithFlags:0];
-    const bool z32 =
-        z.root.pixelFormat == MTLPixelFormatDepth32Float || z.root.pixelFormat == MTLPixelFormatDepth32Float_Stencil8;
-    if (!nvmtl_emit_zcull_begin(
-            [self ensurePushSpaceDwords:NVMTL_ZCULL_MAX_DWORDS], &z.layout, z.metadataAddress, z32, z.reverse, load)) {
-        [self markPushBufferError];
-        return;
-    }
-    [self flushPushBufferWithFlags:kNVGpfifoOptionalZcull];
-    z.active = true;
-#ifdef DEBUG
-    if (_generation->captureTransitions) {
-        _generation->zcullLoads += load;
-        _generation->zcullClears += !load;
-    }
-#endif
-}
-
-- (void)finishZcullWithStore:(BOOL)store {
-    auto &z = _generation->segment.zcull;
-    if (z.active) {
-        store = store && z.backingMatches() && z.resetGeneration == _nvDevice.liveChannelResetGeneration;
-        [self flushPushBufferWithFlags:0];
-        if (!nvmtl_emit_zcull_end([self ensurePushSpaceDwords:NVMTL_ZCULL_END_DWORDS], store)) {
-            [self markPushBufferError];
-            return;
-        }
-        [self flushPushBufferWithFlags:kNVGpfifoOptionalZcull];
-        if (store) {
-            z.active = false;
-            z.stored = true;
-#ifdef DEBUG
-            if (_generation->captureTransitions)
-                ++_generation->zcullStores;
-#endif
-            return;
-        }
-    }
-    z = NVMTLZcullState {};
-}
-
-- (BOOL)beginRenderEncodingWithDwords:(size_t)dwords directClear:(BOOL)directClear {
-    [self promoteCurrentRenderPassHazards];
-    auto *pb = [self reserveEncoderSpace:dwords];
-    if (!pb)
-        return NO;
-    if (_generation->hasEncodedWork) {
-        const bool blit = _generation->lastEncoderKind == NVMTLEncoderKind::Blit;
-        const bool comp = _generation->lastEncoderKind == NVMTLEncoderKind::Compute;
-        const bool producer = blit ? !_generation->usedNonCopyEngine()
-                                   : _generation->lastEncoderKind == NVMTLEncoderKind::Render && _generation->clearOnly;
-        const bool scoped = directClear &&
-                            producer &&
-                            _generation->fenceOps.empty() &&
-                            _generation->pendingGpfifo.empty() &&
-                            _generation->deferredSegments.empty() &&
-                            _generation->packets.empty();
-        if (blit) {
-            if (!nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pb) ||
-                !nvmtl_emit_copy_to_render_barrier(_nvDevice.hwInfo, pb, !scoped))
-                return NO;
-            [self clearPendingRenderHazardState];
-        } else if (comp) {
-            if (!nvmtl_emit_compute_barrier_scoped(_nvDevice.hwInfo, pb, true, true, false, false) ||
-                !nvmtl_emit_copy_to_render_barrier(_nvDevice.hwInfo, pb, true))
-                return NO;
-            [self clearPendingRenderHazardState];
+        } else if (_needSysmemRead) {
+            memcpy(&entry, firstEntry, sizeof(entry));
+            entry.flags |= NVMTL_GPFIFO_FLAG_SYNC;
         } else {
-            if (scoped) {
-                if (!nvmtl_emit_render_transition(pb, true))
-                    return NO;
-            } else {
-                if (!nvmtl_emit_render_to_render_barrier(
-                        _nvDevice.hwInfo, pb, _generation->hadRenderStorageWrites ? true : false))
-                    return NO;
-            }
-            _generation->hadRenderStorageWrites = NO;
-            [self clearPendingRenderHazardState];
+            continue;
         }
-#ifdef DEBUG
-        if (_generation->captureTransitions) {
-            _generation->scopedTransitions += scoped;
-            _generation->fullTransitions += !scoped;
-        }
-#endif
+        memcpy(firstEntry, &entry, sizeof(entry));
     }
-    _generation->curRenderWrittenRtCount = 0u;
-    _generation->curRenderHazardUnknown = YES;
-    _generation->clearOnly = directClear;
-    _generation->computeHazardState.resetAll();
-    _generation->hasEncodedWork = YES;
-    _generation->usedGraphicsEngine = YES;
-    _generation->lastEncoderKind = NVMTLEncoderKind::Render;
+
+    uint32_t submitFlags = NVMTL_SUBMIT_FLAG_EXPLICIT_COH;
+    if (_usedFragmentInterlock) {
+        submitFlags |= NVMTL_SUBMIT_FLAG_FRAGMENT_INTERLOCK;
+    }
+    if (_needSysmemRead) {
+        submitFlags |= NVMTL_SUBMIT_FLAG_SYSMEM_READ;
+    }
+    if (_needSysmemWrite) {
+        submitFlags |= NVMTL_SUBMIT_FLAG_SYSMEM_WRITE;
+    }
+    if (generation != _nvDevice.channelInitGeneration) {
+        return NO;
+    }
+    if (!_usedComputeEngine) {
+        submitFlags |= NVMTL_SUBMIT_FLAG_NO_COMPUTE;
+    }
+    static constexpr uint64_t kInlineSmallBlitMaxBytes = 1ULL << 20;
+    const auto &channel = candidate.usedGraphics ? candidate.graphics : candidate.compute;
+    const BOOL wsForceInlineBlit = nvmtl_is_macos27_windowserver() && !queue.isAsyncCopyQueue;
+    const BOOL channelReady = channel.init.matches(generation);
+    const BOOL inlineSmallBlit = !queue.isAsyncCopyQueue &&
+                                 !_usedNonCopyEngine &&
+                                 _hasEncodedWork &&
+                                 (wsForceInlineBlit || (channelReady && _blitByteVolume < kInlineSmallBlitMaxBytes));
+    if (!_usedNonCopyEngine && (queue.isAsyncCopyQueue || (_hasEncodedWork && !inlineSmallBlit))) {
+        submitFlags |= NVMTL_SUBMIT_FLAG_ASYNC_COPY;
+    } else if (_usedNonCopyEngine || inlineSmallBlit) {
+        if (!candidate.usedGraphics) {
+            submitFlags |= NVMTL_SUBMIT_FLAG_COMPUTE_ONLY;
+        }
+        submitFlags |= ((inlineSmallBlit && channelReady) || channel.submittedSequence) ? NVMTL_SUBMIT_FLAG_REUSE_CHANNEL
+                                                                                        : NVMTL_SUBMIT_FLAG_INIT_CHANNEL;
+    }
+
+    publishPackets(start, _packets, submitFlags);
+    _submission = candidate;
+    _submissionPrepared = YES;
+    [queue promoteSubmissionLocked:_submission];
     return YES;
 }
 
 - (nullable id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:
     (MTLRenderPassDescriptor *)renderPassDescriptor {
-    if (![self canCreateEncoder])
-        return nil;
+    // Idempotently promote the prior render pass's outputs before checking hazards.
+    [self promoteCurrentRenderPassHazards];
+    static const bool sLazyRpBarrier = []() {
+        const char *e = getenv("NVMTL_LAZY_RP_BARRIER");
+        if (nvmtl_is_macos27_windowserver()) {
+            return (e && e[0] == '1');
+        }
+        return !(e && e[0] == '0');
+    }();
+    const BOOL recordHazards = (sLazyRpBarrier && renderPassDescriptor != nil) ? YES : NO;
+    BOOL hadEntryBarrier = NO;
+    BOOL checkPrevRender = NO;
+    if (_hasEncodedWork) {
+        if (_lastEncoderKind == NVMTLEncoderKind::Blit) {
+            NVMTLPushBuf *pb = [self ensurePushSpaceDwords:24u];
+            nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pb);
+            nvmtl_emit_copy_to_render_barrier(_nvDevice.hwInfo, pb, true);
+            [self clearPendingRenderHazardState];
+            hadEntryBarrier = YES;
+        } else if (_lastEncoderKind == NVMTLEncoderKind::Compute) {
+            NVMTLPushBuf *pb = [self ensurePushSpaceDwords:24u];
+            nvmtl_emit_compute_barrier_scoped(_nvDevice.hwInfo, pb, true, true, false, false);
+            nvmtl_emit_copy_to_render_barrier(_nvDevice.hwInfo, pb, true);
+            [self clearPendingRenderHazardState];
+            hadEntryBarrier = YES;
+        } else if (!recordHazards) {
+            NVMTLPushBuf *pb = [self ensurePushSpaceDwords:24u];
+            nvmtl_emit_render_to_render_barrier(_nvDevice.hwInfo, pb, _hadRenderStorageWrites ? true : false);
+            _hadRenderStorageWrites = NO;
+            [self clearPendingRenderHazardState];
+            hadEntryBarrier = YES;
+        } else {
+            checkPrevRender = YES;
+        }
+    }
+    _curRenderWrittenRtCount = 0u;
+    _curRenderHazardUnknown = recordHazards ? NO : YES;
+    _computeHazardState.resetAll();
+    _hasEncodedWork = YES;
+    _needEndOfSegmentFlush = YES;
+    _lastComputeWasConcurrent = NO;
+    _usedNonCopyEngine = YES;
+    _usedGraphicsEngine = YES;
+    _lastEncoderKind = NVMTLEncoderKind::Render;
     NVMTLRenderCommandEncoder *enc = [[NVMTLRenderCommandEncoder alloc] initWithCommandBuffer:self
-                                                                                   descriptor:renderPassDescriptor];
-    return [self activateEncoder:enc];
+                                                                                   descriptor:renderPassDescriptor
+                                                                              hadEntryBarrier:hadEntryBarrier
+                                                                                recordHazards:recordHazards
+                                                                              checkPrevRender:checkPrevRender];
+    static const BOOL sHasSetCurEnc =
+        [MTLIOAccelCommandBuffer instancesRespondToSelector:@selector(setCurrentCommandEncoder:)];
+    if (enc && sHasSetCurEnc) {
+        [self setCurrentCommandEncoder:enc];
+    }
+    return static_cast<id<MTLRenderCommandEncoder>>(enc);
+}
+
+- (void)prepareTransitionToComputeWithDispatchType:(MTLDispatchType)dispatchType {
+    if (!_hasEncodedWork) {
+        return;
+    }
+    if (_lastEncoderKind == NVMTLEncoderKind::Compute) {
+        if (_computeHazardState.hasDispatched &&
+            (dispatchType == MTLDispatchTypeConcurrent || _lastComputeWasConcurrent ||
+             _computeHazardState.anyUnknownWrite)) {
+            NVMTLPushBuf *pb = [self ensurePushSpaceDwords:24u];
+            const bool invTex = _computeHazardState.wroteAnyTex || _computeHazardState.anyUnknownWrite ||
+                                _computeHazardState.pendingTextureInvalidation;
+            const bool invConst =
+                _computeHazardState.dirtyConstUnknown || !_computeHazardState.dirtyConstBufRanges.empty() ||
+                _computeHazardState.pendingConstantInvalidation;
+            nvmtl_emit_compute_barrier_scoped(_nvDevice.hwInfo, pb, true, true, invTex, invConst);
+            _computeHazardState.resetAfterBarrier(invTex, invConst);
+        }
+        return;
+    }
+    NVMTLPushBuf *pb = [self ensurePushSpaceDwords:24u];
+    if (_lastEncoderKind == NVMTLEncoderKind::Blit) {
+        nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pb);
+        nvmtl_emit_compute_barrier_scoped(_nvDevice.hwInfo, pb, false, true, true, true);
+    } else {
+        nvmtl_emit_render_to_compute_barrier(_nvDevice.hwInfo, pb, _hadRenderStorageWrites ? true : false);
+        _hadRenderStorageWrites = NO;
+    }
+    [self promoteCurrentRenderPassHazards];
+    [self clearPendingRenderHazardState];
+    _computeHazardState.resetAll();
 }
 
 - (nullable id<MTLComputeCommandEncoder>)computeCommandEncoder {
     return [self computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
 }
 
-- (BOOL)beginComputeEncodingWithDispatchType:(MTLDispatchType)dispatchType dwords:(size_t)dwords {
-    if (_generation->segment.zcull.root)
-        [self finishZcullWithStore:NO];
-    auto *pb = [self reserveEncoderSpace:dwords];
-    if (!pb)
-        return NO;
-    if (_generation->lastEncoderKind == NVMTLEncoderKind::Compute) {
-        auto &hazards = _generation->computeHazardState;
-        if (hazards.hasDispatched && (dispatchType == MTLDispatchTypeConcurrent || hazards.anyUnknownWrite)) {
-            const bool invTex = hazards.wroteAnyTex || hazards.anyUnknownWrite;
-            const bool invConst = hazards.dirtyConstUnknown || !hazards.dirtyConstBufRanges.empty();
-            if (!nvmtl_emit_compute_barrier_scoped(_nvDevice.hwInfo, pb, true, true, invTex, invConst))
-                return NO;
-            hazards.resetAfterBarrier(invConst, invTex);
-        }
-    } else if (_generation->hasEncodedWork) {
-        if (_generation->lastEncoderKind == NVMTLEncoderKind::Blit) {
-            if (!nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pb) ||
-                !nvmtl_emit_compute_barrier_scoped(_nvDevice.hwInfo, pb, false, true, true, true))
-                return NO;
-        } else {
-            if (!nvmtl_emit_render_to_compute_barrier(
-                    _nvDevice.hwInfo, pb, _generation->hadRenderStorageWrites ? true : false))
-                return NO;
-            _generation->hadRenderStorageWrites = NO;
-        }
-        [self promoteCurrentRenderPassHazards];
-        [self clearPendingRenderHazardState];
-        _generation->computeHazardState.resetAll();
-    }
-    [self invalidateAllRtSnapshots];
-    _generation->hasEncodedWork = YES;
-    [self markUsedComputeEngine];
-    if (nvmtl_is_macos27_windowserver()) {
-        // Keep macOS 27 WindowServer compute passes on the single GR channel.
-        _generation->usedGraphicsEngine = YES;
-    }
-    _generation->lastEncoderKind = NVMTLEncoderKind::Compute;
-    return YES;
-}
-
-- (nullable id<MTLComputeCommandEncoder>)computeEncoderWithType:(MTLDispatchType)dispatchType
-                                                     descriptor:(nullable MTLComputePassDescriptor *)descriptor {
-    if (![self canCreateEncoder])
-        return nil;
-    NVMTLComputeCommandEncoder *enc =
-        [[NVMTLComputeCommandEncoder alloc] initWithCommandBuffer:self
-                                                     dispatchType:descriptor ? descriptor.dispatchType : dispatchType
-                                                       descriptor:descriptor];
-    return [self activateEncoder:enc];
-}
-
 - (nullable id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)dispatchType {
-    return [self computeEncoderWithType:dispatchType descriptor:nil];
+    [self prepareTransitionToComputeWithDispatchType:dispatchType];
+    [self invalidateAllRtSnapshots];
+    _hasEncodedWork = YES;
+    _needEndOfSegmentFlush = YES;
+    _lastComputeWasConcurrent = (dispatchType == MTLDispatchTypeConcurrent);
+    _usedNonCopyEngine = YES;
+    _usedComputeEngine = YES;
+    if (nvmtl_is_macos27_windowserver()) {
+        // Keep macOS 27 WindowServer compute passes on the single GR channel (no GR<->Compute channel switch).
+        _usedGraphicsEngine = YES;
+    }
+    _lastEncoderKind = NVMTLEncoderKind::Compute;
+    NVMTLComputeCommandEncoder *enc = [[NVMTLComputeCommandEncoder alloc] initWithCommandBuffer:self
+                                                                                   dispatchType:dispatchType];
+    static const BOOL sHasSetCurEnc =
+        [MTLIOAccelCommandBuffer instancesRespondToSelector:@selector(setCurrentCommandEncoder:)];
+    if (enc && sHasSetCurEnc) {
+        [self setCurrentCommandEncoder:enc];
+    }
+    return static_cast<id<MTLComputeCommandEncoder>>(enc);
 }
 
 - (nullable id<MTLComputeCommandEncoder>)computeCommandEncoderWithDescriptor:
     (MTLComputePassDescriptor *)computePassDescriptor {
-    return [self computeEncoderWithType:MTLDispatchTypeSerial descriptor:computePassDescriptor];
-}
-
-- (BOOL)beginBlitEncodingWithDwords:(size_t)dwords {
-    if (_generation->segment.zcull.root)
-        [self finishZcullWithStore:NO];
-    auto *pb = [self reserveEncoderSpace:dwords];
-    if (!pb)
-        return NO;
-    if (_generation->hasEncodedWork) {
-        if (_generation->lastEncoderKind == NVMTLEncoderKind::Blit) {
-            if (!nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pb))
-                return NO;
-        } else if (_generation->lastEncoderKind == NVMTLEncoderKind::Compute) {
-            if (!nvmtl_emit_compute_barrier_scoped(_nvDevice.hwInfo, pb, true, true, false, false))
-                return NO;
-        } else {
-            if (!nvmtl_emit_render_to_copy_barrier(
-                    _nvDevice.hwInfo, pb, _generation->hadRenderStorageWrites ? true : false))
-                return NO;
-            _generation->hadRenderStorageWrites = NO;
-        }
-        [self promoteCurrentRenderPassHazards];
-        [self clearPendingRenderHazardState];
+    const MTLDispatchType dt = computePassDescriptor ? computePassDescriptor.dispatchType : MTLDispatchTypeSerial;
+    [self prepareTransitionToComputeWithDispatchType:dt];
+    [self invalidateAllRtSnapshots];
+    _hasEncodedWork = YES;
+    _needEndOfSegmentFlush = YES;
+    _lastComputeWasConcurrent = (dt == MTLDispatchTypeConcurrent);
+    _usedNonCopyEngine = YES;
+    _usedComputeEngine = YES;
+    if (nvmtl_is_macos27_windowserver()) {
+        _usedGraphicsEngine = YES;
     }
-    _generation->computeHazardState.resetAll();
-    _generation->hasEncodedWork = YES;
-    _generation->lastEncoderKind = NVMTLEncoderKind::Blit;
-    return YES;
+    _lastEncoderKind = NVMTLEncoderKind::Compute;
+    NVMTLComputeCommandEncoder *enc = [[NVMTLComputeCommandEncoder alloc] initWithCommandBuffer:self
+                                                                                     descriptor:computePassDescriptor];
+    static const BOOL sHasSetCurEnc =
+        [MTLIOAccelCommandBuffer instancesRespondToSelector:@selector(setCurrentCommandEncoder:)];
+    if (enc && sHasSetCurEnc) {
+        [self setCurrentCommandEncoder:enc];
+    }
+    return static_cast<id<MTLComputeCommandEncoder>>(enc);
 }
 
 - (nullable id<MTLBlitCommandEncoder>)blitCommandEncoder {
@@ -3295,509 +3316,444 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
 }
 
 - (nullable id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)blitPassDescriptor {
-    if (![self canCreateEncoder])
-        return nil;
+    if (_hasEncodedWork) {
+        NVMTLPushBuf *pb = [self ensurePushSpaceDwords:24u];
+        if (_lastEncoderKind == NVMTLEncoderKind::Blit) {
+            nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pb);
+        } else if (_lastEncoderKind == NVMTLEncoderKind::Compute) {
+            nvmtl_emit_compute_barrier_scoped(_nvDevice.hwInfo, pb, true, true, false, false);
+        } else {
+            nvmtl_emit_render_to_copy_barrier(_nvDevice.hwInfo, pb, _hadRenderStorageWrites ? true : false);
+            _hadRenderStorageWrites = NO;
+        }
+        [self promoteCurrentRenderPassHazards];
+        [self clearPendingRenderHazardState];
+    }
+    _computeHazardState.resetAll();
+    _hasEncodedWork = YES;
+    _needEndOfSegmentFlush = YES;
+    _lastComputeWasConcurrent = NO;
+    _lastEncoderKind = NVMTLEncoderKind::Blit;
     NVMTLBlitCommandEncoder *enc = [[NVMTLBlitCommandEncoder alloc] initWithCommandBuffer:self
                                                                                descriptor:blitPassDescriptor];
-    return [self activateEncoder:enc];
+    static const BOOL sHasSetCurEnc =
+        [MTLIOAccelCommandBuffer instancesRespondToSelector:@selector(setCurrentCommandEncoder:)];
+    if (enc && sHasSetCurEnc) {
+        [self setCurrentCommandEncoder:enc];
+    }
+    return static_cast<id<MTLBlitCommandEncoder>>(enc);
 }
 
 - (nullable id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:
     (MTLRenderPassDescriptor *)renderPassDescriptor {
-    if (![self canCreateEncoder])
-        return nil;
     if (!renderPassDescriptor) {
         return nil;
     }
+    if (_hasEncodedWork) {
+        NVMTLPushBuf *pb = [self ensurePushSpaceDwords:24u];
+        if (_lastEncoderKind == NVMTLEncoderKind::Blit) {
+            nvmtl_emit_copy_barrier(_nvDevice.hwInfo, pb);
+            nvmtl_emit_copy_to_render_barrier(_nvDevice.hwInfo, pb, true);
+        } else if (_lastEncoderKind == NVMTLEncoderKind::Compute) {
+            nvmtl_emit_compute_barrier_scoped(_nvDevice.hwInfo, pb, true, true, false, false);
+            nvmtl_emit_copy_to_render_barrier(_nvDevice.hwInfo, pb, true);
+        } else {
+            nvmtl_emit_render_to_render_barrier(_nvDevice.hwInfo, pb, _hadRenderStorageWrites ? true : false);
+            _hadRenderStorageWrites = NO;
+        }
+        [self promoteCurrentRenderPassHazards];
+        [self clearPendingRenderHazardState];
+    }
+    _curRenderWrittenRtCount = 0u;
+    _curRenderHazardUnknown = YES;
+    _computeHazardState.resetAll();
+    [self invalidateAllRtSnapshots];
+    _hasEncodedWork = YES;
+    _needEndOfSegmentFlush = YES;
+    _lastComputeWasConcurrent = NO;
+    _usedNonCopyEngine = YES;
+    _usedGraphicsEngine = YES;
+    _lastEncoderKind = NVMTLEncoderKind::Render;
     NVMTLParallelRenderCommandEncoder *enc =
         [[NVMTLParallelRenderCommandEncoder alloc] initWithCommandBuffer:self
                                                     renderPassDescriptor:renderPassDescriptor];
-    return [self activateEncoder:enc];
+    static const BOOL sHasSetCurEnc =
+        [MTLIOAccelCommandBuffer instancesRespondToSelector:@selector(setCurrentCommandEncoder:)];
+    if (enc && sHasSetCurEnc) {
+        [self setCurrentCommandEncoder:enc];
+    }
+    return static_cast<id<MTLParallelRenderCommandEncoder>>(enc);
 }
 
 - (nullable id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoder {
     return nil;
 }
 
-- (nullable id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoderWithDescriptor:
-    (MTLResourceStatePassDescriptor *)descriptor {
-    return nil;
-}
-
-- (nullable id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoder {
-    return [self canCreateEncoder] ? [super accelerationStructureCommandEncoder] : nil;
-}
-
-- (nullable id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoderWithDescriptor:
-    (MTLAccelerationStructurePassDescriptor *)descriptor {
-    return [self canCreateEncoder] ? [super accelerationStructureCommandEncoderWithDescriptor:descriptor] : nil;
-}
-
-- (nullable id<MTLBlitCommandEncoder>)progressTrackingBlitCommandEncoder {
-    return [self canCreateEncoder] && [MTLIOAccelCommandBuffer instancesRespondToSelector:_cmd]
-               ? [super progressTrackingBlitCommandEncoder]
-               : nil;
-}
-
-- (nullable id<MTLComputeCommandEncoder>)progressTrackingComputeCommandEncoder {
-    return [self canCreateEncoder] && [MTLIOAccelCommandBuffer instancesRespondToSelector:_cmd]
-               ? [super progressTrackingComputeCommandEncoder]
-               : nil;
-}
-
-- (nullable id<MTLRenderCommandEncoder>)progressTrackingRenderCommandEncoder {
-    return [self canCreateEncoder] && [MTLIOAccelCommandBuffer instancesRespondToSelector:_cmd]
-               ? [super progressTrackingRenderCommandEncoder]
-               : nil;
-}
-
-- (void)finishVendorEncoder:(id)encoder {
-    if (_generation->lastEncoderKind == NVMTLEncoderKind::Render) {
+- (void)didEndCommandEncoder {
+    if (_lastEncoderKind == NVMTLEncoderKind::Render) {
         [self promoteCurrentRenderPassHazards];
     }
-    if (_generation->liveEncoder == encoder)
-        _generation->liveEncoder = nil;
-}
-
-- (void)flushVendorWork {
-    if (_generation->liveEncoder)
-        _generation->pbOverflowError = YES;
-    _generation->clearOnly = false;
-    [self flushPendingGpfifoToStorage];
-    _generation->computeHazardState.resetAll();
-}
-
-- (void)writeBoundary:(const NVMTLBoundary &)boundary {
-    using Kind = NVMTLBoundary::Kind;
-    const bool reserves = boundary.kind != Kind::CommitEncoder && boundary.kind != Kind::Timestamp;
-    if (reserves && _generation->packetBase && ![self hasKernelReservation]) {
-        _generation->pbOverflowError = YES;
-        return;
-    }
-    _generation->reserveNativeCommand = reserves;
-    switch (boundary.kind) {
-    case Kind::CommitEncoder:
-        [super commitEncoder];
-        break;
-    case Kind::Signal:
-        [super encodeSignalEvent:boundary.event value:boundary.value];
-        break;
-    case Kind::Wait:
-        [super encodeWaitForEvent:boundary.event value:boundary.value];
-        break;
-    case Kind::TimedWait:
-        [super encodeWaitForEvent:boundary.event value:boundary.value timeout:boundary.timeout];
-        break;
-    case Kind::Timestamp:
-        if ([self ensureKernelRoom:sizeof(NVMTLTimestampCommand)])
-            [super kernelCommandCollectTimeStamp];
-        else
-            _generation->pbOverflowError = YES;
-        break;
-    case Kind::Abort:
-        [super encodeConditionalAbortEvent:boundary.event];
-        break;
-    }
-    _generation->reserveNativeCommand = false;
-}
-
-- (void)finishRecordedSegment:(NVMTLRecordedSegment &)record residency:(NSArray<NSArray *> *)residency {
-    auto *storage = resolveCmdBufStorage(self);
-    if (!_generation->segment.active() &&
-        record.resources.empty() &&
-        record.packets.empty() &&
-        record.templateDemand.empty() &&
-        record.pteRequirements.empty())
-        return;
-    if (!_generation->pbOverflowError && [self ensureSegmentBegunWithStorage:storage]) {
-        for (const auto &resource : record.resources)
-            [self registerResource:resource.info usage:resource.usage];
-        for (auto &packet : record.packets)
-            [self stagePacket:packet.bytes.data()
-                         size:packet.bytes.size()
-                      storage:storage
-                     prologue:packet.prologue
-                  hasInitSlot:packet.hasInitSlot ? YES : NO];
-        static_cast<NVMTLRecordedSegment &>(_generation->segment) = std::move(record);
-    }
-    [self finishActiveSegmentWithStorage:storage residency:residency];
-}
-
-- (BOOL)closeVendorSegment {
-    auto *residency = _generation->segment.active() ? [self residencySnapshot] : nil;
-    if (_generation->deferredSegments.empty()) {
-        [self finishActiveSegmentWithStorage:resolveCmdBufStorage(self) residency:residency];
-    } else {
-        std::vector<NVMTLDeferredSegment> pending;
-        pending.swap(_generation->deferredSegments);
-        auto tail = _generation->segment.takeRecording();
-        for (auto &item : pending) {
-            [self finishRecordedSegment:item.segment residency:residency];
-            if (_generation->pbOverflowError)
-                return NO;
-            [self writeBoundary:item.boundary];
-            if (_generation->pbOverflowError)
-                return NO;
+    static const bool sCoalesceEncoders = []() {
+        const char *e = getenv("NVMTL_COALESCE_ENCODERS");
+        if (nvmtl_is_macos27_glass_ui_client()) {
+            return (e && e[0] == '1');
         }
-        [self finishRecordedSegment:tail residency:residency];
-    }
-    if (_generation->storage && _generation->storage != resolveCmdBufStorage(self))
-        _generation->pbOverflowError = YES;
-    return !_generation->pbOverflowError;
-}
-
-- (void)recordBoundary:(NVMTLBoundary)boundary {
-    if (![self nv_isRecording])
-        return;
-    [self flushVendorWork];
-    if (_generation->pbOverflowError)
-        return;
-    auto &segment = _generation->segment;
-    auto &pending = _generation->deferredSegments;
-    // Metal attaches the queue's current residency sets at command-buffer commit.
-    bool defer = !segment.templateDemand.empty() || !pending.empty();
-    if (@available(macOS 15.0, *))
-        defer |= segment.active();
-    if (defer) {
-        if (!appendCommandRecord(pending, {segment.takeRecording(), boundary}))
-            _generation->pbOverflowError = YES;
-    } else if ([self closeVendorSegment]) {
-        [self writeBoundary:boundary];
+        return !(e && e[0] == '0');
+    }();
+    if (!sCoalesceEncoders || _pendingGpfifo.size() >= 64u) {
+        [self flushPendingGpfifoToStorage];
+        [self finishActiveSegmentWithStorage:resolveCmdBufStorage(self)];
     }
 }
 
 - (void)commitEncoder {
-    [self recordBoundary:{NVMTLBoundary::Kind::CommitEncoder, nil, 0, 0}];
-}
-
-- (BOOL)prepareKernelWriter {
-    if (![self nv_isRecording])
-        return NO;
-    [self flushVendorWork];
-    if (![self closeVendorSegment])
-        return NO;
-    // Pointer-only storage needs the native reservation result to relocate earlier packets.
-    if (_generation->packetBase && ![self hasKernelReservation]) {
-        _generation->pbOverflowError = YES;
-        return NO;
+    [self didEndCommandEncoder];
+    if ([MTLIOAccelCommandBuffer instancesRespondToSelector:_cmd]) {
+        [super commitEncoder];
     }
-    return YES;
-}
-
-- (void)setProtectionOptions:(NSUInteger)options {
-    if (![self prepareKernelWriter])
-        return;
-    [super setProtectionOptions:options];
-}
-
-- (void)_debugBytes:(const char *)bytes length:(NSUInteger)length output_type:(unsigned int)type {
-    if (![self prepareKernelWriter])
-        return;
-    [super _debugBytes:bytes length:length output_type:type];
-}
-
-- (void)encodeSubmitSleepMS:(unsigned int)milliseconds {
-    if (![self prepareKernelWriter])
-        return;
-    [super encodeSubmitSleepMS:milliseconds];
 }
 
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {
-    [self recordBoundary:{NVMTLBoundary::Kind::Signal, event, value, 0}];
+    // Flush and close any open vendor segment before MTLIOAccelCommandBuffer emits its own event segment.
+    [self trackPendingResidencySets];
+    [self flushPendingGpfifoToStorage];
+    [self finishActiveSegmentWithStorage:resolveCmdBufStorage(self)];
+    [super encodeSignalEvent:event value:value];
 }
 
 - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value {
+    _wsHasEventWait = YES;
+    [self flushPendingGpfifoToStorage];
+    [self finishActiveSegmentWithStorage:resolveCmdBufStorage(self)];
+    _computeHazardState.resetAll();
     [self invalidateAllRtSnapshots];
-    [self recordBoundary:{NVMTLBoundary::Kind::Wait, event, value, 0}];
+    [super encodeWaitForEvent:event value:value];
 }
 
 - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value timeout:(unsigned int)timeout {
-    if (![self nv_isRecording])
-        return;
-    if (![MTLIOAccelCommandBuffer instancesRespondToSelector:_cmd]) {
-        _generation->pbOverflowError = YES;
-        return;
-    }
+    _wsHasEventWait = YES;
+    [self flushPendingGpfifoToStorage];
+    [self finishActiveSegmentWithStorage:resolveCmdBufStorage(self)];
+    _computeHazardState.resetAll();
     [self invalidateAllRtSnapshots];
-    [self recordBoundary:{NVMTLBoundary::Kind::TimedWait, event, value, timeout}];
+    if ([MTLIOAccelCommandBuffer instancesRespondToSelector:_cmd]) {
+        [super encodeWaitForEvent:event value:value timeout:timeout];
+    } else {
+        [super encodeWaitForEvent:event value:value];
+    }
 }
 
 - (void)encodeConditionalAbortEvent:(id<MTLEvent>)event {
-    [self recordBoundary:{NVMTLBoundary::Kind::Abort, event, 0, 0}];
+    _wsHasEventWait = YES;
+    [self flushPendingGpfifoToStorage];
+    [self finishActiveSegmentWithStorage:resolveCmdBufStorage(self)];
+    _computeHazardState.resetAll();
+    if ([MTLIOAccelCommandBuffer instancesRespondToSelector:_cmd]) {
+        [super encodeConditionalAbortEvent:event];
+    }
 }
 
-- (void)setSegmentListLockedPeerIndex:(unsigned int)index {
-    if (![self prepareKernelWriter])
-        return;
-    [super setSegmentListLockedPeerIndex:index];
+- (void)presentDrawable:(id<MTLDrawable>)drawable {
+    [self flushPendingGpfifoToStorage];
+    [self finishActiveSegmentWithStorage:resolveCmdBufStorage(self)];
+    if (drawable) {
+        [self retainDriverObject:drawable];
+    }
+    [super presentDrawable:drawable];
+}
+
+- (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)presentationTime {
+    [self flushPendingGpfifoToStorage];
+    [self finishActiveSegmentWithStorage:resolveCmdBufStorage(self)];
+    if (drawable) {
+        [self retainDriverObject:drawable];
+    }
+    [super presentDrawable:drawable atTime:presentationTime];
+}
+
+- (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)duration {
+    [self flushPendingGpfifoToStorage];
+    [self finishActiveSegmentWithStorage:resolveCmdBufStorage(self)];
+    if (drawable) {
+        [self retainDriverObject:drawable];
+    }
+    [super presentDrawable:drawable afterMinimumDuration:duration];
+}
+
+- (void)presentDrawable:(id<MTLDrawable>)drawable options:(id)options {
+    [self flushPendingGpfifoToStorage];
+    [self finishActiveSegmentWithStorage:resolveCmdBufStorage(self)];
+    if (drawable) {
+        [self retainDriverObject:drawable];
+    }
+    static const BOOL sSuperHas =
+        [MTLIOAccelCommandBuffer instancesRespondToSelector:@selector(presentDrawable:options:)];
+    if (sSuperHas) {
+        [super presentDrawable:drawable options:options];
+    } else {
+        [super presentDrawable:drawable];
+    }
 }
 
 - (void)addPurgedResource:(id)resource {
-    if ([self nv_isRecording]) {
+    static const BOOL sSuperHas =
+        [MTLIOAccelCommandBuffer instancesRespondToSelector:@selector(addPurgedResource:)];
+    if (sSuperHas) {
         [super addPurgedResource:resource];
-        _generation->pendingPurge = true;
     }
 }
 
 - (void)addPurgedHeap:(id)heap {
-    if ([self nv_isRecording] && [heap isKindOfClass:[MTLIOAccelHeap class]]) {
+    static const BOOL sSuperHas =
+        [MTLIOAccelCommandBuffer instancesRespondToSelector:@selector(addPurgedHeap:)];
+    if (sSuperHas && [heap isKindOfClass:[MTLIOAccelHeap class]]) {
         [super addPurgedHeap:heap];
-        _generation->pendingPurge = true;
     }
 }
 
 - (void)_encodePurgedResources {
-    if (![self prepareKernelWriter])
-        return;
-    _generation->pendingPurge = false;
-    [super _encodePurgedResources];
+    [self flushAndFinishSegmentForKernelCommand];
+    static const BOOL sSuperHas =
+        [MTLIOAccelCommandBuffer instancesRespondToSelector:@selector(_encodePurgedResources)];
+    if (sSuperHas) {
+        [super _encodePurgedResources];
+    }
+}
+
+- (void)flushAndFinishSegmentForKernelCommand {
+    [self flushPendingGpfifoToStorage];
+    if (_segmentActive) {
+        [self trackPendingResidencySets];
+        [self finishActiveSegmentWithStorage:resolveCmdBufStorage(self)];
+    }
+}
+
+- (void)setProtectionOptions:(uint64_t)protectionOptions {
+    // MTLIOAccelCommandBuffer writes a kernel command packet via BeginKernelCommands/EndKernelCommands,
+    // which closes any open segment list and zeroes storage+0x58..+0x68. Flush and end our active
+    // vendor segment first so staged work is preserved and finishActiveSegmentWithStorage: never
+    // calls EndSegment on a NULL segmentListPointer.
+    [self flushAndFinishSegmentForKernelCommand];
+    static const BOOL sSuperHas =
+        [MTLIOAccelCommandBuffer instancesRespondToSelector:@selector(setProtectionOptions:)];
+    if (sSuperHas) {
+        [super setProtectionOptions:protectionOptions];
+    }
+}
+
+- (void)encodeSubmitSleepMS:(unsigned int)ms {
+    [self flushAndFinishSegmentForKernelCommand];
+    static const BOOL sSuperHas =
+        [MTLIOAccelCommandBuffer instancesRespondToSelector:@selector(encodeSubmitSleepMS:)];
+    if (sSuperHas) {
+        [super encodeSubmitSleepMS:ms];
+    }
+}
+
+- (void)setSegmentListLockedPeerIndex:(unsigned int)peerIndex {
+    [self flushAndFinishSegmentForKernelCommand];
+    static const BOOL sSuperHas =
+        [MTLIOAccelCommandBuffer instancesRespondToSelector:@selector(setSegmentListLockedPeerIndex:)];
+    if (sSuperHas) {
+        [super setSegmentListLockedPeerIndex:peerIndex];
+    }
+}
+
+- (void)_debugBytes:(nullable const char *)bytes length:(NSUInteger)length output_type:(unsigned int)outputType {
+    [self flushAndFinishSegmentForKernelCommand];
+    static const BOOL sSuperHas =
+        [MTLIOAccelCommandBuffer instancesRespondToSelector:@selector(_debugBytes:length:output_type:)];
+    if (sSuperHas) {
+        [super _debugBytes:bytes length:length output_type:outputType];
+    }
 }
 
 - (void)kernelCommandCollectTimeStamp {
-    const NVMTLBoundary timestamp {NVMTLBoundary::Kind::Timestamp, nil, 0, 0};
-    if ([self nv_isRecording])
-        [self recordBoundary:timestamp];
-    else if (_generation && std::exchange(_generation->collectTimestamp, false))
-        [self writeBoundary:timestamp];
+    [self flushAndFinishSegmentForKernelCommand];
+    static const BOOL sSuperHas =
+        [MTLIOAccelCommandBuffer instancesRespondToSelector:@selector(kernelCommandCollectTimeStamp)];
+    if (sSuperHas) {
+        [super kernelCommandCollectTimeStamp];
+    }
 }
 
 - (void)enqueue {
-    if (![self nv_isRecording] || _generation->enqueued)
-        return;
-    _generation->enqueued = true;
-    [self registerFenceOperationsFrom:0];
-    [super enqueue];
+    if (!_enqueued) {
+        _enqueued = true;
+        [self registerFenceOperationsFrom:0u];
+    }
+    static const BOOL sSuperHas = [MTLIOAccelCommandBuffer instancesRespondToSelector:@selector(enqueue)];
+    if (sSuperHas) {
+        [super enqueue];
+    }
 }
 
-- (BOOL)commitAndWaitUntilSubmitted {
-    return [self nv_isRecording] && [super commitAndWaitUntilSubmitted];
-}
-
-- (void)commitAndHold {
-    if ([self nv_isRecording])
-        [super commitAndHold];
-}
-
-- (void)commitWithDeadline:(uint64_t)deadline {
-    if (![self nv_isRecording])
-        return;
-    if ([MTLIOAccelCommandBuffer instancesRespondToSelector:_cmd])
-        [super commitWithDeadline:deadline];
-    else
-        [self commit];
-}
-
-- (BOOL)commitAndWaitUntilSubmittedWithDeadline:(uint64_t)deadline {
-    if (![self nv_isRecording])
-        return NO;
-    return [MTLIOAccelCommandBuffer instancesRespondToSelector:_cmd]
-               ? [super commitAndWaitUntilSubmittedWithDeadline:deadline]
-               : [super commitAndWaitUntilSubmitted];
-}
-
-- (void)pushDebugGroup:(NSString *)string {
-    if ([self nv_isRecording])
-        [super pushDebugGroup:string];
-}
-
-- (void)popDebugGroup {
-    if ([self nv_isRecording])
-        [super popDebugGroup];
-}
-
-- (void)addSynchronizationNotification:(BOOL (^)(id, const void *))notification {
-    if ([self nv_isRecording])
-        [super addSynchronizationNotification:notification];
-}
-
-- (void)addCompletedHandler:(MTLCommandBufferHandler)block {
-    if ([self nv_isRecording])
-        [super addCompletedHandler:block];
-}
-
-- (void)addScheduledHandler:(MTLCommandBufferHandler)block {
-    if (![self nv_isRecording]) {
-        if (block && _generation && std::exchange(_generation->replaying, nullptr))
-            [super addScheduledHandler:block];
+- (void)prepareForCommitOnce {
+    if (_preparedForCommit) {
         return;
     }
-    if (_generation->pendingScheduledEvents.empty()) {
-        [super addScheduledHandler:block];
-        return;
-    }
-    NVMTLScheduledEvent event {NVMTLScheduledEvent::Kind::Handler, nil, 0, nil, block};
-    if (!appendCommandRecord(_generation->pendingScheduledEvents, std::move(event)))
-        _generation->pbOverflowError = YES;
-}
-
-- (void)recordPresentation:(NVMTLScheduledEvent)event {
-    if (![self nv_isRecording])
-        return;
+    _preparedForCommit = YES;
+    [self trackPendingResidencySets];
     [self flushPendingGpfifoToStorage];
-    if (!appendCommandRecord(_generation->pendingScheduledEvents, std::move(event)))
-        _generation->pbOverflowError = YES;
-}
-
-- (void)presentDrawable:(id<MTLDrawable>)drawable {
-    [self recordPresentation:NVMTLScheduledEvent {NVMTLScheduledEvent::Kind::Immediate, drawable, 0, nil, nil}];
-}
-
-- (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)time {
-    [self recordPresentation:NVMTLScheduledEvent {NVMTLScheduledEvent::Kind::AtTime, drawable, time, nil, nil}];
-}
-
-- (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)duration {
-    [self recordPresentation:NVMTLScheduledEvent {
-                                 NVMTLScheduledEvent::Kind::AfterMinimumDuration, drawable, duration, nil, nil}];
-}
-
-- (void)presentDrawable:(id<MTLDrawable>)drawable options:(id)options {
-    // Metal may remap an immediate or timed presentation to the options selector.
-    if (_generation && _generation->replaying && drawable && _generation->replaying->drawable == drawable) {
-        [super presentDrawable:drawable options:options];
-        return;
+    [self finishActiveSegmentWithStorage:resolveCmdBufStorage(self)];
+    if (!_enqueued) {
+        [self registerFenceOperationsFrom:0u];
     }
-    if (![self nv_isRecording])
-        return;
-    if (![MTLIOAccelCommandBuffer instancesRespondToSelector:_cmd]) {
-        _generation->pbOverflowError = YES;
-        return;
-    }
-    [self
-        recordPresentation:NVMTLScheduledEvent {NVMTLScheduledEvent::Kind::Options, drawable, 0, [options copy], nil}];
-}
-
-- (void)replayScheduledEvents {
-    // Native presentation handlers retain the buffer. Defer the FIFO suffix until commit.
-    using Kind = NVMTLScheduledEvent::Kind;
-    for (const auto &event : _generation->pendingScheduledEvents) {
-        _generation->replaying = event.kind == Kind::Handler ? nullptr : &event;
-        switch (event.kind) {
-        case Kind::Immediate:
-            [super presentDrawable:event.drawable];
-            break;
-        case Kind::AtTime:
-            [super presentDrawable:event.drawable atTime:event.time];
-            break;
-        case Kind::AfterMinimumDuration:
-            [super presentDrawable:event.drawable afterMinimumDuration:event.time];
-            break;
-        case Kind::Options:
-            [super presentDrawable:event.drawable options:event.options];
-            break;
-        case Kind::Handler:
-            [super addScheduledHandler:event.handler];
-            break;
+    if (_nvDevice) {
+        if (!_countedInFlight.exchange(true, std::memory_order_acq_rel)) {
+            _commitSeq = [_nvDevice commandBufferDidCommit];
+        } else if (_commitSeq == 0u) {
+            _commitSeq = [_nvDevice commandBufferAssignCommitSeq];
         }
-        _generation->replaying = nullptr;
     }
-    _generation->pendingScheduledEvents.clear();
-}
-
-- (BOOL)prepareForCommitOnce {
-    if (!_generation)
-        return NO;
-    if (_generation->phase == NVMTLGenerationPhase::Prepared)
-        return YES;
-    NVMTLGenerationPhase recording = NVMTLGenerationPhase::Recording;
-    if (!_generation->phase.compare_exchange_strong(recording, NVMTLGenerationPhase::Preparing))
-        return NO;
-    if (!_generation->storage)
-        _generation->storage = resolveCmdBufStorage(self);
-    if (!_generation->pendingScheduledEvents.empty())
-        [self replayScheduledEvents];
-    [self flushVendorWork];
-    [self closeVendorSegment];
-    // Drain the native purge list before admission so commit callbacks cannot reserve storage.
-    if (_generation->pendingPurge) {
-        _generation->pendingPurge = false;
-        _generation->reserveNativeCommand = true;
-        [super _encodePurgedResources];
-        _generation->reserveNativeCommand = false;
-    }
-    if (!_generation->enqueued)
-        [self registerFenceOperationsFrom:0];
-    if (_nvDevice && !_generation->countedInFlight.exchange(true, std::memory_order_acq_rel)) {
-        _generation->commitSeq = [_nvDevice commandBufferAssignCommitSeq];
-        [_nvDevice commandBufferDidCommit];
-    }
-    __builtin_ia32_sfence();
-    std::atomic_thread_fence(std::memory_order_release);
-    _generation->phase = NVMTLGenerationPhase::Prepared;
-    return YES;
-}
-
-- (void)failReset {
-    _generation->failure =
-        [NSError errorWithDomain:MTLCommandBufferErrorDomain
-                            code:MTLCommandBufferErrorInternal
-                        userInfo:@{NSLocalizedDescriptionKey : @"Failed to reset GPU command buffer"}];
-    _generation->phase = NVMTLGenerationPhase::Failed;
+    [self raiseInFlightGpuRefs];
 }
 
 - (void)commitAndReset {
-    if (![self nv_isRecording])
-        return;
-    // Preparation replays presentation handlers and seals the final segment's pipeline demand.
-    const bool canReset = _nvSynchronousDebugMode && _generation->pendingScheduledEvents.empty();
-    if (![self prepareForCommitOnce])
-        return;
-    // Reset requires success, which GPU pipeline admission can only report at completion.
-    if (!canReset || _generation->admissionError.valid) {
-        [self commit];
-        [self waitUntilCompleted];
-        return;
+    [self prepareForCommitOnce];
+    if ([MTLIOAccelCommandBuffer instancesRespondToSelector:_cmd]) {
+        [super commitAndReset];
+    } else {
+        [super commit];
     }
-
-    std::shared_ptr<NVMTLResetCompletion> reset;
-    try {
-        reset = std::make_shared<NVMTLResetCompletion>();
-    } catch (const std::bad_alloc &) {
-        _generation->pbOverflowError = YES;
+    const MTLCommandBufferStatus st = [static_cast<id<MTLCommandBuffer>>(self) status];
+    if (st >= MTLCommandBufferStatusCommitted && st < MTLCommandBufferStatusCompleted) {
+        [static_cast<id<MTLCommandBuffer>>(self) waitUntilCompleted];
     }
-    // Both native reset and its nested commit can append a profiling timestamp.
-    const bool profiling = [self isProfilingEnabled];
-    if (profiling && ![self ensureKernelRoom:2 * sizeof(NVMTLTimestampCommand)])
-        _generation->pbOverflowError = YES;
-    NVMTLSubmissionState candidate {};
-    if (!reset || ![self prepareSubmission:candidate]) {
-        _generation->pbOverflowError = YES;
-        [self commit];
-        [self waitUntilCompleted];
-        [self failReset];
-        return;
+    [self releaseTransientAndRetainedResources];
+    std::lock_guard<std::mutex> lock(_releaseLock);
+    _resourcesReleased = NO;
+    _preparedForCommit = NO;
+    [self resetSegmentTrackingState];
+    _packetBase = nullptr;
+    _hasEncodedWork = NO;
+    _needEndOfSegmentFlush = NO;
+    _hadRenderStorageWrites = NO;
+    _lastComputeWasConcurrent = NO;
+    _usedNonCopyEngine = NO;
+    _usedGraphicsEngine = NO;
+    _usedFragmentInterlock = NO;
+    _usedComputeEngine = NO;
+    _pendingWrittenRtCount = 0u;
+    _curRenderWrittenRtCount = 0u;
+    _curRenderHazardUnknown = NO;
+    _pendingSampledRtCount = 0u;
+    _pendingRtHazardUnknown = NO;
+    _needSysmemRead = NO;
+    _needSysmemWrite = NO;
+    _pbOverflowError = NO;
+    _computePipelineError = NO;
+    _replayErrorMessage = nil;
+    _submission = NVMTLSubmissionState {};
+    _submissionPrepared = NO;
+    _submissionRejected = NO;
+    _nextRejected = nil;
+    _scheduleError = nil;
+    _enqueued = false;
+    _fencesPending = false;
+    _fenceOps.clear();
+    _fences.clear();
+    _trackedResidencySets = NO;
+    _countedInFlight.store(false, std::memory_order_release);
+    _commitSeq = 0u;
+    _busyCbId = gNextBusyCbId.fetch_add(1ull, std::memory_order_relaxed);
+    _pushSlab = {};
+    _pb = {};
+    _flushedDwords = 0u;
+    _reqSlmBytesPerLane = 0u;
+    _reqCrsBytesPerWarp = 0u;
+    _blitByteVolume = 0u;
+    _computeHazardState.resetAll();
+    {
+        std::lock_guard<std::mutex> wsLock(_wsDoneMu);
+        _wsGpuDone = false;
     }
-    // Reset has published the prefix. Native tail writers can now relocate it without further patches.
-    _generation->packetBase = 0;
-    reset->generation = _generation->number;
-    std::atomic_store(&_generation->resetCompletion, reset);
-    _generation->collectTimestamp = profiling;
-    [super commitAndReset];
-    _generation->collectTimestamp = false;
-    auto *storage = resolveCmdBufStorage(self);
-    NVMTLKernelCursor cursor {};
-    if (_generation->phase != NVMTLGenerationPhase::Retired ||
-        dispatch_group_wait(reset->teardown, DISPATCH_TIME_NOW) ||
-        !reset->completed ||
-        !storage ||
-        !readCursor(self, cursor) ||
-        (cursor.hasStart && cursor.start != cursor.current)) {
-        [self failReset];
-        return;
+    _wsHasEventWait = NO;
+    if (!_transientSlabs) {
+        _transientSlabs = [[NSMutableArray alloc] initWithCapacity:4];
     }
-    std::atomic_store(&_generation->resetCompletion, std::shared_ptr<NVMTLResetCompletion> {});
-    [self armGeneration:storage];
+    if (_retainedRefs && !_retainedObjects) {
+        _retainedObjects = [[NSMutableArray alloc] initWithCapacity:32];
+    }
 }
 
 - (void)commit {
-    NVMTLGenerationPhase prepared = NVMTLGenerationPhase::Prepared;
-    if (![self prepareForCommitOnce] ||
-        !_generation->phase.compare_exchange_strong(prepared, NVMTLGenerationPhase::Submitted))
-        return;
-    const bool profiling = [self isProfilingEnabled];
-    _generation->collectTimestamp = profiling;
+    [self prepareForCommitOnce];
     [super commit];
-    _generation->collectTimestamp = false;
+    if (g_nvmtlInCommitOuter == 0) {
+        [self wsWaitForGpuCompletionIfNeeded];
+    }
+}
+
+- (void)commitAndHold {
+    [self commit];
+}
+
+- (void)commitWithDeadline:(uint64_t)deadline {
+    [self prepareForCommitOnce];
+    static const BOOL sSuperHas = [MTLIOAccelCommandBuffer instancesRespondToSelector:@selector(commitWithDeadline:)];
+    g_nvmtlInCommitOuter++;
+    if (sSuperHas) {
+        [super commitWithDeadline:deadline];
+    } else {
+        [super commit];
+    }
+    g_nvmtlInCommitOuter--;
+    if (g_nvmtlInCommitOuter == 0) {
+        [self wsWaitForGpuCompletionIfNeeded];
+    }
+}
+
+- (BOOL)commitAndWaitUntilSubmitted {
+    [self prepareForCommitOnce];
+    g_nvmtlInCommitOuter++;
+    const BOOL ok = [super commitAndWaitUntilSubmitted];
+    g_nvmtlInCommitOuter--;
+    if (ok && g_nvmtlInCommitOuter == 0) {
+        [self wsWaitForGpuCompletionIfNeeded];
+    }
+    return ok;
+}
+
+- (BOOL)commitAndWaitUntilSubmittedWithDeadline:(uint64_t)deadline {
+    [self prepareForCommitOnce];
+    g_nvmtlInCommitOuter++;
+    const BOOL ok = [super commitAndWaitUntilSubmittedWithDeadline:deadline];
+    g_nvmtlInCommitOuter--;
+    if (ok && g_nvmtlInCommitOuter == 0) {
+        [self wsWaitForGpuCompletionIfNeeded];
+    }
+    return ok;
+}
+
+- (void)nvEncodeTimestampAtVa:(uint64_t)reportVa backingRes:(nullable id)res barrier:(BOOL)barrier {
+    if (reportVa == 0u) {
+        return;
+    }
+    if (res) {
+        [self trackResource:res access:kNVMTLResAccessWrite];
+    }
+    nvmtl_emit_timestamp_copy(_nvDevice.hwInfo, [self ensurePushSpaceDwords:16u], reportVa, barrier ? true : false);
+}
+
+- (void)nvEncodeResolveTimestampsFromVa:(uint64_t)srcVa
+                                   toVa:(uint64_t)dstVa
+                                  count:(uint32_t)count
+                             backingRes:(nullable id)srcRes {
+    if (srcVa == 0u || dstVa == 0u || count == 0u) {
+        return;
+    }
+    [self markUsedGraphicsEngine];
+    if (srcRes) {
+        [self trackResource:srcRes access:kNVMTLResAccessRead];
+    }
+    id dstRes = [_nvDevice resolveResourceForGpuVa:dstVa outOffset:nullptr outRemainingLength:nullptr];
+    if (dstRes) {
+        [self trackResource:dstRes access:kNVMTLResAccessWrite];
+    }
+    NVMTLPushBuf *pb = [self ensurePushSpaceDwords:32u];
+    nvmtl_emit_barrier(_nvDevice.hwInfo, pb);
+    nvmtl_emit_resolve_timestamps(_nvDevice.hwInfo, pb, srcVa, dstVa, count);
 }
 
 @end

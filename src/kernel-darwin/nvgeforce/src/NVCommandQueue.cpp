@@ -607,7 +607,7 @@ IOReturn NVChannel::waitForGpfifoSpaceLocked(uint32_t neededSlots, const SubmitC
 
     const bool hasHwGpGet = hasHardwareGpGet();
     const uint32_t startGen = _resetGeneration;
-    if (hasHwGpGet && !_sleeping && canSubmitLocked(submit)) {
+    if (hasHwGpGet && canSubmitLocked(submit)) {
         const uint32_t cachedUsed = (_gpPut - (_cachedGpGet & mask)) & mask;
         if ((entries - 1U) - cachedUsed >= neededSlots) {
             return kIOReturnSuccess;
@@ -648,9 +648,7 @@ IOReturn NVChannel::waitForGpfifoSpaceLocked(uint32_t neededSlots, const SubmitC
             if (hasHwGpGet) {
                 // Brief pause-spin before sleeping 1 ms so fast GPU GPFIFO drains avoid scheduler latency.
                 for (uint32_t spin = 0; spin < 16U; ++spin) {
-#if defined(__x86_64__) || defined(__i386__)
                     __asm__ __volatile__("pause" ::: "memory");
-#endif
                     const uint32_t spinGet = _chanInfo.userdCpuAddr[0x22] & mask;
                     _cachedGpGet = spinGet;
                     const uint32_t spinFree = (entries - 1U) - ((_gpPut - spinGet) & mask);
@@ -700,6 +698,10 @@ IOReturn NVChannel::waitForSemaphoreLocked(volatile uint32_t *word,
                                            uint32_t target,
                                            bool allowWhileSleeping,
                                            const SubmitContext &submit) {
+    auto targetReached = [&]() -> bool {
+        return static_cast<int32_t>(target - *word) <= 0;
+    };
+
     const uint32_t startGen = _resetGeneration;
     bool kicked = false;
     uint64_t finalDeadline = 0;
@@ -713,7 +715,7 @@ IOReturn NVChannel::waitForSemaphoreLocked(volatile uint32_t *word,
         if (_resetGeneration != startGen) {
             return kIOReturnAborted;
         }
-        if (static_cast<int32_t>(target - *word) <= 0) {
+        if (targetReached()) {
             sweepRetiredPushbufLocked();
             return kIOReturnSuccess;
         }
@@ -724,7 +726,7 @@ IOReturn NVChannel::waitForSemaphoreLocked(volatile uint32_t *word,
             uint64_t spinDeadline = 0;
             clock_interval_to_deadline(40U, kMicrosecondScale, &spinDeadline);
             for (uint32_t spin = 0;; ++spin) {
-                if (static_cast<int32_t>(target - *word) <= 0) {
+                if (targetReached()) {
                     sweepRetiredPushbufLocked();
                     return kIOReturnSuccess;
                 }
@@ -736,7 +738,7 @@ IOReturn NVChannel::waitForSemaphoreLocked(volatile uint32_t *word,
                     }
                 }
 #if defined(__x86_64__) || defined(__i386__)
-                __asm__ __volatile__("pause" ::: "memory");
+                __asm__ volatile("pause" ::: "memory");
 #endif
             }
         }
@@ -1239,7 +1241,7 @@ IOReturn NVChannel::emitPrologueAndBarrierLocked(const vendevtBarrierRec *barrie
                                                  uint32_t startTsTag,
                                                  const SubmitContext &submit,
                                                  bool *outNeedSyncNext) {
-    if (outNeedSyncNext) {
+    if (outNeedSyncNext != nullptr) {
         *outNeedSyncNext = false;
     }
     if (_rmChannel == nullptr ||
@@ -1362,14 +1364,11 @@ IOReturn NVChannel::emitPrologueAndBarrierLocked(const vendevtBarrierRec *barrie
 
     IOReturn rc = kIOReturnSuccess;
     if (n > 0) {
-        const bool needSync = (invalidate || deferredCompute || needSysmemRead || boundSubch || bindInterlock);
         const uint64_t segGpuVa = _chanInfo.pushbufGpuVa + static_cast<uint64_t>(startDword) * sizeof(uint32_t);
+        const bool needSync = (invalidate || deferredCompute || needSysmemRead || boundSubch || bindInterlock);
         rc = appendGpfifoLocked(segGpuVa, n, needSync, submit);
         if (rc == kIOReturnSuccess) {
-            if (outNeedSyncNext && needSync) {
-                // GP_ENTRY1_SYNC_WAIT stalls fetching the entry it is set on, not the following entry.
-                // Force SYNC_WAIT on the first user GPFIFO entry so PBDMA cannot prefetch sysmem
-                // pushbuffers from stale GPU L2 lines before L2_SYSMEM_INVALIDATE / SET_OBJECT retires.
+            if (outNeedSyncNext != nullptr && needSync) {
                 *outNeedSyncNext = true;
             }
             _pbPutTotal = baseTotal + static_cast<uint64_t>(n);
@@ -1437,7 +1436,7 @@ IOReturn NVChannel::submitGpfifoWithPrologue(const NVGpfifoWireEntry *entries,
     const uint32_t startGen = _resetGeneration;
     IOReturn rc = kIOReturnSuccess;
     const uint32_t startPut = _gpPut;
-    bool needSyncNext = false;
+    bool forceSyncFirst = false;
     if (emitPrologue ||
         (interlock && !_interlockBound) ||
         (needsComputeInvalidate() && !(submitFlags & kNVSubmitFlagNoCompute))) {
@@ -1449,7 +1448,7 @@ IOReturn NVChannel::submitGpfifoWithPrologue(const NVGpfifoWireEntry *entries,
                                           startTsSlot,
                                           startTsTag,
                                           submit,
-                                          &needSyncNext);
+                                          &forceSyncFirst);
         if (rc != kIOReturnSuccess) {
             IOLockUnlock(_ringLock);
             IOLockUnlock(_submitLock);
@@ -1457,7 +1456,7 @@ IOReturn NVChannel::submitGpfifoWithPrologue(const NVGpfifoWireEntry *entries,
         }
     }
     uint32_t submitted = 0;
-    rc = appendEntriesLocked(entries, count, startGen, submitted, submit, needSyncNext);
+    rc = appendEntriesLocked(entries, count, startGen, submitted, submit, forceSyncFirst);
     if (fence && _resetGeneration == startGen && (submitted || _gpPut != startPut)) {
         trackSubmissionLocked(fence);
     }
@@ -1620,9 +1619,7 @@ IOReturn NVChannel::emitBarrierAndStamp(const vendevtBarrierRec *barrier,
                     emittedWfi = true;
                 }
                 emitHostMemOp(pb, n, 0U, kMemOpDOpL2FlushDirty);
-                if (_chanInfo.clsGpfifo < kClsGpfifoBlackwellA) {
-                    emitHostMemOp(pb, n, 0U, kMemOpDOpMembar);
-                }
+                emitHostMemOp(pb, n, 0U, kMemOpDOpMembar);
             } else if (_chanInfo.clsGpfifo >= kClsGpfifoHopperA && !emittedWfi) {
                 pb[n++] = makeImmdMethodHeader(0, kHostMethodWfi, 1U);
                 emittedWfi = true;
@@ -1869,7 +1866,7 @@ IOReturn NVChannel::emitPagingZero(uint64_t dstGpuVa,
         if (trackOwnStamp) {
             recordOwnStampFenceLocked(stamp->value);
         }
-        nvrm_kpi_channel_kick_doorbell(_accel->getRmAdapter(), _rmChannel, _gpPut);
+        nvrm_kpi_channel_kick_doorbell_ex(_accel->getRmAdapter(), _rmChannel, _gpPut, false);
     }
     IOLockUnlock(_ringLock);
     IOLockUnlock(_submitLock);
@@ -2045,7 +2042,7 @@ IOReturn NVChannel::emitPagingZeroRanges(uint64_t dstBaseVa,
         if (trackOwnStamp) {
             recordOwnStampFenceLocked(stamp->value);
         }
-        nvrm_kpi_channel_kick_doorbell(_accel->getRmAdapter(), _rmChannel, _gpPut);
+        nvrm_kpi_channel_kick_doorbell_ex(_accel->getRmAdapter(), _rmChannel, _gpPut, false);
     }
     IOLockUnlock(_ringLock);
     IOLockUnlock(_submitLock);
@@ -2207,9 +2204,7 @@ IOReturn NVChannel::emitPagingCopyLinearMulti(uint64_t srcBaseVa,
             if (dstIsSysmem) {
                 pb[n++] = makeImmdMethodHeader(0, kHostMethodWfi, 1U);
                 emitHostMemOp(pb, n, 0U, kMemOpDOpL2FlushDirty);
-                if (_chanInfo.clsGpfifo < kClsGpfifoBlackwellA) {
-                    emitHostMemOp(pb, n, 0U, kMemOpDOpMembar);
-                }
+                emitHostMemOp(pb, n, 0U, kMemOpDOpMembar);
             } else if (_chanInfo.clsGpfifo >= kClsGpfifoHopperA) {
                 pb[n++] = makeImmdMethodHeader(0, kHostMethodWfi, 1U);
             }
@@ -2239,7 +2234,7 @@ IOReturn NVChannel::emitPagingCopyLinearMulti(uint64_t srcBaseVa,
         if (fence) {
             trackSubmissionLocked(fence, stamp);
         }
-        nvrm_kpi_channel_kick_doorbell(_accel->getRmAdapter(), _rmChannel, _gpPut);
+        nvrm_kpi_channel_kick_doorbell_ex(_accel->getRmAdapter(), _rmChannel, _gpPut, false);
     }
     IOLockUnlock(_ringLock);
     IOLockUnlock(_submitLock);
@@ -2386,9 +2381,7 @@ IOReturn NVChannel::emitPagingCopyTexture(uint64_t linearBaseVa,
         if (dstIsSysmem) {
             pb[n++] = makeImmdMethodHeader(0, kHostMethodWfi, 1U);
             emitHostMemOp(pb, n, 0U, kMemOpDOpL2FlushDirty);
-            if (_chanInfo.clsGpfifo < kClsGpfifoBlackwellA) {
-                emitHostMemOp(pb, n, 0U, kMemOpDOpMembar);
-            }
+            emitHostMemOp(pb, n, 0U, kMemOpDOpMembar);
         } else if (_chanInfo.clsGpfifo >= kClsGpfifoHopperA) {
             pb[n++] = makeImmdMethodHeader(0, kHostMethodWfi, 1U);
         }
@@ -2413,7 +2406,7 @@ IOReturn NVChannel::emitPagingCopyTexture(uint64_t linearBaseVa,
             if (fence) {
                 trackSubmissionLocked(fence, stamp);
             }
-            nvrm_kpi_channel_kick_doorbell(_accel->getRmAdapter(), _rmChannel, _gpPut);
+            nvrm_kpi_channel_kick_doorbell_ex(_accel->getRmAdapter(), _rmChannel, _gpPut, false);
         }
     }
     IOLockUnlock(_ringLock);

@@ -82,7 +82,6 @@ private:
 };
 
 struct NVRMOpenAdapter;
-struct NVRMPlatformPower;
 
 struct nv_dma_device {
     NVRMOpenAdapter *adapter;
@@ -130,6 +129,19 @@ struct NVRMBacklightState {
     uint32_t acpiMax;
 };
 
+struct NVRMS3PanelState {
+    IOACPIPlatformDevice *gpuAcpi;
+    IOACPIPlatformDevice *muxDevice;
+    uint32_t muxPad;
+    uint32_t resetPad;
+    uint32_t mode;
+    uint32_t route;
+    uint32_t reset;
+    bool hasMuxPad;
+    bool hasResetPad;
+    bool hasResetMethod;
+};
+
 struct NVRMEventSlot {
     NVRMEventCallbackFn callback;
     void *context;
@@ -175,11 +187,10 @@ static inline uint32_t alignPitch256(uint32_t width, uint32_t bytesPerPixel) {
     return ((width * bytesPerPixel) + 255U) & ~255U;
 }
 
-static inline uint64_t scanoutCapacity(uint32_t width, uint32_t height, uint32_t bytesPerPixel, uint64_t logical) {
+static inline uint64_t scanoutCapacity(uint32_t width, uint32_t height, uint32_t bytesPerPixel) {
     const auto normal = static_cast<uint64_t>(alignPitch256(width, bytesPerPixel)) * height;
     const auto rotated = static_cast<uint64_t>(alignPitch256(height, bytesPerPixel)) * width;
-    const auto physical = normal > rotated ? normal : rotated;
-    return physical > logical ? physical : logical;
+    return normal > rotated ? normal : rotated;
 }
 
 struct NVRMDisplayViewport {
@@ -256,25 +267,29 @@ struct NVRMFlipState {
 };
 
 struct NVHeadTeardownHandles {
-    struct Aperture {
-        IODeviceMemory *range;
-        void *cpu;
-    };
     struct Scanout {
+        IODeviceMemory *range;
         NvKmsKapiMemory *memory;
-        uint64_t capacityBytes;
-        static constexpr uint32_t kViewCount = 2;
-        NvKmsKapiSurface *views[kViewCount];
-        Aperture aperture;
-        bool knownBlack;
+        void *cpu;
+        NvKmsKapiSurface *views[2];
 
-        // Packed 8- and 10-bit views share storage. FP16 has a separate allocation.
+        // Packed 8- and 10-bit views share the same pitch and lifetime. FP16 has its own allocation.
         NvKmsKapiSurface *view(int32_t depth) const { return views[depth == 1]; }
-        void release(struct NVRMOpenAdapter *adapter, NvKmsKapiDevice *device) const;
+
+        void release(const NvKmsKapiFunctionsTable &kapi, NvKmsKapiDevice *device) const {
+            for (auto *surface : views) {
+                if (surface) {
+                    kapi.destroySurface(device, surface);
+                }
+            }
+            if (range) {
+                range->release();
+            }
+        }
     };
     bool notify = false;
-    bool apertureFailed = false;
     uint64_t sequence = 0;
+    uint64_t waitFlipSeq = 0;
     struct NvKmsKapiDevice *dev = nullptr;
     Scanout scanout {};
     NVRMDisplaySurfaceHandle *activeCachedSurf[NVRM_DISPLAY_MAX_FLIP_LAYERS] {};
@@ -332,6 +347,18 @@ public:
     bool ilutEnabled;
     uint32_t vrrMinHz;
     NVRMFlipState flip;
+    enum NvKmsInputColorSpace layerFp16ColorSpace[NVRM_DISPLAY_MAX_FLIP_LAYERS];
+    bool layerWasXrW30r;
+
+    struct LayerViewport {
+        NvU16 srcX, srcY, srcWidth, srcHeight;
+        NvS16 dstX, dstY;
+        NvU16 dstWidth, dstHeight;
+        enum NvKmsCompositionBlendingMode compMode;
+        NvU8 surfaceAlpha;
+    };
+    LayerViewport layerViewports[NVRM_DISPLAY_MAX_FLIP_LAYERS];
+    bool layerViewportValid[NVRM_DISPLAY_MAX_FLIP_LAYERS];
 
     struct PrimaryPlane {
         NvU16 srcX, srcY, srcWidth, srcHeight;
@@ -343,15 +370,12 @@ public:
         NvKmsInputColorRange inputColorRange;
     };
 
-    enum class Storage : uint8_t { Invalid, Suspended, Ready };
-
     struct Committed {
         NvKmsKapiDisplay activeDisplay;
         struct NvKmsKapiDisplayMode activeMode;
         NVHeadTeardownHandles::Scanout scanout;
         uint32_t scanoutPitch;
         int32_t scanoutDepth;
-        int32_t backingDepth; // A retained pipe primary can defer reinterpreting the backing.
         uint32_t activeScanoutWidth;
         uint32_t activeScanoutHeight;
         bool hdrEnabled;
@@ -360,7 +384,6 @@ public:
         uint32_t colorFormat;
         bool limitedRgb;
         bool vrrEnabled;
-        Storage storage;
         bool modeActive;
         bool dpmsOff;
     };
@@ -400,7 +423,9 @@ private:
         for (uint32_t i = 0; i < NVRM_DISPLAY_MAX_FLIP_LAYERS; ++i) {
             td.activeCachedSurf[i] = _layers[i].surface;
             _layers[i] = Layer {};
+            layerViewportValid[i] = false;
         }
+        layerWasXrW30r = false;
     }
 
 public:
@@ -520,41 +545,29 @@ public:
         retireLayers(td);
         td.scanout = _state.scanout;
         _state = Committed {};
-        replayFailed = false;
         vrrMinHz = 0;
         resetCursor();
     }
 
-    uint64_t pendingApertureBytes;
-    bool preparingScanout;
-    bool cpuApertureOptional;
-    bool clearing;
-    bool replayFailed;
-
-    void setAperture(NVHeadTeardownHandles::Aperture aperture) {
-        _state.scanout.aperture = aperture;
-        _state.scanout.knownBlack = false;
-    }
-    void restoreViews(NVRMOpenAdapter *adapter);
-    void restoreStorage(bool preserved) {
-        if (_state.storage == Storage::Suspended || (!preserved && !_state.modeActive))
-            _state.storage = preserved ? Storage::Ready : Storage::Invalid;
-    }
-
     void invalidateHardware() {
-        if (_state.storage == Storage::Ready)
-            _state.storage = Storage::Suspended;
         _validatedPrimary.valid = false;
         flip.quiesce();
         _state.modeActive = false;
         _state.dpmsOff = true;
     }
 
+    void invalidateVramLuts() {
+        _pipeOlut = false;
+        pendingOlut = decltype(pendingOlut) {};
+        olut = decltype(olut) {};
+        retiringOlut = nullptr;
+        ilutEnabled = false;
+    }
+
     void detachSink() {
         // Retain the last scanout and its slot until hardware quiesces, but never replay its display profile.
         _validatedPrimary.valid = false;
         _sinkDetached = true;
-        replayFailed = false;
         _pipeOlut = false;
         pendingOlut = decltype(pendingOlut) {};
         olut.enabled = false;
@@ -698,6 +711,28 @@ public:
             _primaryPlane.dstWidth = c.dstWidth;
             _primaryPlane.dstHeight = c.dstHeight;
         }
+        for (uint32_t lIdx = 0U; lIdx < NVRM_DISPLAY_MAX_FLIP_LAYERS; ++lIdx) {
+            const auto &layer = hc.layerRequestedConfig[lIdx];
+            if (layer.flags.surfaceChanged) {
+                if (layer.config.surface) {
+                    const auto &lc = layer.config;
+                    auto &vp = layerViewports[lIdx];
+                    vp.srcX = lc.srcX;
+                    vp.srcY = lc.srcY;
+                    vp.srcWidth = lc.srcWidth;
+                    vp.srcHeight = lc.srcHeight;
+                    vp.dstX = lc.dstX;
+                    vp.dstY = lc.dstY;
+                    vp.dstWidth = lc.dstWidth;
+                    vp.dstHeight = lc.dstHeight;
+                    vp.compMode = lc.compParams.compMode;
+                    vp.surfaceAlpha = lc.compParams.surfaceAlpha;
+                    layerViewportValid[lIdx] = true;
+                } else {
+                    layerViewportValid[lIdx] = false;
+                }
+            }
+        }
         if (hc.flags.modeChanged ||
             hc.flags.olutChanged ||
             hc.flags.vrrEnabledChanged ||
@@ -733,7 +768,6 @@ public:
         }
         selectScanoutDepth(depth);
         if (!keepPrimary) {
-            _state.backingDepth = depth;
             if (hc.flags.modeChanged) {
                 retireLayers(td);
             }
@@ -753,28 +787,24 @@ public:
         _state.colorBpc = cfg.colorBpc;
         _state.colorFormat = cfg.colorFormat;
         _state.limitedRgb = limitedRgb;
-        _state.storage = Storage::Ready;
         _state.modeActive = true;
-        replayFailed = false;
         _state.dpmsOff = false;
         _validatedPrimary.valid = false;
     }
 
     bool hasScanout(NvKmsKapiDisplay display, uint32_t width, uint32_t height, int32_t depth) const {
-        return _state.modeActive && _state.scanoutDepth == depth && canReuseScanout(display, width, height, depth);
+        return _state.scanoutDepth == depth && canReuseScanout(display, width, height, depth);
     }
 
     bool canReuseScanout(NvKmsKapiDisplay display, uint32_t width, uint32_t height, int32_t depth) const {
-        return _state.storage == Storage::Ready &&
-               !_sinkDetached &&
+        const bool pipePrimary = _layers[NVKMS_KAPI_LAYER_PRIMARY_IDX].surface != nullptr;
+        return _state.modeActive &&
                _state.activeDisplay == display &&
-               _state.scanout.memory &&
                _state.scanout.view(_state.scanoutDepth) &&
-               _state.scanoutPitch >= alignPitch256(width, depth == 2 ? 8U : 4U) &&
-               _state.scanout.capacityBytes >= static_cast<uint64_t>(_state.scanoutPitch) * height &&
+               _state.scanout.range &&
                _state.activeScanoutWidth == width &&
                _state.activeScanoutHeight == height &&
-               (_state.scanoutDepth == 2) == (depth == 2);
+               (_state.scanoutDepth == depth || (pipePrimary && (_state.scanoutDepth == 2) == (depth == 2)));
     }
 
     bool hasActiveSink() const {
@@ -832,21 +862,11 @@ struct NVRMClientReleases {
     Batch quarantined;
 };
 
-struct BootConsole {
-    enum class Kind { None, EfiBar1Base, LegacyVbiosBar2, InteriorBar1, Foreign };
-    Kind kind;
-    PE_Video video;
-    uint64_t bytes;
-
-    bool owned() const { return kind != Kind::None && kind != Kind::Foreign; }
-};
-
 struct NVRMOpenAdapter {
     nv_state_t nv;
     nv_dma_device dmaDev;
     NVRMGpuInfo info;
     IOPCIDevice *pciDevice;
-    uint16_t bar1RebarControl;
     IOWorkLoop *workLoop;
     IOFilterInterruptEventSource *intrSources[kNVRMMaxMsixVectors];
     uint32_t intrCount;
@@ -855,10 +875,6 @@ struct NVRMOpenAdapter {
     IOLock *pmHookLock;
     IOLock *mmapLock;
     IOLock *displayFlipLock;
-    IOLock *bar1MapLock;
-    NvHandle bar1ProbeVaSpace;
-    NvHandle bar1ProbeHandles[NVKMS_KAPI_MAX_HEADS];
-    NVRMClientReleases::List<NVRMMemoryHandle> pendingBar1Releases;
     IOLock *displayTopologyLock;
     IOLock *displayI2cLock;
     NVRMPmHookFn preSuspendHook;
@@ -870,13 +886,11 @@ struct NVRMOpenAdapter {
     IOSimpleLock *nvkmsDeviceLock;
     uint32_t nvkmsKapiRefCount;
     bool nvkmsKapiDraining;
-    uint64_t surfaceGeneration;
     NVRMDisplaySurfaceHandle *deferredSurfaces;
     NVRMEventSlot eventSlots[kNVRMMaxEventCallbacks];
     struct NvKmsKapiFunctionsTable nvkmsKapiTable;
     struct NvKmsKapiDevice *nvkmsKapiDevice;
-    struct NVFramebufferMapping *scanoutBackings;
-    IOMemoryMap *platformConsoleMap;
+    struct NVScanoutBacking *scanoutBackings;
     struct NvKmsKapiDeviceResourcesInfo *nvkmsResInfo;
     NVRMDisplayFlipScratch *displayFlipScratch;
     bool displayIsGpuL2Coherent;
@@ -900,11 +914,8 @@ struct NVRMOpenAdapter {
     bool nvkmsKapiReady;
     bool nvkmsOwnerHeld;
     bool firstModesetCommitted;
-    BootConsole bootConsole;
+    bool ownsBootConsole;
     bool consoleDisabled;
-    enum class ConsoleWindow : uint8_t { Preserved, Borrowed, Released };
-    ConsoleWindow consoleWindow;
-    bool smallBarNotified;
     bool rmEventLocksInit;
     bool rmPrivateInit;
     bool rmAdapterInit;
@@ -926,6 +937,7 @@ struct NVRMOpenAdapter {
     NvHandle rmRusd;
     void *rmRusdMap;
     IOLock *rmTelemetryLock;
+    IOLock *perfBoostLock;
     uint32_t rmTelemetryReaders;
     NVRMGpuTelemetry rmLiveTelemetryCache;
     IOLock *backlightLock;
@@ -936,8 +948,6 @@ struct NVRMOpenAdapter {
     uint32_t rmNextHandle;
     uint32_t rmDeviceInstance;
     uint32_t rmSubDeviceInstance;
-    NVRMPlatformPower *platformPower;
-    bool mobileConfig;
     bool rmClientReady;
     bool pmumonClkUnsupported;
     bool gpumonUtilUnsupported;
@@ -947,6 +957,7 @@ struct NVRMOpenAdapter {
     bool hibernating;
     bool vramPreserved;
     bool stopping;
+    NVRMS3PanelState s3PanelState;
     uint32_t copyEngines[kNVRMMaxCopyEngines];
     uint32_t asyncCopyEngines[kNVRMMaxCopyEngines];
     uint32_t asyncCopyEngineCount;
@@ -967,12 +978,11 @@ struct NVRMOpenAdapter {
     uint64_t bar1StaticBytes;
     uint64_t bar1DynamicBytes;
 #ifdef DEBUG
-    uint32_t bar1Failures;
+    uint64_t bar1LastTransitionBytes;
 #endif
-    char vbiosVersion[32];
-
-    // RM P0 Perf Boost + Rated TDP floor state.
-    IOLock *perfBoostLock;
+    bool tgpBootEnabled;
+    int8_t tgpAppliedState; // -1 = none, 0 = off, 1 = on
+    uint8_t tgpFailCount;
     thread_call_t perfBoostCall;
     thread_call_t perfBoostIdleCall;
     volatile uint64_t lastPerfBoostNs;
@@ -987,11 +997,8 @@ struct NVRMOpenAdapter {
     volatile bool ratedTdpUnsupported;
     volatile bool ratedTdpWakeImmediate;
     volatile uint32_t ratedTdpVpstate;
-
-    // Opt-in notebook TGP bridge state (nvrmtgp=1).
-    bool tgpBootEnabled;
-    int8_t tgpAppliedState;
-    uint8_t tgpFailCount;
+    volatile bool highInterleaveDenied;
+    char vbiosVersion[32];
 };
 
 namespace NVRMOpenRegistry {
@@ -1004,8 +1011,6 @@ bool retainGlobalNvkms();
 void releaseGlobalNvkms();
 
 IOLock *getKernelMapLock();
-IOLock *getConsoleAccessLock();
-bool bootConsoleHeldLocked();
 IOLock *getNvkmsLock();
 void finishNvkmsPreflight(NvKmsKapiDevice *device);
 #ifdef DEBUG
@@ -1029,13 +1034,7 @@ bool lookupKernelMappingPhys(const void *virtualAddr,
                              uint64_t *outPhysAddr,
                              uint64_t *outLength,
                              bool requireWC = false);
-#ifdef DEBUG
-enum class Bar1Owner { Scanout, Handback, Cursor, Lut, Readback, Offline, Metal };
-void logBar1Locked(NVRMOpenAdapter *adapter, Bar1Owner owner, uint64_t bytes, bool failed);
-uint32_t retiredScanoutsLocked(NVRMOpenAdapter *adapter);
-#endif
-void reclaimScanoutApertures(NVRMOpenAdapter *adapter, NvKmsKapiDevice *dev);
-bool drainScanoutBackings(NVRMOpenAdapter *adapter, struct NvKmsKapiDevice *dev);
+void drainScanoutBackings(NVRMOpenAdapter *adapter, struct NvKmsKapiDevice *dev, bool stopped);
 os_work_queue *allocWorkQueue();
 void closeWorkQueue(os_work_queue *queue);
 void freeWorkQueue(os_work_queue *queue);
@@ -1062,6 +1061,7 @@ NVRMOpenAdapter *findByGpuId(uint32_t gpuId);
 uint32_t enumerateAdapters(nv_gpu_info_t *outInfo, uint32_t maxEntries);
 nv_state_t *getControlState();
 NV_STATUS restorePower(NVRMOpenAdapter *adapter);
+bool adapterOwnsBootConsole(const NVRMOpenAdapter *adapter, PE_Video *outConsoleInfo);
 #ifdef DEBUG
 void publishDisplayMask(NVRMOpenAdapter *adapter, uint32_t index, bool connected);
 #endif
@@ -1071,19 +1071,18 @@ void enableBootConsoleForRm();
 
 void notifyAdapterEvents(NVRMOpenAdapter *adapter, uint32_t engineMask);
 
-bool queryPowerSource(bool *outAcPlugged, bool *outBatteryPresent);
-bool isNotebookChassis();
-NV_STATUS rmSyncPowerSource(NVRMOpenAdapter *adapter, bool ac);
-void rmClearPerfBoostFloor(NVRMOpenAdapter *adapter);
-void rmQuiescePerfBoost(NVRMOpenAdapter *adapter, bool freeCalls);
-void rmResumePerfBoost(NVRMOpenAdapter *adapter);
-void syncNotebookTgp(NVRMOpenAdapter *adapter, bool acPlugged, bool batteryPresent, bool force);
-#ifdef DEBUG
-void rmProbeNvpcf(NVRMOpenAdapter *adapter);
-#endif
+void queryPowerSource(bool *outAcPlugged, bool *outBatteryPresent, bool forceRefresh = false);
+bool updatePowerSourceCache(bool acPlugged, bool batteryPresent);
+void syncNotebookTgp(NVRMOpenAdapter *adapter, bool acPlugged, bool batteryPresent, bool force = false);
 
 bool rmClientInit(NVRMOpenAdapter *adapter);
 void rmClientShutdown(NVRMOpenAdapter *adapter);
+void rmClearPerfBoostFloor(NVRMOpenAdapter *adapter);
+void rmQuiescePerfBoost(NVRMOpenAdapter *adapter, bool freeCalls);
+void rmResumePerfBoost(NVRMOpenAdapter *adapter);
+bool nvrmTaskHasHighInterleaveEntitlement();
+int nvrmPushNiceAccessOverride();
+void nvrmPopNiceAccessOverride(int slot);
 
 // Channel destruction can recursively drop ZCULL, mappings and the last VAS reference.
 class RmReleaseGuard {
@@ -1111,6 +1110,18 @@ void rmVaspaceFree(NVRMOpenAdapter *adapter, NVRMVASpaceHandle *vaspace);
 void releaseSgtImport(NVRMSgtImport *imp);
 NvS32 allocKernelExportFd(nv_file_private_t **outNvfp);
 void releaseKernelExportFd(NvS32 fd);
+IOMemoryDescriptor *lookupDmaAllocMemory(void *allocPriv, uint64_t *outBytes, uint32_t *outCacheType);
+IOMemoryDescriptor *lookupDmaAllocSubMemoryByPhys(uint64_t physAddr, uint64_t length, uint32_t *outCacheType);
+NV_STATUS matchDmaAllocMmapOffset(void *allocPriv, uint64_t offset, NvU64 *outPageIndex);
+nv_file_private_t *lookupUserClientFd(NvS32 fd, void **outOsPriv);
+void releaseUserClientOsPriv(void *osPriv);
+nv_state_t *getUserClientStateFromNvfp(nv_file_private_t *nvfp);
+nv_alloc_mapping_list_node_t **acquireUserClientFileVa(nv_file_private_t *nvfp, NvBool write);
+void releaseUserClientFileVa(nv_file_private_t *nvfp, NvBool write);
+void noteUserClientMapLength(uint64_t len);
+void postUserClientEvent(nv_file_private_t *nvfp);
+void quiesceUserClients(NVRMOpenAdapter *adapter);
+void resumeUserClients(NVRMOpenAdapter *adapter);
 bool startNvkmsDispatch();
 void stopNvkmsDispatch();
 void setKernelKapiCopyinRange(const void *ptr, size_t len);
@@ -1121,10 +1132,13 @@ void nvkmsFreeQueryClient(NVRMOpenAdapter *adapter);
 void detachSuspendedNvkmsDevice(NVRMOpenAdapter *adapter, NvKmsKapiDevice *dev);
 bool nvkmsOwnsPanel(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display);
 void nvkmsResetBacklight(NVRMOpenAdapter *adapter, uint32_t head = NVKMS_KAPI_MAX_HEADS);
-bool nvkmsProbeBacklight(
-    NVRMOpenAdapter *adapter, NvKmsKapiDisplay display, uint32_t head, bool isDp, uint32_t *percent);
+bool nvkmsProbeBacklight(NVRMOpenAdapter *adapter,
+                         NvKmsKapiDisplay display,
+                         uint32_t head,
+                         bool isDp,
+                         uint32_t *percent,
+                         bool preserveOnFailure = false);
 bool nvkmsSetBacklight(NVRMOpenAdapter *adapter, NvKmsKapiDisplay display, uint32_t percent, bool restore);
-IOACPIPlatformDevice *findPlatformBus();
 IOACPIPlatformDevice *findPciAcpiDevice(IOPCIDevice *pci);
 bool nvkmsReadOutput(NVRMOpenAdapter *adapter,
                      NvKmsKapiDevice *device,
@@ -1135,8 +1149,7 @@ bool nvkmsApplyHead(NVRMOpenAdapter *adapter,
                     NvKmsKapiDevice *device,
                     uint32_t head,
                     bool limited,
-                    const NVRMDisplayViewport &viewport,
-                    bool validate);
+                    const NVRMDisplayViewport &viewport);
 bool nvkmsValidateHdr(NvKmsKapiDevice *device,
                       NvKmsKapiDisplay display,
                       const NvKmsKapiDisplayModeTimings &timing,
@@ -1172,7 +1185,6 @@ IOReturn rmDisplayDpAuxI2c(NVRMOpenAdapter *adapter,
                            uint8_t *buffer,
                            uint32_t *inOutLength);
 
-static constexpr uint64_t kOfflineRangeBytes = 64U * 1024U;
 IOReturn rmMemoryAlloc(NVRMOpenAdapter *adapter,
                        uint64_t sizeBytes,
                        uint32_t flags,
@@ -1225,6 +1237,7 @@ IOReturn rmChannelAlloc(NVRMOpenAdapter *adapter,
                         NVRMChannelInfo *outInfo);
 void rmChannelFree(NVRMOpenAdapter *adapter, NVRMChannelHandle *channel);
 void rmChannelKickDoorbell(NVRMOpenAdapter *adapter, NVRMChannelHandle *channel, uint32_t gpPut);
+void rmChannelKickDoorbellEx(NVRMOpenAdapter *adapter, NVRMChannelHandle *channel, uint32_t gpPut, bool flushBar1);
 IOReturn rmChannelInterlock(NVRMChannelHandle *channel, uint64_t *outGpuVa);
 IOReturn rmChannelReset(NVRMOpenAdapter *adapter, NVRMChannelHandle *channel, uint32_t resetReason, uint32_t *outGpGet);
 IOReturn rmChannelSetPriority(NVRMOpenAdapter *adapter, NVRMChannelHandle *channel, uint32_t priorityLevel);
@@ -1243,12 +1256,10 @@ IOReturn rmRegisterVblankCallback(NVRMOpenAdapter *adapter,
 IOReturn rmSetVblankNotification(NVRMOpenAdapter *adapter, NvHandle handle, bool enable);
 void rmUnregisterVblankCallback(NVRMOpenAdapter *adapter, NvHandle handle);
 IOReturn rmQueryTelemetry(NVRMOpenAdapter *adapter, NVRMGpuTelemetry *outTelemetry, bool queryLive);
-NV_STATUS rmReadCurrentPstate(NVRMOpenAdapter *adapter, uint32_t *pstate = nullptr);
 IOReturn resumeAdapter(NVRMOpenAdapter *adapter);
 
 IOReturn nvkmsDisplayGetHeadForFramebuffer(NVRMOpenAdapter *adapter, const void *ioFramebuffer, uint32_t *outHeadIndex);
 IOReturn nvkmsDisplayGetHeadInfo(NVRMOpenAdapter *adapter, uint32_t headIndex, NVRMDisplayHeadInfo *outInfo);
-NvKmsKapiMemory *nvkmsAllocateBlackScanout(NVRMOpenAdapter *adapter, NvKmsKapiDevice *dev, uint64_t size);
 NvKmsKapiMemory *nvkmsImportConsole(NVRMOpenAdapter *adapter, NvKmsKapiDevice *dev, uint64_t size);
 IOReturn nvkmsDisplaySurfaceCreate(NVRMOpenAdapter *adapter,
                                    const NVRMDisplaySurfaceDesc *desc,
@@ -1274,18 +1285,14 @@ void nvkmsDisplayUnregisterHeadCb(NVRMOpenAdapter *adapter,
                                   uint32_t headIndex,
                                   NVRMDisplayHeadEventFn callback,
                                   void *context);
-// A VSS header occupies four R16G16B16A16 pixels.
-static constexpr uint32_t kVssHeaderPixels = 4U;
-static constexpr uint32_t kLutPixelBytes = 4U * sizeof(uint16_t);
-bool nvkmsPrepareLutsLocked(
-    NVRMOpenAdapter *adapter, NvKmsKapiDevice *dev, uint32_t headIndex, bool output, bool input, IOLock *fbLock);
 bool nvkmsUploadLutSurface(NVRMOpenAdapter *adapter,
                            uint32_t headIndex,
                            bool isOlut,
                            const NVRMDisplayLutUpdate &lut,
                            struct NvKmsKapiSurface **outSurf,
                            uint32_t *outVssSegments,
-                           uint32_t *outLutEntries);
+                           uint32_t *outLutEntries,
+                           bool decodeXrW30r = false);
 void nvkmsFreeHeadAuxSurfaces(NVRMOpenAdapter *adapter,
                               uint32_t headIndex,
                               struct NvKmsKapiDevice *dev,

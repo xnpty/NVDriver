@@ -18,6 +18,12 @@
 
 class NVDADisplayFramebuffer;
 class NVDC;
+#pragma push_macro("NVRM")
+#ifdef NVRM
+#undef NVRM
+#endif
+class NVRM;
+#pragma pop_macro("NVRM")
 
 class NVRMOpen : public IOService {
     OSDeclareDefaultStructors(NVRMOpen);
@@ -28,8 +34,17 @@ private:
     IOPCIDevice *_pciDevice = nullptr;
     NVDADisplayFramebuffer *_framebuffers[NVKMS_KAPI_MAX_HEADS] {};
     NVDC *_agdcService = nullptr;
+#pragma push_macro("NVRM")
+#ifdef NVRM
+#undef NVRM
+#endif
+    NVRM *_nvrmBridgeService = nullptr;
+#pragma pop_macro("NVRM")
     uint32_t _fbCount = 0;
     IOLock *_displayStartLock = nullptr;
+    IONotifier *_powerSourceMatchNotifier = nullptr;
+    IONotifier *_powerSourceInterestNotifier = nullptr;
+    IOService *_powerSourceService = nullptr;
     bool _rmGlobalRef = false;
     bool _nvkmsRef = false;
     bool _pmInitialized = false;
@@ -38,8 +53,8 @@ private:
     void teardown();
     void setupPowerSourceMonitoring();
     void teardownPowerSourceMonitoring();
+    void refreshPowerSourceFromService(IOService *service);
     bool probePciBars(uint32_t *outPmcBoot0, uint32_t *outPmcBoot42);
-    bool prepareBar1(bool &consoleMoved);
     void clearPciBars();
     bool setupInterrupts();
     void teardownInterrupts();
@@ -56,6 +71,9 @@ private:
     static void interruptHandler(OSObject *owner, IOInterruptEventSource *sender, int count);
     static void rcTimerHandler(OSObject *owner, IOTimerEventSource *sender);
     static void nvkmsEventCallback(const struct NvKmsKapiEvent *event);
+    static bool powerSourcePublished(void *target, void *refCon, IOService *newService, IONotifier *notifier);
+    static IOReturn powerSourceInterest(
+        void *target, void *refCon, UInt32 messageType, IOService *provider, void *messageArgument, vm_size_t argSize);
 
 public:
     virtual IOService *probe(IOService *provider, SInt32 *score) APPLE_KEXT_OVERRIDE;

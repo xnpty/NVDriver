@@ -48,6 +48,7 @@ static constexpr size_t kAccelPipeFbFormatOff = 0x28C;
 // The queued barrier excludes later writes to the same surface.
 static constexpr size_t kAccelTxnWaitEventOff = 0x60;
 static constexpr size_t kAccelResSurfaceStoreOff = 0xE0;
+static constexpr size_t kAccelResPlaneIndexOff = 0xF8;
 static constexpr size_t kAccelResAliasParentOff = 0xE8;
 static constexpr size_t kAccelResSubResParentOff = 0xF8;
 static constexpr size_t kAccelResDirtyStartOff = 0x138;
@@ -226,7 +227,7 @@ bool nvClassifyIOSurfaceForVram(const IOSurface *surface,
     if (surface == nullptr || surface->isSysMemOnly()) {
         return false;
     }
-    // Single-plane IOSurfaces report planeCount 0 or 1. Multi-planar YUV reports >= 2.
+    // Single-plane IOSurfaces report planeCount 0 or 1; see nvPlanarIOSurfaceBytes for the others.
     if (surface->getPlaneCount() > 1U) {
         return false;
     }
@@ -263,6 +264,30 @@ bool nvClassifyIOSurfaceForVram(const IOSurface *surface,
     if (outLinearOffset != nullptr)
         *outLinearOffset = offset64;
     return true;
+}
+
+uint64_t nvPlanarIOSurfaceBytes(const IOSurface *surface) {
+    if (surface == nullptr || surface->isSysMemOnly()) {
+        return 0;
+    }
+    const uint32_t planes = surface->getPlaneCount();
+    const IOMemoryDescriptor *md = planes > 1U ? surface->getMemoryDescriptor() : nullptr;
+    if (md == nullptr) {
+        return 0;
+    }
+    const uint64_t bytes = md->getLength();
+    const uint64_t base = surface->getClientAlignedOffset();
+    const uint64_t alloc = surface->getAllocSize();
+    if (base > UINT32_MAX || alloc > UINT32_MAX - base || base + alloc > bytes) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < planes; ++i) {
+        const uint64_t offset = surface->getPlaneOffset(i);
+        if (offset > alloc || surface->getPlaneSize(i) > alloc - offset) {
+            return 0;
+        }
+    }
+    return bytes;
 }
 
 static void computeBlockLinear2DLayout(bool isBlackwellB,
@@ -863,7 +888,7 @@ __attribute__((noinline)) IOReturn NVDisplayPipe::prepareLayer(NVRMOpenAdapter *
     const uint32_t effOpts = txn->getTransactionOptions() | txn->getPlaneTransactionOptions(planeIdx);
     // Bit 0 = VSync, bit 5 = HSync, bit 1 = immediate/async swap.
     // Default to VSync when effOpts == 0 so WindowServer desktop flips never tear mid-scanline.
-    const bool tearing = ((effOpts & 0x2U) != 0U) && ((effOpts & (kOptionVSync | kOptionHSync)) == 0U);
+    const bool tearing = ((effOpts & 0x2U) != 0U) && ((effOpts & (0x1U | 0x20U)) == 0U);
     const bool inputLut = planeIdx == 0U && req.preLut.enabled;
     auto *nvRes = OSDynamicCast(NVResource, planeRes);
     if (nvRes == nullptr ||
@@ -1013,6 +1038,7 @@ __attribute__((noinline)) IOReturn NVDisplayPipe::prepareLayer(NVRMOpenAdapter *
         if (deferCreateOnValidate && canCreate) {
             // Defer NVKMS export/import/createSurface RPC until commit so WindowServer probes
             // on transient unique-width resize IOSurfaces do not synchronously churn GSP-RM.
+            memset(&layer, 0, sizeof(layer));
             return kIOReturnSuccess;
         }
         if (commit) {
@@ -1048,6 +1074,10 @@ bool NVDisplayPipe::init(IOGraphicsAccelerator2 *accel,
     _flipReqInUse = false;
     _displayStampIndex = _accel->allocStampIndex(true);
     if (!super::init(accel, dm, fb, pipeIndex)) {
+        if (_flipReqScratch != nullptr) {
+            IOFree(_flipReqScratch, sizeof(NVRMDisplayFlipRequestEx));
+            _flipReqScratch = nullptr;
+        }
         if (_displayStampIndex >= 0) {
             _accel->freeStampIndex(_displayStampIndex);
             _displayStampIndex = -1;
@@ -1226,6 +1256,11 @@ IOAccelMemory *NVDisplayPipe::initFramebufferResource(unsigned int bufferIndex, 
         return nullptr;
     }
     return vidMem;
+}
+
+void NVDisplayPipe::destroyFramebufferResource(unsigned int bufferIndex, IOAccelResource2 *res) {
+    (void)bufferIndex;
+    (void)res;
 }
 
 void NVDisplayPipe::displayModeWillChange() {
@@ -1433,6 +1468,9 @@ IOReturn NVDisplayPipe::executeTransaction(IOAccelDisplayPipeTransaction2 *txn, 
         }
     }
     const bool hasWork = req->layerCount || req->hasCscMatrix || req->hasPreLut || req->hasPostLut;
+    if (rc != kIOReturnSuccess && commit && _accel) {
+        _accel->recordDisplayStat((rc == kIOReturnAborted) ? 0U : 1U);
+    }
     if (rc == kIOReturnSuccess && hasWork && !unwired) {
         if (commit) {
             NVEventMachine *events = _accel->getEventMachine();
@@ -1451,8 +1489,6 @@ IOReturn NVDisplayPipe::executeTransaction(IOAccelDisplayPipeTransaction2 *txn, 
                 _accel->recordDisplayStat(3U);
             }
         }
-    } else if (rc != kIOReturnSuccess && commit && _accel) {
-        _accel->recordDisplayStat((rc == kIOReturnAborted) ? 0U : 1U);
     }
     if (commit && rc == kIOReturnSuccess) {
         NVDisplayScanoutPin staleRetire[NVRM_DISPLAY_MAX_FLIP_LAYERS] {};
@@ -2234,12 +2270,6 @@ bool NVResource::isGpuBackedBySysmem() const {
 }
 
 void NVResource::free() {
-    const uint8_t resType = accelResType(this);
-    if ((resType == 0x80U || resType == 0xC0U) && accelDevCacheSurface(this) != nullptr) {
-        NVGFX_LOG("NVResource::free: resource %p (type=0x%x) freed while IOSurfaceDeviceCache is still attached",
-                  this,
-                  resType);
-    }
     releaseNvkPin(nullptr);
     releaseSysPagingMappings();
     releaseBar1UserMapping();
@@ -2441,6 +2471,9 @@ static IOMemoryDescriptor *createBar1Descriptor(NVVidMemory *vidMem) {
 }
 
 bool NVResource::allocMemory(IOAccelShared2 *shared) {
+    if (_accel) {
+        _accel->trimVidMemoryPool();
+    }
     if (!super::allocMemory(shared)) {
         return false;
     }
@@ -2480,7 +2513,7 @@ bool NVResource::allocMemory(IOAccelShared2 *shared) {
             return true;
         }
     }
-    if (!vidMem->getRmMemory() && !(_accel && _accel->isPmQuiesced())) {
+    if (!vidMem->getRmMemory()) {
         (void)vidMem->wire();
         if (!vidMem->getRmMemory() && _accel && !vidMem->isBar1CpuVisible()) {
             if (_accel->freeToPrepareMemory(vidMem)) {
@@ -2489,9 +2522,6 @@ bool NVResource::allocMemory(IOAccelShared2 *shared) {
         }
     }
     if (!vidMem->getRmMemory()) {
-        if (_accel && _accel->isPmQuiesced()) {
-            return false;
-        }
         return !vidMem->isBar1CpuVisible() && (_nvResFlags & kNVResFlagPinResident) == 0;
     }
     if ((_nvResFlags & kNVResFlagBar1CpuVisible) == 0) {
@@ -3030,6 +3060,14 @@ void NVResource::markGpuVidWrite() {
     _fullPageonRequired = false;
 }
 
+IOAccelMemory *NVResource::systemMemory() const { return accelResSysMemory(this); }
+
+bool NVResource::updateSystemCopy() {
+    _pageoffFailed = false;
+    pageoffIfNeeded(0x3FU, UINT32_MAX);
+    return !_pageoffFailed && accelResSysMemory(this);
+}
+
 void NVResource::zeroVidMemory(IOAccelEvent *ev, unsigned long long ktraceId) {
     (void)ktraceId;
     if (!_accel || (_nvResFlags & kNVResFlagBar1CpuVisible) != 0) {
@@ -3040,16 +3078,12 @@ void NVResource::zeroVidMemory(IOAccelEvent *ev, unsigned long long ktraceId) {
         return;
     }
     _zeroFailed = false;
-    bool hasZeroEv = false;
-    IOAccelEvent zeroEv {};
-    if (vidMem->consumeSubAllocZeroEvent(&hasZeroEv, &zeroEv)) {
-        if (hasZeroEv) {
-            if (ev != nullptr && _accel->getEventMachine() != nullptr) {
-                _accel->getEventMachine()->mergeEvent(&zeroEv, ev);
-            }
-            recordPagingEventOnResource(&zeroEv);
+    {
+        NVScopedLock guard(vidMem->_mapLock);
+        if (vidMem->_subAllocZeroed) {
+            vidMem->_subAllocZeroed = false;
+            return;
         }
-        return;
     }
     NVRMMemoryHandle *rmMem = vidMem->retainRmMemory();
     const uint64_t len = vidMem->getLength();
@@ -3815,6 +3849,12 @@ NVResource::SyncResult NVResource::syncResourceAsync(uint32_t op,
         return SyncResult::Failed;
     }
 
+    if ((flags & kNVSyncFlagSliceLevel) && !_linearShadowInfo && accelDevCacheSurface(this)) {
+        // The planes of a surface share one linear copy; a texel region of one of them is not a byte range of it.
+        offset = 0;
+        length = 0;
+    }
+
     const bool toVid = (op == kNVSyncOpSysToVid);
     uint64_t generation;
     {
@@ -3970,7 +4010,7 @@ bool NVResource::getResourceInfo(IOAccelGetResourceInfoReturnData *out, unsigned
         IOAccelResource2 *backing = resolveStorageResource(this);
         if (backing && backing != this) {
             if (auto *nvBacking = OSDynamicCast(NVResource, backing)) {
-                return nvBacking->getResourceInfo(out, outSize);
+                return nvBacking->getResourceInfo(out, outSize) && describePlane(*nvBacking, out);
             }
         }
     }
@@ -3997,13 +4037,7 @@ bool NVResource::getResourceInfo(IOAccelGetResourceInfoReturnData *out, unsigned
     if (vidMem) {
         NVScopedLock guard(vidMem->_mapLock);
         info.flags |= kNVResInfoFlagVram;
-        if (vidMem->getRmMemory() != nullptr) {
-            const uint64_t logical = vidMem->getLogicalSizeBytes();
-            const uint64_t reqLen = vidMem->getLength();
-            info.sizeBytes = (reqLen > 0 && reqLen < logical) ? reqLen : logical;
-        } else {
-            info.sizeBytes = vidMem->getLength();
-        }
+        info.sizeBytes = vidMem->getRmMemory() ? vidMem->getLogicalSizeBytes() : vidMem->getLength();
         const uint32_t kind = vidMem->verifiedKindLocked(nullptr);
         if (kind != NV_MMU_PTE_KIND_INVALID && !_fallenBackToSysMem) {
             info.pteKind = kind;
@@ -4027,6 +4061,31 @@ bool NVResource::getResourceInfo(IOAccelGetResourceInfoReturnData *out, unsigned
 
     memcpy(out, &info, sizeof(info));
     *outSize = static_cast<unsigned int>(sizeof(info));
+    return true;
+}
+
+bool NVResource::describePlane(const NVResource &storage, IOAccelGetResourceInfoReturnData *out) const {
+    const auto *surface = accelDevCacheSurface(&storage);
+    if (!surface || surface->getPlaneCount() < 2U) {
+        return true;
+    }
+    NVResourceInfoReturn info {};
+    memcpy(&info, out, sizeof(info));
+    if (!(info.flags & kNVResInfoFlagVram)) {
+        return true;
+    }
+    const uint32_t plane = accelField<uint32_t>(this, kAccelResPlaneIndexOff);
+    if (plane >= surface->getPlaneCount()) {
+        return false;
+    }
+    const auto pitch = static_cast<uint32_t>(surface->getPlaneBytesPerRow(plane));
+    info.flags |= kNVResInfoFlagPitchLinear;
+    info.reserved[0] = pitch;
+    info.reserved[1] = (static_cast<uint32_t>(surface->getPlaneBytesPerElement(plane)) & 0xFFU) << 24;
+    info.reserved[2] = static_cast<uint32_t>(surface->getPlaneWidth(plane));
+    info.reserved[3] = static_cast<uint32_t>(surface->getPlaneHeight(plane));
+    info.reserved[4] = pitch;
+    memcpy(out, &info, sizeof(info));
     return true;
 }
 
@@ -4066,8 +4125,18 @@ void NVResource::calculateIOSurfaceDeviceCacheVRAMBytes(unsigned long long *outV
     uint64_t linOff = 0;
     const uint32_t smVersion = (_accel != nullptr) ? _accel->getGpuInfo().smVersion : 75U;
     const bool isBlackwellB = (_accel != nullptr && _accel->getGpuInfo().classes.clsCopy >= 0xCAB5U);
-    if (_accel != nullptr && !_accel->isPmQuiesced() &&
-        nvClassifyIOSurfaceForVram(surf, smVersion, &bpp, &w, &h, &linPitch, &linOff)) {
+    if (const uint64_t planarBytes = _accel != nullptr ? nvPlanarIOSurfaceBytes(surf) : 0) {
+        if (_linearShadowInfo != nullptr) {
+            IOFree(_linearShadowInfo, sizeof(NVTexLinearShadowInfo));
+            _linearShadowInfo = nullptr;
+        }
+        _nvResFlags = 0;
+        _width = static_cast<uint32_t>(surf->getWidth());
+        _height = static_cast<uint32_t>(surf->getHeight());
+        _pitch = static_cast<uint32_t>(surf->getPlaneBytesPerRow(0U));
+        vramBytes = alignVramAllocSizeKernel(planarBytes);
+        pitchBytes = _pitch;
+    } else if (_accel != nullptr && nvClassifyIOSurfaceForVram(surf, smVersion, &bpp, &w, &h, &linPitch, &linOff)) {
         uint8_t yLog2 = 0, bwGobKind = 0;
         uint32_t tiledRowStride = 0;
         uint64_t rawBytes = 0;
@@ -4268,6 +4337,10 @@ bool NVVidMemory::init(
         return false;
     }
     _nvResFlags = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(priv));
+    if (_nvResFlags & (kNVResFlagBar1CpuVisible | kNVResFlagStatusPage | kNVResFlagScanout)) {
+        // Scarce or contiguous storage goes back to RM as soon as it is released.
+        clearFlags(kAccelMemReusable | kAccelMemKeepMappings);
+    }
     return true;
 }
 
@@ -4315,11 +4388,12 @@ void NVVidMemory::unwire() {
     bool canUnwire = !owner || (!owner->_pageonFailed && !owner->_zeroFailed);
     if (canUnwire && requirePageoff()) {
         canUnwire = owner && owner->prepareForEviction() && !requirePageoff();
+        if (canUnwire) {
+            // The completed preflight suppresses IOAccel's normal readback and its corresponding wait.
+            finishAllEvent();
+        }
     }
     if (canUnwire) {
-        // Always drain in-flight GPU work referencing this VRAM allocation before unwiring
-        // or retiring GPUVA mappings, even when !requirePageoff() (e.g. purgeable/evicted surfaces).
-        finishAllEvent();
         super::unwire();
     }
     {
@@ -4335,7 +4409,6 @@ struct NVVramRetirement {
     NVAccelerator::VramAllocation allocation;
     NVRMDisplaySurfaceHandle *surface;
     uint64_t tag;
-    uint32_t resFlags;
     uint32_t capacity;
     uint32_t count;
 
@@ -4345,9 +4418,6 @@ struct NVVramRetirement {
 
 void NVVidMemory::free() {
     _freeing = true;
-    if (_accel != nullptr) {
-        finishAllEvent();
-    }
     deallocPhysical();
     if (_retirement) {
         _retirement->destroy();
@@ -4425,9 +4495,6 @@ uint32_t NVVidMemory::verifiedKindLocked(NVRMVASpaceHandle *vas) const {
 bool NVVidMemory::bindTask(NVMemoryMap *map, NVRMVASpaceHandle *vas, uint64_t gpuVa, uint64_t length) {
     NVScopedLock bindingGuard(_bindingLock);
     lockMaps();
-    const uint64_t logical = getLogicalSizeBytes();
-    const uint64_t ownLen = getLength();
-    const uint64_t mapLimit = (ownLen > 0 && ownLen < logical) ? ownLen : logical;
     if (!map ||
         !gpuVa ||
         !length ||
@@ -4435,7 +4502,7 @@ bool NVVidMemory::bindTask(NVMemoryMap *map, NVRMVASpaceHandle *vas, uint64_t gp
         !_rmMem ||
         _retiring ||
         _bindingFault ||
-        length > mapLimit ||
+        length > getLogicalSizeBytes() ||
         !growBindingsLocked()) {
         unlockMaps();
         return false;
@@ -4538,7 +4605,12 @@ bool NVVidMemory::matchForReuse(void *priv, unsigned long long size) {
     const uint32_t wantFlags = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(priv));
     NVScopedLock guard(_mapLock);
     // A live pooled range must pass through retirement and scrub before changing owners.
+    // NVResource::allocMemory() requests a zero-fill for every resource, so old contents never reach the new one. An
+    // evicted object has nothing to offer, and 4 KiB pages are only valid for private storage.
     return !isSubAllocated() &&
+           _rmMem &&
+           !(_rmMemDesc.flags & NVRM_MEM_FLAG_ALLOW_4K) &&
+           !_purgeable &&
            !_displayPinCount &&
            !_unwiring &&
            !_retiring &&
@@ -4566,7 +4638,7 @@ IOReturn NVVidMemory::setPurgeable(unsigned int state, unsigned int *outPrev) {
                 _bindings[i].kind = NV_MMU_PTE_KIND_INVALID;
         }
     }
-    if (state == kIOMemoryPurgeableNonVolatile && !getRmMemory() && !(_accel != nullptr && _accel->isPmQuiesced())) {
+    if (state == kIOMemoryPurgeableNonVolatile && !getRmMemory()) {
         (void)wire();
         if (!getRmMemory() && _accel && _accel->freeToPrepareMemory(this))
             complete();
@@ -4574,29 +4646,6 @@ IOReturn NVVidMemory::setPurgeable(unsigned int state, unsigned int *outPrev) {
             return kIOReturnNoMemory;
     }
     return rc;
-}
-
-bool NVVidMemory::consumeSubAllocZeroEvent(bool *outHasEvent, IOAccelEvent *outEv) {
-    if (outHasEvent != nullptr) {
-        *outHasEvent = false;
-    }
-    lockMaps();
-    if (!_subAllocZeroed) {
-        unlockMaps();
-        return false;
-    }
-    _subAllocZeroed = false;
-    if (_subAllocHasEv) {
-        if (outHasEvent != nullptr) {
-            *outHasEvent = true;
-        }
-        if (outEv != nullptr) {
-            *outEv = _subAllocZeroEv;
-        }
-        _subAllocHasEv = false;
-    }
-    unlockMaps();
-    return true;
 }
 
 bool NVVidMemory::allocPhysical() {
@@ -4616,7 +4665,7 @@ bool NVVidMemory::allocPhysical() {
     NVAccelerator *accel = _accel;
     unlockMaps();
 
-    if (accel == nullptr || accel->getRmAdapter() == nullptr || accel->isPmQuiesced()) {
+    if (accel == nullptr || accel->getRmAdapter() == nullptr) {
         return false;
     }
     const uint64_t len = getLength();
@@ -4625,141 +4674,40 @@ bool NVVidMemory::allocPhysical() {
     }
 
     const bool privateStorage = isPrivateAllocation();
-    static constexpr uint32_t kNonSubAllocFlagsBase = kNVResFlagBar1CpuVisible |
-                                                      kNVResFlagCompressed |
-                                                      kNVResFlagDepthZ16 |
-                                                      kNVResFlagDepthZ24S8 |
-                                                      kNVResFlagDepthZ32F |
-                                                      kNVResFlagDepthZ32FS8 |
-                                                      kNVResFlagStencilS8 |
-                                                      kNVResFlagStatusPage |
-                                                      kNVResFlagScanout;
-    const uint32_t nonSubAllocFlags =
-        (accel->getGpuInfo().smVersion >= 75U)
-            ? kNonSubAllocFlagsBase
-            : (kNonSubAllocFlagsBase | kNVResFlagLinearShadow | kNVResFlagBlockLinear);
-    if ((resFlags & nonSubAllocFlags) == 0 && len <= NV_VRAM_SUBALLOC_MAX_BYTES) {
-        NVAccelerator::VramAllocation allocation {};
-        const auto result = accel->allocVram(len, allocation);
-        if (result == NVAccelerator::VramResult::Failed)
-            return false;
-        if (result == NVAccelerator::VramResult::Ready) {
-            lockMaps();
-            if (_rmMem || _retiring || _bindingFault || (!_retirement && !growBindingsLocked())) {
-                const bool ready = _rmMem && !_retiring && !_bindingFault;
-                unlockMaps();
-                accel->returnVram(allocation, false);
-                accel->trimVram(false);
-                return ready;
-            }
-            // Only hardware-cleared ranges reach this publication point, including lazy wire and unpurge.
-            _rmMemDesc = allocation.desc;
-            _rmSubOffset = allocation.offset;
-            _vramSlabIdx = allocation.index;
-            _pagingGpuVa = allocation.pagingVa;
-            _pagingMappedRm = allocation.rm;
-            _subAllocZeroed = true;
-            _subAllocHasEv = false;
-            _rmMem = allocation.rm;
+    NVAccelerator::VramAllocation allocation {};
+    const auto result =
+        !resFlags && privateStorage ? accel->allocVram(len, allocation) : NVAccelerator::VramResult::Bypass;
+    if (result == NVAccelerator::VramResult::Failed)
+        return false;
+    if (result == NVAccelerator::VramResult::Ready) {
+        lockMaps();
+        if (_rmMem || _retiring || _bindingFault || (!_retirement && !growBindingsLocked())) {
+            const bool ready = _rmMem && !_retiring && !_bindingFault;
             unlockMaps();
-            return true;
+            accel->returnVram(allocation, false);
+            accel->trimVram(false);
+            return ready;
         }
-    }
-
-    static constexpr uint32_t kNonParkFlags = kNVResFlagBar1CpuVisible | kNVResFlagStatusPage;
-    const bool wantScanout = (resFlags & kNVResFlagScanout) != 0;
-    const uint64_t maxParkEntry = accel->parkedVramMaxEntryBytes();
-    uint32_t wantKindFlags = 0U;
-    if ((resFlags & kNonParkFlags) == 0 && !wantScanout) {
-        if ((resFlags & kNVResFlagCompressed) != 0 &&
-            accel->getGpuInfo().compressionSupported != 0 &&
-            len >= 65536ULL &&
-            (len & 0xFFFFULL) == 0) {
-            wantKindFlags |= NVRM_MEM_FLAG_COMPRESSED;
-        }
-        if ((resFlags & kNVResFlagDepthZ16) != 0) {
-            wantKindFlags |= NVRM_MEM_FLAG_DEPTH_Z16;
-        } else if ((resFlags & kNVResFlagDepthZ24S8) != 0) {
-            wantKindFlags |= NVRM_MEM_FLAG_DEPTH_Z24S8;
-        } else if ((resFlags & kNVResFlagDepthZ32F) != 0) {
-            wantKindFlags |= NVRM_MEM_FLAG_DEPTH_Z32F;
-        } else if ((resFlags & kNVResFlagDepthZ32FS8) != 0) {
-            wantKindFlags |= NVRM_MEM_FLAG_DEPTH_Z32FS8;
-        } else if ((resFlags & kNVResFlagStencilS8) != 0) {
-            wantKindFlags |= NVRM_MEM_FLAG_STENCIL_S8;
-        }
-    }
-    const bool unparkableCompressed =
-        ((wantKindFlags & NVRM_MEM_FLAG_COMPRESSED) != 0 && accel->getGpuInfo().smVersion < 100U);
-    const bool canPark = (resFlags & kNonParkFlags) == 0 &&
-                         !unparkableCompressed &&
-                         (wantScanout || wantKindFlags != 0U || accel->getGpuInfo().smVersion >= 75U ||
-                          (resFlags & (kNVResFlagLinearShadow | kNVResFlagBlockLinear)) == 0);
-    auto *ownerRes = OSDynamicCast(NVResource, accelVidMemOwnerRes(this));
-    const bool requireCompletedScrub = (ownerRes != nullptr && (ownerRes->_nvResFlags & kNVResFlagPinResident) != 0);
-    if (canPark &&
-        (wantScanout || len > NV_VRAM_SUBALLOC_MAX_BYTES) &&
-        len <= maxParkEntry) {
-        NVRMMemoryHandle *parkedRm = nullptr;
-        NVRMMemoryDesc parkedDesc {};
-        uint64_t parkedPagingVa = 0;
-        bool hasZeroEv = false;
-        IOAccelEvent zeroEv {};
-        const bool wantBlockLinear = (resFlags & kNVResFlagBlockLinear) != 0;
-        if (accel->acquireParkedVramHandle(len,
-                                           wantBlockLinear,
-                                           wantScanout,
-                                           wantKindFlags,
-                                           requireCompletedScrub,
-                                           &parkedRm,
-                                           &parkedDesc,
-                                           &parkedPagingVa,
-                                           &hasZeroEv,
-                                           &zeroEv)) {
-            lockMaps();
-            if (_rmMem || _retiring || _bindingFault || (!_retirement && !growBindingsLocked())) {
-                const bool ready = _rmMem && !_retiring && !_bindingFault;
-                unlockMaps();
-                if (!accel->parkVramHandle(parkedRm, parkedDesc, parkedPagingVa, wantBlockLinear, wantScanout)) {
-                    if (accel->drainPagingForRmMemory(parkedRm)) {
-                        const bool unmapped =
-                            (parkedPagingVa == 0) ||
-                            nvrm_kpi_unmap_gpu_va_checked(accel->getRmAdapter(), nullptr, parkedRm, parkedPagingVa) ==
-                                kIOReturnSuccess;
-                        if (unmapped) {
-                            nvrm_kpi_free_memory(accel->getRmAdapter(), parkedRm);
-                            accel->accountVramFree(parkedDesc.sizeBytes);
-                        }
-                    }
-                }
-                return ready;
-            }
-            _rmMem = parkedRm;
-            _rmMemDesc = parkedDesc;
-            _rmSubOffset = 0;
-            _vramSlabIdx = -1;
-            _pagingGpuVa = parkedPagingVa;
-            _pagingMappedRm = (parkedPagingVa != 0) ? parkedRm : nullptr;
-            _subAllocZeroed = true;
-            _subAllocHasEv = hasZeroEv;
-            _subAllocZeroEv = zeroEv;
-            unlockMaps();
-            return true;
-        }
-    }
-
-    uint64_t allocLen = len;
-    if (canPark &&
-        (wantScanout || len > NV_VRAM_SUBALLOC_MAX_BYTES) &&
-        len <= maxParkEntry) {
-        allocLen = NVAccelerator::bucketParkedVramSize(len, maxParkEntry);
+        // Only hardware-cleared ranges reach this publication point, including lazy wire and unpurge.
+        _rmMemDesc = allocation.desc;
+        _rmSubOffset = allocation.offset;
+        _vramSlabIdx = allocation.index;
+        _pagingGpuVa = allocation.pagingVa;
+        _pagingMappedRm = allocation.rm;
+        _subAllocZeroed = true;
+        _rmMem = allocation.rm;
+        unlockMaps();
+        return true;
     }
 
     uint32_t allocFlags = NVRM_MEM_FLAG_VIDMEM | NVRM_MEM_FLAG_WRITE_COMB | NVRM_MEM_FLAG_GPU_CACHED;
     if ((resFlags & kNVResFlagBar1CpuVisible) != 0) {
         allocFlags |= NVRM_MEM_FLAG_CPU_VISIBLE;
     } else {
-        if ((wantKindFlags & NVRM_MEM_FLAG_COMPRESSED) != 0) {
+        if ((resFlags & kNVResFlagCompressed) != 0 &&
+            accel->getGpuInfo().compressionSupported != 0 &&
+            len >= 65536ULL &&
+            (len & 0xFFFFULL) == 0) {
             allocFlags |= NVRM_MEM_FLAG_COMPRESSED;
         }
         if ((resFlags & kNVResFlagDepthZ16) != 0) {
@@ -4774,31 +4722,22 @@ bool NVVidMemory::allocPhysical() {
             allocFlags |= NVRM_MEM_FLAG_STENCIL_S8;
         }
     }
-    if ((resFlags & kNVResFlagBlockLinear) != 0 ||
-        (accel->getGpuInfo().smVersion >= 75U && !wantScanout && wantKindFlags == 0U &&
-         (resFlags & kNonParkFlags) == 0 && len > NV_VRAM_SUBALLOC_MAX_BYTES)) {
+    if ((resFlags & kNVResFlagBlockLinear) != 0) {
         allocFlags |= NVRM_MEM_FLAG_BLOCK_LINEAR;
     }
     if ((resFlags & kNVResFlagScanout) != 0) {
         allocFlags |= NVRM_MEM_FLAG_SCANOUT | NVRM_MEM_FLAG_CONTIGUOUS;
         allocFlags &= ~NVRM_MEM_FLAG_COMPRESSED;
     }
-    if (privateStorage)
+    if (privateStorage && !(allocFlags & NVRM_MEM_FLAG_COMPRESSED))
         allocFlags |= NVRM_MEM_FLAG_ALLOW_4K;
-    if ((resFlags & kNVResFlagBar1CpuVisible) == 0 && allocLen >= kHugePageSizeBytes && (allocLen & kHugePageMask) == 0) {
+    if ((resFlags & kNVResFlagBar1CpuVisible) == 0 && len >= kHugePageSizeBytes && (len & kHugePageMask) == 0) {
         allocFlags |= NVRM_MEM_FLAG_HUGE_PAGE;
     }
 
     NVRMMemoryHandle *newRm = nullptr;
     NVRMMemoryDesc newDesc {};
-    IOReturn rc = accel->allocateVramBacking(allocLen, allocFlags, &newRm, &newDesc);
-    if ((rc != kIOReturnSuccess || newRm == nullptr) && allocLen > len) {
-        uint32_t exactFlags = allocFlags & ~NVRM_MEM_FLAG_HUGE_PAGE;
-        if ((resFlags & kNVResFlagBar1CpuVisible) == 0 && len >= kHugePageSizeBytes && (len & kHugePageMask) == 0) {
-            exactFlags |= NVRM_MEM_FLAG_HUGE_PAGE;
-        }
-        rc = accel->allocateVramBacking(len, exactFlags, &newRm, &newDesc);
-    }
+    const IOReturn rc = accel->allocateVramBacking(len, allocFlags, &newRm, &newDesc);
     if (rc != kIOReturnSuccess || newRm == nullptr) {
         return false;
     }
@@ -4812,15 +4751,11 @@ bool NVVidMemory::allocPhysical() {
     }
     _rmMem = newRm;
     _rmMemDesc = newDesc;
-    if ((newDesc.flags & NVRM_MEM_FLAG_COMPRESSED) == 0) {
-        _nvResFlags &= ~kNVResFlagCompressed;
-    }
     _rmSubOffset = 0;
     _vramSlabIdx = -1;
     _subAllocZeroed = false;
-    _subAllocHasEv = false;
-    accel->accountVramAlloc(newDesc.sizeBytes);
     unlockMaps();
+    accel->accountVramAlloc(newDesc.sizeBytes);
     return true;
 }
 
@@ -5088,21 +5023,15 @@ bool NVAccelerator::retireVram(NVVramRetirement *record, bool evicted) {
         deferVram(record);
         return false;
     }
-    const bool pooled = allocation.index >= 0;
-    auto *bindings = record->bindings();
-    bool hasKernelBinding = false;
-    for (uint32_t i = 0; i < record->count; ++i) {
-        if (bindings[i].vas == nullptr) {
-            hasKernelBinding = true;
-            break;
+    if (record->surface) {
+        if (!deferDestroyDisplaySurface(record->surface)) {
+            nvrm_kpi_display_surface_destroy(_rmAdapter, record->surface);
         }
+        record->surface = nullptr;
     }
-    bool pagingDrained = false;
-    bool retired = true;
-    if (pooled || hasKernelBinding) {
-        retired = drainPagingForTag(record->tag, pooled ? nullptr : allocation.rm);
-        pagingDrained = true;
-    }
+    const bool pooled = allocation.index >= 0;
+    const bool retired = drainPagingForTag(record->tag, pooled ? nullptr : allocation.rm);
+    auto *bindings = record->bindings();
     uint32_t failed = 0;
     for (uint32_t i = 0; i < record->count; ++i) {
         const auto &entry = bindings[i];
@@ -5113,67 +5042,20 @@ bool NVAccelerator::retireVram(NVVramRetirement *record, bool evicted) {
         }
     }
     record->count = failed;
-    auto releaseDisplaySurf = [&](bool allowDefer) {
-        if (record->surface == nullptr) {
-            return;
-        }
-        if (allowDefer && deferDestroyDisplaySurface(record->surface)) {
-            record->surface = nullptr;
-            return;
-        }
-        nvrm_kpi_display_surface_destroy(_rmAdapter, record->surface);
-        record->surface = nullptr;
-    };
-    if (failed) {
-        releaseDisplaySurf(false);
-        deferVram(record);
-        return false;
-    }
-    if (pooled) {
-        releaseDisplaySurf(!evicted);
-        // Late transfers pin the backing through retirement, even after the IOAccel object is gone.
-        returnVram(allocation, evicted || !retired);
-        record->destroy();
-        return true;
-    }
-    static constexpr uint32_t kNonParkFlags = kNVResFlagBar1CpuVisible | kNVResFlagStatusPage;
-    const uint32_t resFlags = record->resFlags;
-    const bool oldScanout = (resFlags & kNVResFlagScanout) != 0;
-    const uint64_t oldBytes = allocation.desc.sizeBytes;
-    bool parked = false;
-    if (!evicted &&
-        (resFlags & kNonParkFlags) == 0 &&
-        (oldScanout || oldBytes > NV_VRAM_SUBALLOC_MAX_BYTES) &&
-        oldBytes <= parkedVramMaxEntryBytes()) {
-        parked = parkVramHandle(
-            allocation.rm, allocation.desc, allocation.pagingVa, (resFlags & kNVResFlagBlockLinear) != 0, oldScanout);
-    }
-    if (parked) {
-        releaseDisplaySurf(true);
-        record->destroy();
-        return true;
-    }
-    if (!evicted && deferFreeVramHandle(allocation.rm, allocation.pagingVa, oldBytes, record->surface)) {
-        record->surface = nullptr;
-        record->destroy();
-        return true;
-    }
-    releaseDisplaySurf(false);
-    if (!pagingDrained) {
-        retired = drainPagingForTag(record->tag, allocation.rm);
-    }
-    bool detached = retired;
-    if (detached && allocation.pagingVa) {
+    bool detached = !failed && (pooled || retired);
+    if (detached && !pooled && allocation.pagingVa)
         detached =
             nvrm_kpi_unmap_gpu_va_checked(_rmAdapter, nullptr, allocation.rm, allocation.pagingVa) == kIOReturnSuccess;
-    }
     if (!detached) {
         deferVram(record);
         return false;
     }
-    if (evicted || !deferFreeVramHandle(allocation.rm, 0ULL, oldBytes, nullptr)) {
+    if (pooled) {
+        // Late transfers pin the backing through retirement, even after the IOAccel object is gone.
+        returnVram(allocation, evicted || !retired);
+    } else {
         nvrm_kpi_free_memory(_rmAdapter, allocation.rm);
-        accountVramFree(oldBytes);
+        accountVramFree(allocation.desc.sizeBytes);
     }
     record->destroy();
     return true;
@@ -5224,7 +5106,9 @@ void NVVidMemory::deallocPhysical() {
         unlockMaps();
         bindingGuard.unlock();
         if (dropDisplaySurf && _accel && _accel->getRmAdapter()) {
-            nvrm_kpi_display_surface_destroy(_accel->getRmAdapter(), dropDisplaySurf);
+            if (!_accel->deferDestroyDisplaySurface(dropDisplaySurf)) {
+                nvrm_kpi_display_surface_destroy(_accel->getRmAdapter(), dropDisplaySurf);
+            }
         }
         return;
     }
@@ -5238,7 +5122,6 @@ void NVVidMemory::deallocPhysical() {
     _rmSubOffset = 0;
     _vramSlabIdx = -1;
     _subAllocZeroed = false;
-    _subAllocHasEv = false;
     memset(&_rmMemDesc, 0, sizeof(_rmMemDesc));
     if (ownerRes != nullptr) {
         ownerRes->markFullPageonRequired();
@@ -5247,7 +5130,6 @@ void NVVidMemory::deallocPhysical() {
     NVVramRetirement *record = _retirement;
     record->allocation = allocation;
     record->tag = _pagingTag;
-    record->resFlags = _nvResFlags;
     record->surface = dropDisplaySurf;
     record->count = _bindingCount;
     for (uint32_t i = 0; i < _bindingCount; ++i) {
@@ -5268,13 +5150,13 @@ void NVVidMemory::deallocPhysical() {
         accel->deferVram(record);
         NVAccelerator::GpuUse resumed(accel);
         if (resumed)
-            accel->trimVram(true);
+            accel->trimVram(true, false, false);
     } else {
         detached = accel->retireVram(record, !_freeing);
         if (!detached)
             NVGFX_LOG("NVVidMemory: quarantining storage after failed GPU retirement");
         else if (pooled)
-            accel->trimVram(!_freeing);
+            accel->trimVram(!_freeing, false, false);
     }
     lockMaps();
     _retiring = false;
@@ -5418,9 +5300,6 @@ void NVMemoryMap::freeGPUVirtualAddress() {
 void NVMemoryMap::free() {
     NVExternalMapOperation guard(_accel);
     releaseFromGPUPageTable();
-    if (_rmMem != nullptr) {
-        NVGFX_LOG("NVMemoryMap: retaining sysmem handle after missing adapter on teardown (va=0x%llx)", _mappedGpuVa);
-    }
     _accel = nullptr;
     super::free();
 }
@@ -5497,12 +5376,8 @@ void NVMemoryMap::releaseFromGPUPageTable() {
     if (NVVidMemory *vm = __atomic_load_n(&_boundVidObj, __ATOMIC_ACQUIRE)) {
         _detachFailed = !vm->unbindTask(this);
     }
-    if (_rmMem) {
-        auto *adapter = _accel ? _accel->getRmAdapter() : nullptr;
-        if (!adapter) {
-            _detachFailed = true;
-            return;
-        }
+    if (_rmMem && _accel && _accel->getRmAdapter()) {
+        auto *adapter = _accel->getRmAdapter();
         if (_mappedGpuVa &&
             !_accel->unmapImport(
                 const_cast<IOAccelMemory *>(accelMemMapMemory(this)), _rmMem, _boundVaspace, _mappedGpuVa)) {

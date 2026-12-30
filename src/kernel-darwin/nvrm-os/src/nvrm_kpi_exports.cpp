@@ -38,7 +38,8 @@ NVRM_EXPORT IOReturn nvrm_kpi_get_gpu_info(NVRMOpenAdapter *adapter, NVRMGpuInfo
 }
 
 NVRM_EXPORT IOReturn nvrm_kpi_rmapi_op(NVRMOpenAdapter *adapter, void *opsCmd) {
-    if (adapter == nullptr || opsCmd == nullptr || !adapter->rmAdapterInit) {
+    if (adapter == nullptr || opsCmd == nullptr || !adapter->rmAdapterInit ||
+        __atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
         return kIOReturnNotReady;
     }
     rm_kernel_rmapi_op(nullptr, opsCmd);
@@ -160,7 +161,14 @@ NVRM_EXPORT IOReturn nvrm_kpi_channel_interlock(NVRMChannelHandle *channel, uint
 }
 
 NVRM_EXPORT void nvrm_kpi_channel_kick_doorbell(NVRMOpenAdapter *adapter, NVRMChannelHandle *channel, uint32_t gpPut) {
-    NVRMOpenRegistry::rmChannelKickDoorbell(adapter, channel, gpPut);
+    NVRMOpenRegistry::rmChannelKickDoorbellEx(adapter, channel, gpPut, true);
+}
+
+NVRM_EXPORT void nvrm_kpi_channel_kick_doorbell_ex(NVRMOpenAdapter *adapter,
+                                                   NVRMChannelHandle *channel,
+                                                   uint32_t gpPut,
+                                                   bool flushBar1) {
+    NVRMOpenRegistry::rmChannelKickDoorbellEx(adapter, channel, gpPut, flushBar1);
 }
 
 NVRM_EXPORT IOReturn nvrm_kpi_channel_reset(NVRMOpenAdapter *adapter,
@@ -186,9 +194,9 @@ NVRM_EXPORT IOReturn nvrm_kpi_read_ptimer(NVRMOpenAdapter *adapter, uint64_t *ou
     return NVRMOpenRegistry::rmReadPtimer(adapter, outGpuNs);
 }
 
-NVRM_EXPORT bool nvrm_kpi_get_power_source(NVRMOpenAdapter *adapter, bool *outAcPlugged, bool *outBatteryPresent) {
+NVRM_EXPORT void nvrm_kpi_get_power_source(NVRMOpenAdapter *adapter, bool *outAcPlugged, bool *outBatteryPresent) {
     (void)adapter;
-    return NVRMOpenRegistry::queryPowerSource(outAcPlugged, outBatteryPresent);
+    NVRMOpenRegistry::queryPowerSource(outAcPlugged, outBatteryPresent, false);
 }
 
 NVRM_EXPORT IOReturn nvrm_kpi_get_telemetry(NVRMOpenAdapter *adapter, NVRMGpuTelemetry *outTelemetry) {

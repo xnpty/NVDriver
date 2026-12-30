@@ -41,24 +41,6 @@
 // MARK: - MTLTensor Helpers & NVMTLTensor
 // ============================================================================
 
-// Validation and capture layers wrap driver objects and expose the original through baseObject.
-static id nvmtlUnwrapProxy(id object) {
-    const SEL base = sel_registerName("baseObject");
-    for (unsigned depth = 0u; object && depth < 8u && [object respondsToSelector:base]; ++depth) {
-        id next = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(object, base);
-        if (!next || next == object)
-            break;
-        object = next;
-    }
-    return object;
-}
-
-static NSError *nvmtl4Error(NSInteger code, NSString *message) {
-    return [NSError errorWithDomain:@"NVMTL4ErrorDomain" code:code userInfo:@{NSLocalizedDescriptionKey : message}];
-}
-
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wtautological-pointer-compare"
 static NSErrorDomain nvmtlTensorErrorDomain(void) {
     return (&MTLTensorDomain != nullptr && MTLTensorDomain) ? MTLTensorDomain : @"NVMTLDriver";
 }
@@ -67,7 +49,6 @@ static NSErrorDomain nvmtl4CommandQueueErrorDomain(void) {
     return (&MTL4CommandQueueErrorDomain != nullptr && MTL4CommandQueueErrorDomain) ? MTL4CommandQueueErrorDomain
                                                                                     : @"NVMTLDriver";
 }
-#pragma clang diagnostic pop
 
 // Metal 4 reports its own error domain. The underlying error keeps what the backing command buffer said.
 API_AVAILABLE(macos(26.0))
@@ -242,8 +223,9 @@ static void copyTensorSliceCPU(uint8_t *dstBase,
 }
 
 API_AVAILABLE(macos(26.0))
-@interface NVMTLTensor : NSObject <MTLTensor>
+@interface NVMTLTensor : NSObject <MTLTensor, NVMTLTensorResource>
 @property(nonatomic, readonly) NVMTLBuffer *backingBuffer;
+@property(nonatomic, readonly) NVMTLBuffer *descriptorBuffer;
 @property(nonatomic, readonly) NSUInteger byteOffset;
 @property(nonatomic, readonly) NSUInteger rankValue;
 @property(nonatomic, readonly) size_t elemBits;
@@ -501,15 +483,20 @@ API_AVAILABLE(macos(26.0))
 
 API_AVAILABLE(macos(26.0))
 @interface NVMTL4CounterHeap : NSObject <MTL4CounterHeap>
-@property(nonatomic, readonly) id<MTLCounterSampleBuffer> samples;
+@property(nonatomic, readonly) NVMTLBuffer *backingBuffer;
+@property(nonatomic, readonly) uint64_t backingGpuVa;
 - (nullable instancetype)initWithDevice:(NVMTLDevice *)device
                              descriptor:(MTL4CounterHeapDescriptor *)descriptor
                                   error:(NSError *_Nullable *_Nullable)error;
 @end
 
 @implementation NVMTL4CounterHeap {
-    NVMTLCounterSampleBuffer *_samples;
+    NVMTLDevice *_nvDevice;
+    NSString *_label;
     NSUInteger _count;
+    MTL4CounterHeapType _type;
+    NVMTLBuffer *_backingBuffer;
+    uint64_t _backingGpuVa;
 }
 
 @synthesize label = _label;
@@ -517,48 +504,82 @@ API_AVAILABLE(macos(26.0))
 - (nullable instancetype)initWithDevice:(NVMTLDevice *)device
                              descriptor:(MTL4CounterHeapDescriptor *)descriptor
                                   error:(NSError *_Nullable *_Nullable)error {
-    if (!device || !descriptor.count || descriptor.type != MTL4CounterHeapTypeTimestamp) {
-        if (error)
+    if (!device || !descriptor || descriptor.count == 0u || descriptor.type != MTL4CounterHeapTypeTimestamp) {
+        if (error) {
             *error = [NSError errorWithDomain:MTLCounterErrorDomain
                                          code:MTLCounterSampleBufferErrorInvalid
-                                     userInfo:@{NSLocalizedDescriptionKey : @"Invalid counter heap descriptor"}];
+                                     userInfo:@{NSLocalizedDescriptionKey : @"Invalid MTL4CounterHeapDescriptor"}];
+        }
         return nil;
     }
     self = [super init];
-    if (!self)
+    if (!self) {
         return nil;
-    MTLCounterSampleBufferDescriptor *samples = [[MTLCounterSampleBufferDescriptor alloc] init];
-    samples.counterSet = static_cast<id<MTLDevice>>(device).counterSets.firstObject;
-    samples.sampleCount = descriptor.count;
-    samples.storageMode = MTLStorageModeShared;
-    _samples = [[NVMTLCounterSampleBuffer alloc] initWithDevice:device descriptor:samples error:error];
-    if (!_samples)
+    }
+    const NSUInteger totalBytes = descriptor.count * 16u;
+    NVMTLBuffer *buf = [[NVMTLBuffer alloc] initWithDevice:device
+                                                    length:totalBytes
+                                                   options:MTLResourceStorageModeShared
+                                                     bytes:nullptr
+                                                    noCopy:NO
+                                               deallocator:nil];
+    if (!buf || buf.gpuAddress == 0u) {
+        if (error) {
+            *error = [NSError errorWithDomain:MTLCounterErrorDomain
+                                         code:MTLCounterSampleBufferErrorOutOfMemory
+                                     userInfo:@{NSLocalizedDescriptionKey : @"Failed to allocate MTL4CounterHeap"}];
+        }
         return nil;
+    }
+    if (buf.contents) {
+        memset(buf.contents, 0xff, totalBytes);
+    }
+    _nvDevice = device;
     _count = descriptor.count;
-    [self invalidateCounterRange:NSMakeRange(0u, _count)];
+    _type = descriptor.type;
+    _backingBuffer = buf;
+    _backingGpuVa = buf.gpuAddress;
     return self;
 }
 
-- (NSUInteger)count {
-    return _count;
-}
-- (MTL4CounterHeapType)type {
-    return MTL4CounterHeapTypeTimestamp;
-}
-- (id<MTLCounterSampleBuffer>)samples {
-    return static_cast<id<MTLCounterSampleBuffer>>(_samples);
-}
+- (NSUInteger)count { return _count; }
+- (MTL4CounterHeapType)type { return _type; }
+- (NVMTLBuffer *)backingBuffer { return _backingBuffer; }
+- (uint64_t)backingGpuVa { return _backingGpuVa; }
 
 - (nullable NSData *)resolveCounterRange:(NSRange)range {
-    if (range.location > _count || range.length > _count - range.location)
+    if (!_backingBuffer || !_backingBuffer.contents) {
         return nil;
-    return [_samples resolveCounterRange:range];
+    }
+    if (range.location > _count || range.length > _count - range.location) {
+        return nil;
+    }
+    NSMutableData *out = [NSMutableData dataWithLength:range.length * sizeof(MTL4TimestampHeapEntry)];
+    if (!out) {
+        return nil;
+    }
+    auto *dst = static_cast<MTL4TimestampHeapEntry *>(out.mutableBytes);
+    const uint8_t *base = static_cast<const uint8_t *>(_backingBuffer.contents);
+    for (NSUInteger i = 0u; i < range.length; ++i) {
+        const uint8_t *rec = base + (range.location + i) * 16u;
+        uint32_t payload = 0u;
+        uint64_t ts = MTLCounterErrorValue;
+        memcpy(&payload, rec, sizeof(payload));
+        memcpy(&ts, rec + 8u, sizeof(ts));
+        dst[i].timestamp = (payload == 1u) ? ts : MTLCounterErrorValue;
+    }
+    return out;
 }
 
 - (void)invalidateCounterRange:(NSRange)range {
-    auto *entries = static_cast<uint8_t *>(_samples.backingBuffer.contents);
-    if (entries && range.location <= _count && range.length <= _count - range.location)
-        memset(entries + range.location * 16u, 0xff, range.length * 16u);
+    if (!_backingBuffer || !_backingBuffer.contents) {
+        return;
+    }
+    if (range.location > _count || range.length > _count - range.location) {
+        return;
+    }
+    uint8_t *base = static_cast<uint8_t *>(_backingBuffer.contents);
+    memset(base + range.location * 16u, 0xff, range.length * 16u);
 }
 
 @end
@@ -567,122 +588,29 @@ API_AVAILABLE(macos(26.0))
 // MARK: - NVMTL4ArgumentTable
 // ============================================================================
 
-struct NVMTL4ArgTableState {
-    // Holds NVMTLBuffer or NVMTLVisibleFunctionTable objects. Unresolved addresses stay null.
-    __strong id buffers[NV_ROOT_CBUF_MAX_BUFFERS] {};
-    NSUInteger offsets[NV_ROOT_CBUF_MAX_BUFFERS] {};
-    NSUInteger strides[NV_ROOT_CBUF_MAX_BUFFERS] {};
-    uint32_t bufferMask = 0u;
-    __strong id<MTLTexture> textures[NV_ROOT_CBUF_MAX_TEXTURES] {};
-    uint64_t textureMask[2] {};
-    __strong id<MTLSamplerState> samplers[NV_ROOT_CBUF_MAX_SAMPLERS] {};
-    uint32_t samplerMask = 0u;
+struct NVMTL4ArgTableSnapshot {
+    uint64_t bufferAddresses[NV_ROOT_CBUF_MAX_BUFFERS] {};
+    uint32_t bufferStrides[NV_ROOT_CBUF_MAX_BUFFERS] {};
+    __strong id bufferResolvedRes[NV_ROOT_CBUF_MAX_BUFFERS] {};
+    uint64_t bufferResolvedOff[NV_ROOT_CBUF_MAX_BUFFERS] {};
+    uint64_t bufferResolvedRem[NV_ROOT_CBUF_MAX_BUFFERS] {};
+    uint32_t boundBufferMask = 0u;
+    uint32_t textureHandles[NV_ROOT_CBUF_MAX_TEXTURES] {};
+    __strong NVMTLTexture *textureResolved[NV_ROOT_CBUF_MAX_TEXTURES] {};
+    uint64_t boundTextureMask[2] {};
+    uint32_t samplerHandles[NV_ROOT_CBUF_MAX_SAMPLERS] {};
+    uint32_t boundSamplerMask = 0u;
+    bool valid = false;
 };
-
-// What an encoder has recorded so far for one stage. The recorded commands keep the objects alive.
-struct NVMTL4RecordedSlots {
-    __unsafe_unretained id buffers[NV_ROOT_CBUF_MAX_BUFFERS];
-    NSUInteger offsets[NV_ROOT_CBUF_MAX_BUFFERS];
-    NSUInteger strides[NV_ROOT_CBUF_MAX_BUFFERS];
-    __unsafe_unretained id textures[NV_ROOT_CBUF_MAX_TEXTURES];
-    __unsafe_unretained id samplers[NV_ROOT_CBUF_MAX_SAMPLERS];
-    uint32_t bufferMask = 0u;
-    uint64_t textureMask[2] {};
-    uint32_t samplerMask = 0u;
-    uint64_t generation = 0u;
-    __strong id table = nil;
-
-    void reset() {
-        bufferMask = samplerMask = 0u;
-        textureMask[0] = textureMask[1] = 0u;
-        generation = 0u;
-        table = nil;
-    }
-};
-
-enum class NVMTL4Slot : uint8_t { Buffer, Texture, Sampler };
-
-template <typename Apply>
-static void forEachBit(uint64_t mask, uint32_t base, Apply apply) {
-    for (; mask; mask &= mask - 1u)
-        apply(base + static_cast<uint32_t>(__builtin_ctzll(mask)));
-}
-
-// Records the slots that differ from what the encoder already bound. Slots that the previous table bound and this one
-// leaves empty are cleared.
-template <typename Record>
-static void recordSlotChanges(const NVMTL4ArgTableState &state, NVMTL4RecordedSlots &last, Record record) {
-    forEachBit(state.bufferMask | last.bufferMask, 0u, [&](uint32_t i) {
-        __unsafe_unretained id object = state.buffers[i];
-        if ((last.bufferMask >> i & 1u) && last.buffers[i] == object && last.offsets[i] == state.offsets[i] &&
-            last.strides[i] == state.strides[i])
-            return;
-        last.buffers[i] = object;
-        last.offsets[i] = state.offsets[i];
-        last.strides[i] = state.strides[i];
-        record(NVMTL4Slot::Buffer, i, object, state.offsets[i], state.strides[i]);
-    });
-    for (uint32_t w = 0u; w < 2u; ++w) {
-        forEachBit(state.textureMask[w] | last.textureMask[w], w * 64u, [&](uint32_t i) {
-            __unsafe_unretained id object = state.textures[i];
-            if ((last.textureMask[w] >> (i & 63u) & 1u) && last.textures[i] == object)
-                return;
-            last.textures[i] = object;
-            record(NVMTL4Slot::Texture, i, object, 0u, 0u);
-        });
-        last.textureMask[w] |= state.textureMask[w];
-    }
-    forEachBit(state.samplerMask | last.samplerMask, 0u, [&](uint32_t i) {
-        __unsafe_unretained id object = state.samplers[i];
-        if ((last.samplerMask >> i & 1u) && last.samplers[i] == object)
-            return;
-        last.samplers[i] = object;
-        record(NVMTL4Slot::Sampler, i, object, 0u, 0u);
-    });
-    last.bufferMask |= state.bufferMask;
-    last.samplerMask |= state.samplerMask;
-}
 
 API_AVAILABLE(macos(26.0))
 @interface NVMTL4ArgumentTable : NSObject <MTL4ArgumentTable>
 - (nullable instancetype)initWithDevice:(NVMTLDevice *)device
                              descriptor:(MTL4ArgumentTableDescriptor *)descriptor
                                   error:(NSError *_Nullable *_Nullable)error;
-// The state stays valid until unlockState.
-- (const NVMTL4ArgTableState &)lockState:(uint64_t &)generation;
-- (void)unlockState;
+- (std::shared_ptr<const NVMTL4ArgTableSnapshot>)snapshotShared;
+- (uint64_t)generation;
 @end
-
-// Returns whether the table changed since the last call.
-template <typename Record>
-API_AVAILABLE(macos(26.0))
-static bool recordArgTable(NVMTL4ArgumentTable *table, NVMTL4RecordedSlots &last, Record record) {
-    if (!table) {
-        if (!last.table)
-            return false;
-        static const NVMTL4ArgTableState empty = [] {
-            NVMTL4ArgTableState state;
-            for (NSUInteger &stride : state.strides)
-                stride = NSUIntegerMax;
-            return state;
-        }();
-        last.table = nil;
-        last.generation = 0u;
-        recordSlotChanges(empty, last, record);
-        return true;
-    }
-    uint64_t generation = 0u;
-    const NVMTL4ArgTableState &state = [table lockState:generation];
-    const bool changed = table != last.table || generation != last.generation;
-    if (changed) {
-        last.generation = generation;
-        recordSlotChanges(state, last, record);
-    }
-    [table unlockState];
-    if (table != last.table)
-        last.table = table;
-    return changed;
-}
 
 @implementation NVMTL4ArgumentTable {
     NVMTLDevice *_nvDevice;
@@ -693,7 +621,8 @@ static bool recordArgTable(NVMTL4ArgumentTable *table, NVMTL4RecordedSlots &last
     BOOL _supportStrides;
     os_unfair_lock _lock;
     uint64_t _generation;
-    NVMTL4ArgTableState _state;
+    NVMTL4ArgTableSnapshot _state;
+    std::shared_ptr<const NVMTL4ArgTableSnapshot> _cachedSnap;
 }
 
 - (nullable instancetype)initWithDevice:(NVMTLDevice *)device
@@ -718,100 +647,146 @@ static bool recordArgTable(NVMTL4ArgumentTable *table, NVMTL4RecordedSlots &last
     _maxSamplers = std::min<NSUInteger>(descriptor.maxSamplerStateBindCount, NV_ROOT_CBUF_MAX_SAMPLERS);
     _supportStrides = descriptor.supportAttributeStrides;
     _lock = OS_UNFAIR_LOCK_INIT;
-    for (NSUInteger &stride : _state.strides)
-        stride = MTLAttributeStrideStatic;
+    _state = NVMTL4ArgTableSnapshot {};
+    for (uint32_t i = 0u; i < NV_ROOT_CBUF_MAX_BUFFERS; ++i) {
+        _state.bufferStrides[i] = 0xffffffffu;
+    }
+    _state.valid = true;
     _generation = 1u;
+    _cachedSnap.reset();
     return self;
 }
 
 - (id<MTLDevice>)device { return static_cast<id<MTLDevice>>(_nvDevice); }
 - (nullable NSString *)label { return _label; }
-- (const NVMTL4ArgTableState &)lockState:(uint64_t &)generation {
+- (uint64_t)generation {
     os_unfair_lock_lock(&_lock);
-    generation = _generation;
-    return _state;
-}
-- (void)unlockState {
+    const uint64_t g = _generation;
     os_unfair_lock_unlock(&_lock);
-}
-
-- (void)bindBuffer:(nullable id)object offset:(NSUInteger)offset stride:(NSUInteger)stride atIndex:(NSUInteger)index {
-    const uint32_t bit = 1u << index;
-    id previous = nil;
-    os_unfair_lock_lock(&_lock);
-    if (!(_state.bufferMask & bit) || _state.buffers[index] != object || _state.offsets[index] != offset ||
-        _state.strides[index] != stride) {
-        previous = _state.buffers[index];
-        _state.buffers[index] = object;
-        _state.offsets[index] = offset;
-        _state.strides[index] = stride;
-        _state.bufferMask |= bit;
-        ++_generation;
-    }
-    os_unfair_lock_unlock(&_lock);
+    return g;
 }
 
 - (void)setAddress:(MTLGPUAddress)gpuAddress atIndex:(NSUInteger)bindingIndex {
-    [self setAddress:gpuAddress attributeStride:MTLAttributeStrideStatic atIndex:bindingIndex];
+    if (bindingIndex >= NV_ROOT_CBUF_MAX_BUFFERS) {
+        return;
+    }
+    const uint32_t bit = (1u << bindingIndex);
+    id rRes = nil;
+    uint64_t rOff = 0u;
+    uint64_t rRem = 0u;
+    if (gpuAddress != 0u) {
+        rRes = [_nvDevice resolveResourceForGpuVa:gpuAddress outOffset:&rOff outRemainingLength:&rRem];
+    }
+
+    os_unfair_lock_lock(&_lock);
+    const bool wasBound = (_state.boundBufferMask & bit) != 0u;
+    if (wasBound && _state.bufferAddresses[bindingIndex] == gpuAddress &&
+        _state.bufferResolvedRes[bindingIndex] == rRes &&
+        _state.bufferResolvedOff[bindingIndex] == rOff &&
+        _state.bufferResolvedRem[bindingIndex] == rRem &&
+        _state.bufferStrides[bindingIndex] == 0xffffffffu) {
+        os_unfair_lock_unlock(&_lock);
+        return;
+    }
+    _state.bufferAddresses[bindingIndex] = gpuAddress;
+    _state.bufferStrides[bindingIndex] = 0xffffffffu;
+    _state.bufferResolvedRes[bindingIndex] = rRes;
+    _state.bufferResolvedOff[bindingIndex] = rOff;
+    _state.bufferResolvedRem[bindingIndex] = rRem;
+    _state.boundBufferMask |= bit;
+    _cachedSnap.reset();
+    ++_generation;
+    os_unfair_lock_unlock(&_lock);
 }
 
 - (void)setAddress:(MTLGPUAddress)gpuAddress
-    attributeStride:(NSUInteger)stride
-            atIndex:(NSUInteger)bindingIndex {
-    if (bindingIndex >= NV_ROOT_CBUF_MAX_BUFFERS)
+   attributeStride:(NSUInteger)stride
+           atIndex:(NSUInteger)bindingIndex {
+    if (bindingIndex >= NV_ROOT_CBUF_MAX_BUFFERS) {
         return;
-    NSUInteger offset = 0u;
-    NVMTLBuffer *buffer = gpuAddress ? [_nvDevice bufferForGpuAddress:gpuAddress offset:&offset] : nil;
-    [self bindBuffer:buffer offset:buffer ? offset : 0u stride:stride atIndex:bindingIndex];
+    }
+    const uint32_t s = (stride == MTLAttributeStrideStatic) ? 0xffffffffu : static_cast<uint32_t>(stride);
+    const uint32_t bit = (1u << bindingIndex);
+    id rRes = nil;
+    uint64_t rOff = 0u;
+    uint64_t rRem = 0u;
+    if (gpuAddress != 0u) {
+        rRes = [_nvDevice resolveResourceForGpuVa:gpuAddress outOffset:&rOff outRemainingLength:&rRem];
+    }
+
+    os_unfair_lock_lock(&_lock);
+    const bool wasBound = (_state.boundBufferMask & bit) != 0u;
+    if (wasBound && _state.bufferAddresses[bindingIndex] == gpuAddress &&
+        _state.bufferResolvedRes[bindingIndex] == rRes &&
+        _state.bufferResolvedOff[bindingIndex] == rOff &&
+        _state.bufferResolvedRem[bindingIndex] == rRem &&
+        _state.bufferStrides[bindingIndex] == s) {
+        os_unfair_lock_unlock(&_lock);
+        return;
+    }
+    _state.bufferAddresses[bindingIndex] = gpuAddress;
+    _state.bufferStrides[bindingIndex] = s;
+    _state.bufferResolvedRes[bindingIndex] = rRes;
+    _state.bufferResolvedOff[bindingIndex] = rOff;
+    _state.bufferResolvedRem[bindingIndex] = rRem;
+    _state.boundBufferMask |= bit;
+    _cachedSnap.reset();
+    ++_generation;
+    os_unfair_lock_unlock(&_lock);
 }
 
 - (void)setResource:(MTLResourceID)resourceID atBufferIndex:(NSUInteger)bindingIndex {
-    if (bindingIndex >= NV_ROOT_CBUF_MAX_BUFFERS)
-        return;
-    NSUInteger offset = 0u;
-    id object = resourceID._impl ? [_nvDevice bufferForGpuAddress:resourceID._impl offset:&offset] : nil;
-    // Binding the table itself lets the encoder check that its functions belong to the pipeline.
-    if (NVMTLVisibleFunctionTable *table = static_cast<NVMTLBuffer *>(object).functionTable;
-        table && offset == kNVMTLFunctionTableOffset) {
-        object = table;
-        offset = 0u;
-    }
-    [self bindBuffer:object offset:object ? offset : 0u stride:MTLAttributeStrideStatic atIndex:bindingIndex];
+    [self setAddress:resourceID._impl atIndex:bindingIndex];
 }
 
 - (void)setTexture:(MTLResourceID)resourceID atIndex:(NSUInteger)bindingIndex {
-    if (bindingIndex >= NV_ROOT_CBUF_MAX_TEXTURES)
+    if (bindingIndex >= NV_ROOT_CBUF_MAX_TEXTURES) {
         return;
-    id object = [_nvDevice descriptorObjectForHandle:static_cast<uint32_t>(resourceID._impl)];
-    id<MTLTexture> texture = [object isKindOfClass:[NVMTLTexture class]] ? static_cast<id<MTLTexture>>(object) : nil;
-    const uint64_t bit = 1ull << (bindingIndex & 63u);
-    id previous = nil;
-    os_unfair_lock_lock(&_lock);
-    if (!(_state.textureMask[bindingIndex >> 6] & bit) || _state.textures[bindingIndex] != texture) {
-        previous = _state.textures[bindingIndex];
-        _state.textures[bindingIndex] = texture;
-        _state.textureMask[bindingIndex >> 6] |= bit;
-        ++_generation;
     }
+    const uint32_t h = static_cast<uint32_t>(resourceID._impl & 0xffffffffull);
+    const uint64_t bit = (1ull << (bindingIndex & 63u));
+    NVMTLTexture *rTex = (h != 0u && _nvDevice) ? [_nvDevice resolveTextureForTicHandle:h] : nil;
+    os_unfair_lock_lock(&_lock);
+    if ((_state.boundTextureMask[bindingIndex >> 6] & bit) != 0ull &&
+        _state.textureHandles[bindingIndex] == h &&
+        _state.textureResolved[bindingIndex] == rTex) {
+        os_unfair_lock_unlock(&_lock);
+        return;
+    }
+    _state.textureHandles[bindingIndex] = h;
+    _state.textureResolved[bindingIndex] = rTex;
+    _state.boundTextureMask[bindingIndex >> 6] |= bit;
+    _cachedSnap.reset();
+    ++_generation;
     os_unfair_lock_unlock(&_lock);
 }
 
 - (void)setSamplerState:(MTLResourceID)resourceID atIndex:(NSUInteger)bindingIndex {
-    if (bindingIndex >= NV_ROOT_CBUF_MAX_SAMPLERS)
+    if (bindingIndex >= NV_ROOT_CBUF_MAX_SAMPLERS) {
         return;
-    id object = [_nvDevice descriptorObjectForHandle:static_cast<uint32_t>(resourceID._impl)];
-    id<MTLSamplerState> sampler =
-        [object isKindOfClass:[NVMTLSamplerState class]] ? static_cast<id<MTLSamplerState>>(object) : nil;
-    const uint32_t bit = 1u << bindingIndex;
-    id previous = nil;
-    os_unfair_lock_lock(&_lock);
-    if (!(_state.samplerMask & bit) || _state.samplers[bindingIndex] != sampler) {
-        previous = _state.samplers[bindingIndex];
-        _state.samplers[bindingIndex] = sampler;
-        _state.samplerMask |= bit;
-        ++_generation;
     }
+    const uint32_t h = static_cast<uint32_t>(resourceID._impl & 0xffffffffull);
+    const uint32_t bit = (1u << bindingIndex);
+    os_unfair_lock_lock(&_lock);
+    if ((_state.boundSamplerMask & bit) != 0u && _state.samplerHandles[bindingIndex] == h) {
+        os_unfair_lock_unlock(&_lock);
+        return;
+    }
+    _state.samplerHandles[bindingIndex] = h;
+    _state.boundSamplerMask |= bit;
+    _cachedSnap.reset();
+    ++_generation;
     os_unfair_lock_unlock(&_lock);
+}
+
+- (std::shared_ptr<const NVMTL4ArgTableSnapshot>)snapshotShared {
+    os_unfair_lock_lock(&_lock);
+    if (!_cachedSnap) {
+        _cachedSnap = std::make_shared<NVMTL4ArgTableSnapshot>(_state);
+    }
+    auto snap = _cachedSnap;
+    os_unfair_lock_unlock(&_lock);
+    return snap;
 }
 
 @end
@@ -1011,576 +986,416 @@ API_AVAILABLE(macos(26.0))
 
 @end
 
-id<MTLFunction> _Nullable NVMTL4UnderlyingFunction(id _Nullable function) {
-    id object = nvmtlUnwrapProxy(function);
-    return [object isKindOfClass:[NVMTL4BinaryFunction class]]
-               ? static_cast<NVMTL4BinaryFunction *>(object).underlyingFunction
-               : nil;
-}
-
-API_AVAILABLE(macos(26.0))
-@interface NVMTL4PipelineDataSetSerializer : NSObject <MTL4PipelineDataSetSerializer>
-- (instancetype)initWithDevice:(NVMTLDevice *)device descriptor:(MTL4PipelineDataSetSerializerDescriptor *)descriptor;
-- (void)capturePipeline:(MTL4PipelineDescriptor *)source compiled:(id)compiled;
-- (void)captureFunction:(MTL4BinaryFunctionDescriptor *)source;
-@end
-
-struct NVMTL4CompileContext {
-    NVMTLDevice *device;
-    NSArray<id<MTLBinaryArchive>> *archives;
-    bool archiveOnly;
-    NVMTL4PipelineDataSetSerializer *serializer;
-};
-
-static void assignError(NSError *_Nullable *_Nullable error, NSInteger code, NSString *message) {
-    if (error && !*error)
-        *error = nvmtl4Error(code, message);
-}
-
-static bool resolveMTL4Functions(NVMTLDevice *device,
-                                 NSArray<MTL4FunctionDescriptor *> *_Nullable descriptors,
-                                 NSMutableArray<id<MTLFunction>> *functions,
-                                 NSError *_Nullable *_Nullable error);
-
-static id<MTLFunction> _Nullable resolveMTL4Function(NVMTLDevice *device,
-                                                     MTL4FunctionDescriptor *_Nullable descriptor,
-                                                     NSString *_Nullable name,
-                                                     NSError *_Nullable *_Nullable error) {
-    MTLFunctionConstantValues *constants = nil;
-    while ([descriptor isKindOfClass:[MTL4SpecializedFunctionDescriptor class]]) {
-        auto *specialized = static_cast<MTL4SpecializedFunctionDescriptor *>(descriptor);
-        constants = constants ?: specialized.constantValues;
-        name = name.length ? name : specialized.specializedName;
-        descriptor = specialized.functionDescriptor;
+static id<MTLFunction> _Nullable resolveMTL4FunctionDescriptor(MTL4FunctionDescriptor *desc,
+                                                               NSError *_Nullable *_Nullable error) {
+    if (!desc) {
+        return nil;
     }
-
-    id<MTLFunction> function = nil;
-    if ([descriptor isKindOfClass:[MTL4LibraryFunctionDescriptor class]]) {
-        auto *source = static_cast<MTL4LibraryFunctionDescriptor *>(descriptor);
-        id<MTLLibrary> library = nvmtlUnwrapProxy(source.library);
-        if (!library || !source.name.length) {
-            assignError(error, 2, @"The function descriptor needs a library and a name");
+    if ([desc isKindOfClass:[MTL4LibraryFunctionDescriptor class]]) {
+        auto *lfd = static_cast<MTL4LibraryFunctionDescriptor *>(desc);
+        id<MTLLibrary> lib = static_cast<id<MTLLibrary>>(nvmtlUnwrapProxy(lfd.library));
+        if (!lib || !lfd.name) {
+            if (error) {
+                *error = [NSError errorWithDomain:@"NVMTL4ErrorDomain"
+                                             code:2
+                                         userInfo:@{NSLocalizedDescriptionKey : @"Missing library or function name"}];
+            }
             return nil;
         }
-        if (constants || (name.length && ![name isEqualToString:source.name])) {
-            MTLFunctionDescriptor *request = [MTLFunctionDescriptor functionDescriptor];
-            request.name = source.name;
-            request.specializedName = name;
-            request.constantValues = constants;
-            function = [library newFunctionWithDescriptor:request error:error];
-        } else {
-            function = [library newFunctionWithName:source.name];
+        id<MTLFunction> fn = static_cast<id<MTLFunction>>(nvmtlUnwrapProxy([lib newFunctionWithName:lfd.name]));
+        if (!fn && error) {
+            *error = [NSError errorWithDomain:@"NVMTL4ErrorDomain"
+                                         code:3
+                                     userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Function '%@' not found in library", lfd.name]}];
         }
-        if (!function)
-            assignError(error, 3, [NSString stringWithFormat:@"Function '%@' is not in the library", source.name]);
-    } else if ([descriptor isKindOfClass:[MTL4StitchedFunctionDescriptor class]]) {
-        auto *source = static_cast<MTL4StitchedFunctionDescriptor *>(descriptor);
-        NSMutableArray<id<MTLFunction>> *nodes = [NSMutableArray array];
-        if (!source.functionGraph) {
-            assignError(error, 2, @"The stitched function descriptor needs a graph");
-            return nil;
+        return fn;
+    }
+    if ([desc isKindOfClass:[MTL4SpecializedFunctionDescriptor class]]) {
+        auto *sfd = static_cast<MTL4SpecializedFunctionDescriptor *>(desc);
+        MTL4FunctionDescriptor *inner = sfd.functionDescriptor;
+        if ([inner isKindOfClass:[MTL4LibraryFunctionDescriptor class]]) {
+            auto *lfd = static_cast<MTL4LibraryFunctionDescriptor *>(inner);
+            id<MTLLibrary> lib = static_cast<id<MTLLibrary>>(nvmtlUnwrapProxy(lfd.library));
+            if (!lib || !lfd.name) {
+                return nil;
+            }
+            id<MTLFunction> fn = nil;
+            if ((sfd.specializedName.length > 0u || sfd.constantValues) &&
+                [lib respondsToSelector:@selector(newFunctionWithDescriptor:error:)]) {
+                MTLFunctionDescriptor *fd = [MTLFunctionDescriptor functionDescriptor];
+                fd.name = lfd.name;
+                fd.specializedName = sfd.specializedName;
+                fd.constantValues = sfd.constantValues;
+                fn = [lib newFunctionWithDescriptor:fd error:error];
+            } else {
+                fn = sfd.constantValues
+                         ? [lib newFunctionWithName:lfd.name constantValues:sfd.constantValues error:error]
+                         : [lib newFunctionWithName:lfd.name];
+            }
+            return static_cast<id<MTLFunction>>(nvmtlUnwrapProxy(fn));
         }
-        if (!resolveMTL4Functions(device, source.functionDescriptors, nodes, error))
-            return nil;
-        MTLStitchedLibraryDescriptor *request = [[MTLStitchedLibraryDescriptor alloc] init];
-        request.functionGraphs = @[ source.functionGraph ];
-        request.functions = nodes;
-        id<MTLLibrary> library = [device newLibraryWithStitchedDescriptor:request error:error];
-        function = [library newFunctionWithName:source.functionGraph.functionName];
-        if (!function)
-            assignError(error, 3, @"The stitched function could not be created");
-    } else {
-        assignError(error, 2, descriptor ? @"Unknown function descriptor class" : @"Missing function descriptor");
+        return resolveMTL4FunctionDescriptor(inner, error);
     }
-    return nvmtlUnwrapProxy(function);
+    return nil;
 }
 
-static bool resolveMTL4Functions(NVMTLDevice *device,
-                                 NSArray<MTL4FunctionDescriptor *> *descriptors,
-                                 NSMutableArray<id<MTLFunction>> *functions,
-                                 NSError *_Nullable *_Nullable error) {
-    for (MTL4FunctionDescriptor *descriptor in descriptors) {
-        id<MTLFunction> function = resolveMTL4Function(device, descriptor, nil, error);
-        if (!function)
-            return false;
-        [functions addObject:function];
-    }
-    return true;
-}
-
-static bool resolveMTL4BinaryFunctions(NSArray<id<MTL4BinaryFunction>> *_Nullable binaries,
-                                       NSMutableArray<id<MTLFunction>> *functions,
-                                       NSError *_Nullable *_Nullable error) {
-    for (id<MTL4BinaryFunction> binary in binaries) {
-        id<MTLFunction> function = NVMTL4UnderlyingFunction(binary);
-        if (!function) {
-            assignError(error, 3, @"A binary function belongs to another device");
-            return false;
+static MTLLinkedFunctions *_Nullable buildLinkedFunctions(MTL4StaticLinkingDescriptor *staticLink,
+                                                          MTL4PipelineStageDynamicLinkingDescriptor *dynLink) {
+    NSMutableArray<id<MTLFunction>> *fns = [NSMutableArray array];
+    NSMutableArray<id<MTLFunction>> *privFns = [NSMutableArray array];
+    NSMutableArray<id<MTLFunction>> *binFns = [NSMutableArray array];
+    if (staticLink) {
+        for (MTL4FunctionDescriptor *fd in staticLink.functionDescriptors) {
+            id<MTLFunction> f = resolveMTL4FunctionDescriptor(fd, nullptr);
+            if (f) [fns addObject:f];
         }
-        [functions addObject:function];
+        for (MTL4FunctionDescriptor *fd in staticLink.privateFunctionDescriptors) {
+            id<MTLFunction> f = resolveMTL4FunctionDescriptor(fd, nullptr);
+            if (f) [privFns addObject:f];
+        }
     }
-    return true;
+    if (dynLink) {
+        for (id<MTL4BinaryFunction> bf in dynLink.binaryLinkedFunctions) {
+            if ([bf isKindOfClass:[NVMTL4BinaryFunction class]]) {
+                id<MTLFunction> f = static_cast<NVMTL4BinaryFunction *>(bf).underlyingFunction;
+                if (f) {
+                    if ([f respondsToSelector:@selector(options)] &&
+                        (f.options & MTLFunctionOptionCompileToBinary) != 0u) {
+                        [binFns addObject:f];
+                    } else {
+                        [fns addObject:f];
+                    }
+                }
+            }
+        }
+    }
+    if (fns.count == 0u && privFns.count == 0u && binFns.count == 0u) {
+        return nil;
+    }
+    MTLLinkedFunctions *lf = [[MTLLinkedFunctions alloc] init];
+    if (fns.count) lf.functions = fns;
+    if (privFns.count) lf.privateFunctions = privFns;
+    if (binFns.count) lf.binaryFunctions = binFns;
+    return lf;
 }
 
-// Returns false on failure. The result stays nil when the stage links nothing.
-static bool buildLinkedFunctions(NVMTLDevice *device,
-                                 MTL4StaticLinkingDescriptor *_Nullable staticLink,
-                                 MTL4PipelineStageDynamicLinkingDescriptor *_Nullable dynamicLink,
-                                 MTLLinkedFunctions *_Nullable __strong *_Nonnull result,
-                                 NSError *_Nullable *_Nullable error) {
-    NSMutableArray<id<MTLFunction>> *functions = [NSMutableArray array];
-    NSMutableArray<id<MTLFunction>> *privateFunctions = [NSMutableArray array];
-    NSMutableArray<id<MTLFunction>> *binaries = [NSMutableArray array];
-    NSMutableDictionary<NSString *, NSArray<id<MTLFunction>> *> *groups = [NSMutableDictionary dictionary];
-    if (!resolveMTL4Functions(device, staticLink.functionDescriptors, functions, error) ||
-        !resolveMTL4Functions(device, staticLink.privateFunctionDescriptors, privateFunctions, error) ||
-        !resolveMTL4BinaryFunctions(dynamicLink.binaryLinkedFunctions, binaries, error))
-        return false;
-    for (NSString *name in staticLink.groups) {
-        NSMutableArray<id<MTLFunction>> *members = [NSMutableArray array];
-        if (!resolveMTL4Functions(device, staticLink.groups[name], members, error))
-            return false;
-        groups[name] = members;
-    }
-    if (!functions.count && !privateFunctions.count && !binaries.count && !groups.count)
-        return true;
-    MTLLinkedFunctions *linked = [[MTLLinkedFunctions alloc] init];
-    linked.functions = functions;
-    linked.privateFunctions = privateFunctions;
-    linked.binaryFunctions = binaries;
-    linked.groups = groups.count ? groups : nil;
-    *result = linked;
-    return true;
+static MTLBlendFactor sanitizeBlendFactor(MTLBlendFactor f, MTLBlendFactor fallback) {
+    return (static_cast<NSUInteger>(f) == static_cast<NSUInteger>(MTLBlendFactorUnspecialized)) ? fallback : f;
 }
 
-static MTLPipelineOption pipelineOptions(const NVMTL4CompileContext &context, MTL4PipelineOptions *_Nullable options) {
-    MTLPipelineOption out = context.archiveOnly ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
-    if (options.shaderReflection & MTL4ShaderReflectionBindingInfo)
+static MTLBlendOperation sanitizeBlendOp(MTLBlendOperation op) {
+    return (static_cast<NSUInteger>(op) == static_cast<NSUInteger>(MTLBlendOperationUnspecialized)) ? MTLBlendOperationAdd : op;
+}
+
+static MTLColorWriteMask sanitizeWriteMask(MTLColorWriteMask mask) {
+    return (static_cast<NSUInteger>(mask) == static_cast<NSUInteger>(MTLColorWriteMaskUnspecialized)) ? MTLColorWriteMaskAll : mask;
+}
+
+static MTLPipelineOption pipelineOptionFromMTL4(MTL4PipelineOptions *opts) {
+    if (!opts || opts.shaderReflection == MTL4ShaderReflectionNone) {
+        return MTLPipelineOptionNone;
+    }
+    MTLPipelineOption out = MTLPipelineOptionNone;
+    if (opts.shaderReflection & MTL4ShaderReflectionBindingInfo) {
         out |= MTLPipelineOptionBindingInfo;
-    if (options.shaderReflection & MTL4ShaderReflectionBufferTypeInfo)
+    }
+    if (opts.shaderReflection & MTL4ShaderReflectionBufferTypeInfo) {
         out |= MTLPipelineOptionBufferTypeInfo;
+    }
     return out;
 }
 
-template <typename Value>
-static Value specializedOr(Value value, Value unspecialized, Value fallback) {
-    return value == unspecialized ? fallback : value;
-}
-
-// An unspecialized pipeline only serves as a source for specialization, so any valid value will do.
-static void convertColorAttachments(MTL4RenderPipelineColorAttachmentDescriptorArray *source,
-                                    MTLRenderPipelineColorAttachmentDescriptorArray *target) {
-    for (NSUInteger i = 0u; i < NVMTL_MAX_COLOR_TARGETS; ++i) {
-        MTL4RenderPipelineColorAttachmentDescriptor *src = source[i];
-        MTLRenderPipelineColorAttachmentDescriptor *dst = target[i];
-        dst.pixelFormat = specializedOr(src.pixelFormat, MTLPixelFormatUnspecialized, MTLPixelFormatInvalid);
-        dst.blendingEnabled = src.blendingState == MTL4BlendStateEnabled;
-        dst.sourceRGBBlendFactor =
-            specializedOr(src.sourceRGBBlendFactor, MTLBlendFactorUnspecialized, MTLBlendFactorOne);
-        dst.destinationRGBBlendFactor =
-            specializedOr(src.destinationRGBBlendFactor, MTLBlendFactorUnspecialized, MTLBlendFactorZero);
-        dst.rgbBlendOperation =
-            specializedOr(src.rgbBlendOperation, MTLBlendOperationUnspecialized, MTLBlendOperationAdd);
-        dst.sourceAlphaBlendFactor =
-            specializedOr(src.sourceAlphaBlendFactor, MTLBlendFactorUnspecialized, MTLBlendFactorOne);
-        dst.destinationAlphaBlendFactor =
-            specializedOr(src.destinationAlphaBlendFactor, MTLBlendFactorUnspecialized, MTLBlendFactorZero);
-        dst.alphaBlendOperation =
-            specializedOr(src.alphaBlendOperation, MTLBlendOperationUnspecialized, MTLBlendOperationAdd);
-        dst.writeMask = specializedOr<MTLColorWriteMask>(
-            src.writeMask, MTLColorWriteMaskUnspecialized, MTLColorWriteMaskAll);
-    }
-}
-
-// Fills only the properties that the source pipeline left unspecialized.
-static void specializeColorAttachments(MTL4RenderPipelineColorAttachmentDescriptorArray *target,
-                                       MTL4RenderPipelineColorAttachmentDescriptorArray *values) {
-    for (NSUInteger i = 0u; i < NVMTL_MAX_COLOR_TARGETS; ++i) {
-        MTL4RenderPipelineColorAttachmentDescriptor *dst = target[i], *src = values[i];
-        dst.pixelFormat = specializedOr(dst.pixelFormat, MTLPixelFormatUnspecialized, src.pixelFormat);
-        dst.blendingState = specializedOr(dst.blendingState, MTL4BlendStateUnspecialized, src.blendingState);
-        dst.sourceRGBBlendFactor =
-            specializedOr(dst.sourceRGBBlendFactor, MTLBlendFactorUnspecialized, src.sourceRGBBlendFactor);
-        dst.destinationRGBBlendFactor =
-            specializedOr(dst.destinationRGBBlendFactor, MTLBlendFactorUnspecialized, src.destinationRGBBlendFactor);
-        dst.rgbBlendOperation =
-            specializedOr(dst.rgbBlendOperation, MTLBlendOperationUnspecialized, src.rgbBlendOperation);
-        dst.sourceAlphaBlendFactor =
-            specializedOr(dst.sourceAlphaBlendFactor, MTLBlendFactorUnspecialized, src.sourceAlphaBlendFactor);
-        dst.destinationAlphaBlendFactor = specializedOr(
-            dst.destinationAlphaBlendFactor, MTLBlendFactorUnspecialized, src.destinationAlphaBlendFactor);
-        dst.alphaBlendOperation =
-            specializedOr(dst.alphaBlendOperation, MTLBlendOperationUnspecialized, src.alphaBlendOperation);
-        dst.writeMask =
-            specializedOr<MTLColorWriteMask>(dst.writeMask, MTLColorWriteMaskUnspecialized, src.writeMask);
-    }
-}
-
-// The Metal 3 descriptors keep these properties private.
-static void setPrivateProperty(id descriptor, const char *setter, NSInteger value) {
-    const SEL selector = sel_registerName(setter);
-    if ([descriptor respondsToSelector:selector])
-        reinterpret_cast<void (*)(id, SEL, NSInteger)>(objc_msgSend)(descriptor, selector, value);
-}
-
-static void setPreloadedLibraries(id descriptor,
-                                  const char *setter,
-                                  MTL4PipelineStageDynamicLinkingDescriptor *_Nullable link) {
-    const SEL selector = sel_registerName(setter);
-    if (link.preloadedLibraries.count && [descriptor respondsToSelector:selector])
-        reinterpret_cast<void (*)(id, SEL, id)>(objc_msgSend)(descriptor, selector, link.preloadedLibraries);
-}
-
 static id<MTLComputePipelineState> _Nullable compileMTL4ComputePipeline(
-    const NVMTL4CompileContext &context,
+    NVMTLDevice *device,
     MTL4ComputePipelineDescriptor *descriptor,
-    MTL4PipelineStageDynamicLinkingDescriptor *_Nullable link,
+    MTL4PipelineStageDynamicLinkingDescriptor *dynLink,
     NSError *_Nullable *_Nullable error) {
-    MTLComputePipelineDescriptor *target = [[MTLComputePipelineDescriptor alloc] init];
-    MTLLinkedFunctions *linked = nil;
-    target.computeFunction = resolveMTL4Function(context.device, descriptor.computeFunctionDescriptor, nil, error);
-    if (!target.computeFunction ||
-        !buildLinkedFunctions(context.device, descriptor.staticLinkingDescriptor, link, &linked, error))
+    if (!device || !descriptor) {
         return nil;
-    if (descriptor.label)
-        target.label = descriptor.label;
-    target.linkedFunctions = linked;
-    target.threadGroupSizeIsMultipleOfThreadExecutionWidth = descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth;
-    target.maxTotalThreadsPerThreadgroup = descriptor.maxTotalThreadsPerThreadgroup;
-    target.requiredThreadsPerThreadgroup = descriptor.requiredThreadsPerThreadgroup;
-    target.supportAddingBinaryFunctions = descriptor.supportBinaryLinking;
-    target.supportIndirectCommandBuffers =
-        descriptor.supportIndirectCommandBuffers == MTL4IndirectCommandBufferSupportStateEnabled;
-    target.binaryArchives = context.archives;
-    if (link) {
-        target.preloadedLibraries = link.preloadedLibraries;
-        target.maxCallStackDepth = link.maxCallStackDepth;
     }
-    id<MTLComputePipelineState> pipeline =
-        [context.device newComputePipelineStateWithDescriptor:target
-                                                      options:pipelineOptions(context, descriptor.options)
-                                                   reflection:nil
-                                                        error:error];
-    if (pipeline)
-        [context.serializer capturePipeline:descriptor compiled:target];
-    return pipeline;
-}
-
-static id<MTLRenderPipelineState> _Nullable compileMTL4MeshPipeline(
-    const NVMTL4CompileContext &context,
-    MTL4MeshRenderPipelineDescriptor *descriptor,
-    MTL4RenderPipelineDynamicLinkingDescriptor *_Nullable link,
-    NSError *_Nullable *_Nullable error) {
-    MTLMeshRenderPipelineDescriptor *target = [[MTLMeshRenderPipelineDescriptor alloc] init];
-    NVMTLDevice *device = context.device;
-    MTLLinkedFunctions *object = nil, *mesh = nil, *fragment = nil;
-    if (descriptor.objectFunctionDescriptor &&
-        !(target.objectFunction = resolveMTL4Function(device, descriptor.objectFunctionDescriptor, nil, error)))
+    id<MTLFunction> fn = resolveMTL4FunctionDescriptor(descriptor.computeFunctionDescriptor, error);
+    if (!fn) {
         return nil;
-    if (!(target.meshFunction = resolveMTL4Function(device, descriptor.meshFunctionDescriptor, nil, error)))
-        return nil;
-    if (descriptor.fragmentFunctionDescriptor &&
-        !(target.fragmentFunction = resolveMTL4Function(device, descriptor.fragmentFunctionDescriptor, nil, error)))
-        return nil;
-    if (!buildLinkedFunctions(
-            device, descriptor.objectStaticLinkingDescriptor, link.objectLinkingDescriptor, &object, error) ||
-        !buildLinkedFunctions(
-            device, descriptor.meshStaticLinkingDescriptor, link.meshLinkingDescriptor, &mesh, error) ||
-        !buildLinkedFunctions(
-            device, descriptor.fragmentStaticLinkingDescriptor, link.fragmentLinkingDescriptor, &fragment, error))
-        return nil;
-    target.objectLinkedFunctions = object;
-    target.meshLinkedFunctions = mesh;
-    target.fragmentLinkedFunctions = fragment;
-    setPreloadedLibraries(target, "setObjectPreloadedLibraries:", link.objectLinkingDescriptor);
-    setPreloadedLibraries(target, "setMeshPreloadedLibraries:", link.meshLinkingDescriptor);
-    setPreloadedLibraries(target, "setFragmentPreloadedLibraries:", link.fragmentLinkingDescriptor);
-    if (descriptor.label)
-        target.label = descriptor.label;
-    target.maxTotalThreadsPerObjectThreadgroup = descriptor.maxTotalThreadsPerObjectThreadgroup;
-    target.maxTotalThreadsPerMeshThreadgroup = descriptor.maxTotalThreadsPerMeshThreadgroup;
-    target.requiredThreadsPerObjectThreadgroup = descriptor.requiredThreadsPerObjectThreadgroup;
-    target.requiredThreadsPerMeshThreadgroup = descriptor.requiredThreadsPerMeshThreadgroup;
-    target.objectThreadgroupSizeIsMultipleOfThreadExecutionWidth =
-        descriptor.objectThreadgroupSizeIsMultipleOfThreadExecutionWidth;
-    target.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth =
-        descriptor.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth;
-    target.payloadMemoryLength = descriptor.payloadMemoryLength;
-    target.maxTotalThreadgroupsPerMeshGrid = descriptor.maxTotalThreadgroupsPerMeshGrid;
-    target.rasterSampleCount = MAX(descriptor.rasterSampleCount, 1u);
-    target.alphaToCoverageEnabled = descriptor.alphaToCoverageState == MTL4AlphaToCoverageStateEnabled;
-    target.alphaToOneEnabled = descriptor.alphaToOneState == MTL4AlphaToOneStateEnabled;
-    target.rasterizationEnabled = descriptor.isRasterizationEnabled;
-    target.maxVertexAmplificationCount = MAX(descriptor.maxVertexAmplificationCount, 1u);
-    target.supportIndirectCommandBuffers =
-        descriptor.supportIndirectCommandBuffers == MTL4IndirectCommandBufferSupportStateEnabled;
-    target.binaryArchives = context.archives;
-    setPrivateProperty(target, "setColorAttachmentMappingState:", descriptor.colorAttachmentMappingState);
-    convertColorAttachments(descriptor.colorAttachments, target.colorAttachments);
-    id<MTLRenderPipelineState> pipeline =
-        [context.device newRenderPipelineStateWithMeshDescriptor:target
-                                                         options:pipelineOptions(context, descriptor.options)
-                                                      reflection:nil
-                                                           error:error];
-    if (pipeline)
-        [context.serializer capturePipeline:descriptor compiled:target];
-    return pipeline;
-}
-
-static id<MTLRenderPipelineState> _Nullable compileMTL4VertexPipeline(
-    const NVMTL4CompileContext &context,
-    MTL4RenderPipelineDescriptor *descriptor,
-    MTL4RenderPipelineDynamicLinkingDescriptor *_Nullable link,
-    NSError *_Nullable *_Nullable error) {
-    MTLRenderPipelineDescriptor *target = [[MTLRenderPipelineDescriptor alloc] init];
-    NVMTLDevice *device = context.device;
-    MTLLinkedFunctions *vertex = nil, *fragment = nil;
-    if (!(target.vertexFunction = resolveMTL4Function(device, descriptor.vertexFunctionDescriptor, nil, error)))
-        return nil;
-    if (descriptor.fragmentFunctionDescriptor &&
-        !(target.fragmentFunction = resolveMTL4Function(device, descriptor.fragmentFunctionDescriptor, nil, error)))
-        return nil;
-    if (!buildLinkedFunctions(
-            device, descriptor.vertexStaticLinkingDescriptor, link.vertexLinkingDescriptor, &vertex, error) ||
-        !buildLinkedFunctions(
-            device, descriptor.fragmentStaticLinkingDescriptor, link.fragmentLinkingDescriptor, &fragment, error))
-        return nil;
-    target.vertexLinkedFunctions = vertex;
-    target.fragmentLinkedFunctions = fragment;
-    if (link) {
-        target.vertexPreloadedLibraries = link.vertexLinkingDescriptor.preloadedLibraries;
-        target.fragmentPreloadedLibraries = link.fragmentLinkingDescriptor.preloadedLibraries;
-        target.maxVertexCallStackDepth = link.vertexLinkingDescriptor.maxCallStackDepth;
-        target.maxFragmentCallStackDepth = link.fragmentLinkingDescriptor.maxCallStackDepth;
     }
-    if (descriptor.label)
-        target.label = descriptor.label;
-    target.vertexDescriptor = descriptor.vertexDescriptor;
-    target.rasterSampleCount = MAX(descriptor.rasterSampleCount, 1u);
-    target.alphaToCoverageEnabled = descriptor.alphaToCoverageState == MTL4AlphaToCoverageStateEnabled;
-    target.alphaToOneEnabled = descriptor.alphaToOneState == MTL4AlphaToOneStateEnabled;
-    target.rasterizationEnabled = descriptor.isRasterizationEnabled;
-    target.maxVertexAmplificationCount = MAX(descriptor.maxVertexAmplificationCount, 1u);
-    target.inputPrimitiveTopology = descriptor.inputPrimitiveTopology;
-    target.supportAddingVertexBinaryFunctions = descriptor.supportVertexBinaryLinking;
-    target.supportAddingFragmentBinaryFunctions = descriptor.supportFragmentBinaryLinking;
-    target.supportIndirectCommandBuffers =
-        descriptor.supportIndirectCommandBuffers == MTL4IndirectCommandBufferSupportStateEnabled;
-    target.binaryArchives = context.archives;
-    setPrivateProperty(target, "setColorAttachmentMappingState:", descriptor.colorAttachmentMappingState);
-    convertColorAttachments(descriptor.colorAttachments, target.colorAttachments);
-    id<MTLRenderPipelineState> pipeline =
-        [context.device newRenderPipelineStateWithDescriptor:target
-                                                     options:pipelineOptions(context, descriptor.options)
-                                                  reflection:nil
-                                                       error:error];
-    if (pipeline)
-        [context.serializer capturePipeline:descriptor compiled:target];
-    return pipeline;
+    MTLComputePipelineDescriptor *desc3 = [[MTLComputePipelineDescriptor alloc] init];
+    if (descriptor.label) {
+        desc3.label = descriptor.label;
+    }
+    desc3.computeFunction = fn;
+    desc3.threadGroupSizeIsMultipleOfThreadExecutionWidth = descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth;
+    if (descriptor.maxTotalThreadsPerThreadgroup > 0u) {
+        desc3.maxTotalThreadsPerThreadgroup = descriptor.maxTotalThreadsPerThreadgroup;
+    }
+    desc3.supportIndirectCommandBuffers =
+        (descriptor.supportIndirectCommandBuffers == MTL4IndirectCommandBufferSupportStateEnabled);
+    MTLLinkedFunctions *lf = buildLinkedFunctions(descriptor.staticLinkingDescriptor, dynLink);
+    if (lf) {
+        desc3.linkedFunctions = lf;
+    }
+    if (dynLink && dynLink.preloadedLibraries.count > 0u) {
+        desc3.preloadedLibraries = dynLink.preloadedLibraries;
+    }
+
+    const MTLPipelineOption pOpt = pipelineOptionFromMTL4(descriptor.options);
+    MTLComputePipelineReflection *refl = nil;
+    id<MTLComputePipelineState> pso = [device newComputePipelineStateWithDescriptor:desc3
+                                                                            options:pOpt
+                                                                         reflection:(pOpt != MTLPipelineOptionNone ? &refl : nullptr)
+                                                                              error:error];
+    if (pso && [pso isKindOfClass:[NVMTLComputePipelineState class]]) {
+        auto *nvPso = static_cast<NVMTLComputePipelineState *>(pso);
+        nvPso.storedReflection = refl;
+        nvPso.requiredThreadsPerThreadgroupValue = descriptor.requiredThreadsPerThreadgroup;
+    }
+    return pso;
 }
 
 static id<MTLRenderPipelineState> _Nullable compileMTL4RenderPipeline(
-    const NVMTL4CompileContext &context,
+    NVMTLDevice *device,
     MTL4PipelineDescriptor *descriptor,
-    MTL4RenderPipelineDynamicLinkingDescriptor *_Nullable link,
+    MTL4RenderPipelineDynamicLinkingDescriptor *dynLink,
     NSError *_Nullable *_Nullable error) {
-    id<MTLRenderPipelineState> pipeline = nil;
-    if ([descriptor isKindOfClass:[MTL4MeshRenderPipelineDescriptor class]])
-        pipeline = compileMTL4MeshPipeline(
-            context, static_cast<MTL4MeshRenderPipelineDescriptor *>(descriptor), link, error);
-    else if ([descriptor isKindOfClass:[MTL4RenderPipelineDescriptor class]])
-        pipeline = compileMTL4VertexPipeline(
-            context, static_cast<MTL4RenderPipelineDescriptor *>(descriptor), link, error);
-    else
-        assignError(error, 4, @"This device supports vertex and mesh render pipeline descriptors only");
-    if ([pipeline isKindOfClass:[NVMTLRenderPipelineState class]]) {
-        auto *state = static_cast<NVMTLRenderPipelineState *>(pipeline);
-        state.mtl4Descriptor = descriptor;
-        state.mtl4Linking = link;
-    }
-    return pipeline;
-}
-
-id<MTLRenderPipelineState> _Nullable NVMTL4AddBinaryFunctions(NVMTLRenderPipelineState *pipeline,
-                                                             MTL4RenderPipelineBinaryFunctionsDescriptor *functions,
-                                                             NSError *_Nullable *_Nullable error) {
-    if (!pipeline.mtl4Descriptor) {
-        assignError(error, 4, @"The pipeline was not created by a Metal 4 compiler");
+    if (!device || !descriptor) {
         return nil;
     }
-    MTL4RenderPipelineDynamicLinkingDescriptor *link =
-        [pipeline.mtl4Linking copy] ?: [[MTL4RenderPipelineDynamicLinkingDescriptor alloc] init];
-    auto append = [](MTL4PipelineStageDynamicLinkingDescriptor *stage, NSArray<id<MTL4BinaryFunction>> *added) {
-        if (added.count)
-            stage.binaryLinkedFunctions = [stage.binaryLinkedFunctions ?: @[] arrayByAddingObjectsFromArray:added];
-    };
-    append(link.vertexLinkingDescriptor, functions.vertexAdditionalBinaryFunctions);
-    append(link.fragmentLinkingDescriptor, functions.fragmentAdditionalBinaryFunctions);
-    append(link.objectLinkingDescriptor, functions.objectAdditionalBinaryFunctions);
-    append(link.meshLinkingDescriptor, functions.meshAdditionalBinaryFunctions);
-    return compileMTL4RenderPipeline({pipeline.nvDevice, nil, false, nil}, pipeline.mtl4Descriptor, link, error);
-}
+    const MTLPipelineOption pOpt = pipelineOptionFromMTL4(descriptor.options);
 
-static id<MTL4BinaryFunction> _Nullable compileMTL4BinaryFunction(const NVMTL4CompileContext &context,
-                                                                  MTL4BinaryFunctionDescriptor *descriptor,
-                                                                  NSError *_Nullable *_Nullable error) {
-    id<MTLFunction> function =
-        resolveMTL4Function(context.device, descriptor.functionDescriptor, descriptor.name, error);
-    if (!function)
-        return nil;
-    [context.serializer captureFunction:descriptor];
-    return [[NVMTL4BinaryFunction alloc] initWithName:descriptor.name ?: function.name function:function];
+    if ([descriptor isKindOfClass:[MTL4MeshRenderPipelineDescriptor class]]) {
+        auto *m4 = static_cast<MTL4MeshRenderPipelineDescriptor *>(descriptor);
+        MTLMeshRenderPipelineDescriptor *m3 = [[MTLMeshRenderPipelineDescriptor alloc] init];
+        if (m4.label) {
+            m3.label = m4.label;
+        }
+        if (m4.objectFunctionDescriptor) {
+            m3.objectFunction = resolveMTL4FunctionDescriptor(m4.objectFunctionDescriptor, error);
+            if (!m3.objectFunction) return nil;
+        }
+        if (m4.meshFunctionDescriptor) {
+            m3.meshFunction = resolveMTL4FunctionDescriptor(m4.meshFunctionDescriptor, error);
+            if (!m3.meshFunction) return nil;
+        }
+        if (m4.fragmentFunctionDescriptor) {
+            m3.fragmentFunction = resolveMTL4FunctionDescriptor(m4.fragmentFunctionDescriptor, error);
+            if (!m3.fragmentFunction) return nil;
+        }
+        if (m4.maxTotalThreadsPerObjectThreadgroup > 0u) {
+            m3.maxTotalThreadsPerObjectThreadgroup = m4.maxTotalThreadsPerObjectThreadgroup;
+        }
+        if (m4.maxTotalThreadsPerMeshThreadgroup > 0u) {
+            m3.maxTotalThreadsPerMeshThreadgroup = m4.maxTotalThreadsPerMeshThreadgroup;
+        }
+        m3.objectThreadgroupSizeIsMultipleOfThreadExecutionWidth = m4.objectThreadgroupSizeIsMultipleOfThreadExecutionWidth;
+        m3.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth = m4.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth;
+        m3.payloadMemoryLength = m4.payloadMemoryLength;
+        if (m4.maxTotalThreadgroupsPerMeshGrid > 0u) {
+            m3.maxTotalThreadgroupsPerMeshGrid = m4.maxTotalThreadgroupsPerMeshGrid;
+        }
+        m3.rasterSampleCount = m4.rasterSampleCount ? m4.rasterSampleCount : 1u;
+        m3.alphaToCoverageEnabled = (m4.alphaToCoverageState == MTL4AlphaToCoverageStateEnabled);
+        m3.alphaToOneEnabled = (m4.alphaToOneState == MTL4AlphaToOneStateEnabled);
+        m3.rasterizationEnabled = m4.isRasterizationEnabled;
+        if (m4.maxVertexAmplificationCount > 0u) {
+            m3.maxVertexAmplificationCount = m4.maxVertexAmplificationCount;
+        }
+        for (NSUInteger i = 0u; i < 8u; ++i) {
+            MTL4RenderPipelineColorAttachmentDescriptor *src = m4.colorAttachments[i];
+            if (!src || src.pixelFormat == MTLPixelFormatInvalid) continue;
+            MTLRenderPipelineColorAttachmentDescriptor *dst = m3.colorAttachments[i];
+            dst.pixelFormat = src.pixelFormat;
+            dst.blendingEnabled = (src.blendingState == MTL4BlendStateEnabled);
+            dst.sourceRGBBlendFactor = sanitizeBlendFactor(src.sourceRGBBlendFactor, MTLBlendFactorOne);
+            dst.destinationRGBBlendFactor = sanitizeBlendFactor(src.destinationRGBBlendFactor, MTLBlendFactorZero);
+            dst.rgbBlendOperation = sanitizeBlendOp(src.rgbBlendOperation);
+            dst.sourceAlphaBlendFactor = sanitizeBlendFactor(src.sourceAlphaBlendFactor, MTLBlendFactorOne);
+            dst.destinationAlphaBlendFactor = sanitizeBlendFactor(src.destinationAlphaBlendFactor, MTLBlendFactorZero);
+            dst.alphaBlendOperation = sanitizeBlendOp(src.alphaBlendOperation);
+            dst.writeMask = sanitizeWriteMask(src.writeMask);
+        }
+        MTLRenderPipelineReflection *refl = nil;
+        id<MTLRenderPipelineState> pso = [device newRenderPipelineStateWithMeshDescriptor:m3
+                                                                                  options:pOpt
+                                                                               reflection:(pOpt != MTLPipelineOptionNone ? &refl : nullptr)
+                                                                                    error:error];
+        if (pso && [pso isKindOfClass:[NVMTLRenderPipelineState class]]) {
+            static_cast<NVMTLRenderPipelineState *>(pso).originatingMTL4Descriptor = [m4 copy];
+        }
+        return pso;
+    }
+
+    if ([descriptor isKindOfClass:[MTL4RenderPipelineDescriptor class]]) {
+        auto *r4 = static_cast<MTL4RenderPipelineDescriptor *>(descriptor);
+        MTLRenderPipelineDescriptor *r3 = [[MTLRenderPipelineDescriptor alloc] init];
+        if (r4.label) {
+            r3.label = r4.label;
+        }
+        if (r4.vertexFunctionDescriptor) {
+            r3.vertexFunction = resolveMTL4FunctionDescriptor(r4.vertexFunctionDescriptor, error);
+            if (!r3.vertexFunction) return nil;
+        }
+        if (r4.fragmentFunctionDescriptor) {
+            r3.fragmentFunction = resolveMTL4FunctionDescriptor(r4.fragmentFunctionDescriptor, error);
+            if (!r3.fragmentFunction) return nil;
+        }
+        if (r4.vertexDescriptor) {
+            r3.vertexDescriptor = r4.vertexDescriptor;
+        }
+        r3.rasterSampleCount = r4.rasterSampleCount ? r4.rasterSampleCount : 1u;
+        r3.alphaToCoverageEnabled = (r4.alphaToCoverageState == MTL4AlphaToCoverageStateEnabled);
+        r3.alphaToOneEnabled = (r4.alphaToOneState == MTL4AlphaToOneStateEnabled);
+        r3.rasterizationEnabled = r4.isRasterizationEnabled;
+        if (r4.maxVertexAmplificationCount > 0u) {
+            r3.maxVertexAmplificationCount = r4.maxVertexAmplificationCount;
+        }
+        r3.inputPrimitiveTopology = r4.inputPrimitiveTopology;
+        r3.supportIndirectCommandBuffers =
+            (r4.supportIndirectCommandBuffers == MTL4IndirectCommandBufferSupportStateEnabled);
+
+        MTLLinkedFunctions *vlf = buildLinkedFunctions(r4.vertexStaticLinkingDescriptor,
+                                                       dynLink ? dynLink.vertexLinkingDescriptor : nil);
+        if (vlf) r3.vertexLinkedFunctions = vlf;
+        MTLLinkedFunctions *flf = buildLinkedFunctions(r4.fragmentStaticLinkingDescriptor,
+                                                       dynLink ? dynLink.fragmentLinkingDescriptor : nil);
+        if (flf) r3.fragmentLinkedFunctions = flf;
+
+        for (NSUInteger i = 0u; i < 8u; ++i) {
+            MTL4RenderPipelineColorAttachmentDescriptor *src = r4.colorAttachments[i];
+            if (!src || src.pixelFormat == MTLPixelFormatInvalid) continue;
+            MTLRenderPipelineColorAttachmentDescriptor *dst = r3.colorAttachments[i];
+            dst.pixelFormat = src.pixelFormat;
+            dst.blendingEnabled = (src.blendingState == MTL4BlendStateEnabled);
+            dst.sourceRGBBlendFactor = sanitizeBlendFactor(src.sourceRGBBlendFactor, MTLBlendFactorOne);
+            dst.destinationRGBBlendFactor = sanitizeBlendFactor(src.destinationRGBBlendFactor, MTLBlendFactorZero);
+            dst.rgbBlendOperation = sanitizeBlendOp(src.rgbBlendOperation);
+            dst.sourceAlphaBlendFactor = sanitizeBlendFactor(src.sourceAlphaBlendFactor, MTLBlendFactorOne);
+            dst.destinationAlphaBlendFactor = sanitizeBlendFactor(src.destinationAlphaBlendFactor, MTLBlendFactorZero);
+            dst.alphaBlendOperation = sanitizeBlendOp(src.alphaBlendOperation);
+            dst.writeMask = sanitizeWriteMask(src.writeMask);
+        }
+
+        MTLRenderPipelineReflection *refl = nil;
+        id<MTLRenderPipelineState> pso = [device newRenderPipelineStateWithDescriptor:r3
+                                                                              options:pOpt
+                                                                           reflection:(pOpt != MTLPipelineOptionNone ? &refl : nullptr)
+                                                                                error:error];
+        if (pso && [pso isKindOfClass:[NVMTLRenderPipelineState class]]) {
+            static_cast<NVMTLRenderPipelineState *>(pso).originatingMTL4Descriptor = [r4 copy];
+        }
+        return pso;
+    }
+
+    if (error) {
+        *error = [NSError errorWithDomain:@"NVMTL4ErrorDomain"
+                                     code:4
+                                 userInfo:@{NSLocalizedDescriptionKey : @"Unsupported MTL4PipelineDescriptor subclass"}];
+    }
+    return nil;
 }
 
 API_AVAILABLE(macos(26.0))
 @interface NVMTL4Archive : NSObject <MTL4Archive>
-@property(nonatomic, readonly) id<MTLBinaryArchive> binaryArchive;
 - (nullable instancetype)initWithDevice:(NVMTLDevice *)device
                                     url:(NSURL *)url
                                   error:(NSError *_Nullable *_Nullable)error;
 @end
 
 @implementation NVMTL4Archive {
-    NVMTL4CompileContext _context;
+    NVMTLDevice *_nvDevice;
+    id<MTLBinaryArchive> _binaryArchive;
+    NSString *_label;
 }
 @synthesize label = _label;
 
 - (nullable instancetype)initWithDevice:(NVMTLDevice *)device
                                     url:(NSURL *)url
                                   error:(NSError *_Nullable *_Nullable)error {
-    if (!url) {
-        assignError(error, 7, @"An archive needs a URL");
+    if (!device) {
         return nil;
     }
     self = [super init];
-    if (!self)
+    if (!self) {
         return nil;
-    MTLBinaryArchiveDescriptor *descriptor = [[MTLBinaryArchiveDescriptor alloc] init];
-    descriptor.url = url;
-    _binaryArchive = [device newBinaryArchiveWithDescriptor:descriptor error:error];
-    if (!_binaryArchive)
-        return nil;
-    _context = {device, @[ _binaryArchive ], true, nil};
+    }
+    _nvDevice = device;
+    if (url) {
+        MTLBinaryArchiveDescriptor *bd = [[MTLBinaryArchiveDescriptor alloc] init];
+        bd.url = url;
+        _binaryArchive = [device newBinaryArchiveWithDescriptor:bd error:error];
+    }
     return self;
 }
 
 - (nullable id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)descriptor
                                                                         error:(NSError *_Nullable *_Nullable)error {
-    return compileMTL4ComputePipeline(_context, descriptor, nil, error);
+    return compileMTL4ComputePipeline(_nvDevice, descriptor, nil, error);
 }
 
-- (nullable id<MTLComputePipelineState>)
-    newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)descriptor
-                 dynamicLinkingDescriptor:(MTL4PipelineStageDynamicLinkingDescriptor *)link
-                                    error:(NSError *_Nullable *_Nullable)error {
-    return compileMTL4ComputePipeline(_context, descriptor, link, error);
+- (nullable id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)descriptor
+                                                     dynamicLinkingDescriptor:(MTL4PipelineStageDynamicLinkingDescriptor *)dynamicLinkingDescriptor
+                                                                        error:(NSError *_Nullable *_Nullable)error {
+    return compileMTL4ComputePipeline(_nvDevice, descriptor, dynamicLinkingDescriptor, error);
 }
 
 - (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)descriptor
                                                                       error:(NSError *_Nullable *_Nullable)error {
-    return compileMTL4RenderPipeline(_context, descriptor, nil, error);
+    return compileMTL4RenderPipeline(_nvDevice, descriptor, nil, error);
 }
 
-- (nullable id<MTLRenderPipelineState>)
-    newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)descriptor
-                dynamicLinkingDescriptor:(MTL4RenderPipelineDynamicLinkingDescriptor *)link
-                                   error:(NSError *_Nullable *_Nullable)error {
-    return compileMTL4RenderPipeline(_context, descriptor, link, error);
+- (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)descriptor
+                                                   dynamicLinkingDescriptor:(MTL4RenderPipelineDynamicLinkingDescriptor *)dynamicLinkingDescriptor
+                                                                      error:(NSError *_Nullable *_Nullable)error {
+    return compileMTL4RenderPipeline(_nvDevice, descriptor, dynamicLinkingDescriptor, error);
 }
 
-// Visible functions compile with the pipeline that links them, so the archive has no separate entry to look up.
 - (nullable id<MTL4BinaryFunction>)newBinaryFunctionWithDescriptor:(MTL4BinaryFunctionDescriptor *)descriptor
                                                              error:(NSError *_Nullable *_Nullable)error {
-    return compileMTL4BinaryFunction(_context, descriptor, error);
+    if (!descriptor) return nil;
+    id<MTLFunction> fn = resolveMTL4FunctionDescriptor(descriptor.functionDescriptor, error);
+    if (!fn) return nil;
+    return [[NVMTL4BinaryFunction alloc] initWithName:(descriptor.name ?: fn.name) function:fn];
 }
 
 @end
 
+API_AVAILABLE(macos(26.0))
+@interface NVMTL4PipelineDataSetSerializer : NSObject <MTL4PipelineDataSetSerializer>
+- (instancetype)initWithDevice:(NVMTLDevice *)device descriptor:(MTL4PipelineDataSetSerializerDescriptor *)desc;
+@end
+
 @implementation NVMTL4PipelineDataSetSerializer {
     NVMTLDevice *_nvDevice;
-    MTL4PipelineDataSetSerializerConfiguration _configuration;
     id<MTLBinaryArchive> _archive;
-    id _script;
-    NSError *_captureError;
-    std::mutex _lock;
 }
 
-- (instancetype)initWithDevice:(NVMTLDevice *)device descriptor:(MTL4PipelineDataSetSerializerDescriptor *)descriptor {
+- (instancetype)initWithDevice:(NVMTLDevice *)device descriptor:(MTL4PipelineDataSetSerializerDescriptor *)desc {
+    (void)desc;
     self = [super init];
-    if (!self)
-        return nil;
-    _nvDevice = device;
-    _configuration = descriptor.configuration ?: MTL4PipelineDataSetSerializerConfigurationCaptureDescriptors;
-    if (_configuration & MTL4PipelineDataSetSerializerConfigurationCaptureBinaries)
-        _archive = [device newBinaryArchiveWithDescriptor:[[MTLBinaryArchiveDescriptor alloc] init] error:nil];
-    if (_configuration & MTL4PipelineDataSetSerializerConfigurationCaptureDescriptors) {
-        // Metal writes the script itself. It only needs the descriptors.
-        MTL4PipelineDataSetSerializerDescriptor *capture = [[MTL4PipelineDataSetSerializerDescriptor alloc] init];
-        capture.configuration = MTL4PipelineDataSetSerializerConfigurationCaptureDescriptors;
-        id script = [objc_lookUpClass("_MTL4PipelineDataSetSerializer") alloc];
-        const SEL initialize = sel_registerName("initWithDevice:descriptor:");
-        if ([script respondsToSelector:initialize] &&
-            [script respondsToSelector:sel_registerName("addPipelineWithDescriptor:")])
-            _script = reinterpret_cast<id (*)(id, SEL, id, id)>(objc_msgSend)(script, initialize, device, capture);
+    if (self) {
+        _nvDevice = device;
+        MTLBinaryArchiveDescriptor *bd = [[MTLBinaryArchiveDescriptor alloc] init];
+        _archive = [device newBinaryArchiveWithDescriptor:bd error:nil];
     }
     return self;
 }
 
-- (void)capture:(id)source with:(const char *)selector {
-    if (_script)
-        reinterpret_cast<void (*)(id, SEL, id)>(objc_msgSend)(_script, sel_registerName(selector), source);
-}
-
-- (void)capturePipeline:(MTL4PipelineDescriptor *)source compiled:(id)compiled {
-    std::lock_guard<std::mutex> lock(_lock);
-    [self capture:source with:"addPipelineWithDescriptor:"];
-    if (!_archive)
-        return;
-    NSError *error = nil;
-    BOOL added = NO;
-    if ([compiled isKindOfClass:[MTLComputePipelineDescriptor class]])
-        added = [_archive addComputePipelineFunctionsWithDescriptor:compiled error:&error];
-    else if ([compiled isKindOfClass:[MTLMeshRenderPipelineDescriptor class]])
-        added = [_archive addMeshRenderPipelineFunctionsWithDescriptor:compiled error:&error];
-    else
-        added = [_archive addRenderPipelineFunctionsWithDescriptor:compiled error:&error];
-    if (!added && !_captureError)
-        _captureError = error ?: nvmtl4Error(8, @"A pipeline could not be added to the archive");
-}
-
-- (void)captureFunction:(MTL4BinaryFunctionDescriptor *)source {
-    std::lock_guard<std::mutex> lock(_lock);
-    if ([_script respondsToSelector:sel_registerName("addBinaryFunctionWithDescriptor:")])
-        [self capture:source with:"addBinaryFunctionWithDescriptor:"];
-}
-
 - (BOOL)serializeAsArchiveAndFlushToURL:(NSURL *)url error:(NSError *_Nullable *_Nullable)error {
-    std::lock_guard<std::mutex> lock(_lock);
-    if (!_archive || !url || _captureError) {
-        if (error)
-            *error = _captureError ?: nvmtl4Error(8, @"The serializer does not capture binaries");
+    if (!_archive || !url) {
         return NO;
     }
-    if (![_archive serializeToURL:url error:error])
-        return NO;
-    _archive = [_nvDevice newBinaryArchiveWithDescriptor:[[MTLBinaryArchiveDescriptor alloc] init] error:nil];
-    return YES;
+    return [_archive serializeToURL:url error:error];
 }
 
 - (nullable NSData *)serializeAsPipelinesScriptWithError:(NSError *_Nullable *_Nullable)error {
-    std::lock_guard<std::mutex> lock(_lock);
-    if (!_script) {
-        assignError(error, 8, @"The serializer does not capture descriptors");
-        return nil;
-    }
-    return [_script serializeAsPipelinesScriptWithError:error];
+    (void)error;
+    return [NSData data];
 }
 
 @end
 
 API_AVAILABLE(macos(26.0))
 @interface NVMTL4Compiler : NSObject <MTL4Compiler>
-- (nullable instancetype)initWithDevice:(NVMTLDevice *)device descriptor:(MTL4CompilerDescriptor *)descriptor;
+- (nullable instancetype)initWithDevice:(NVMTLDevice *)device
+                             descriptor:(MTL4CompilerDescriptor *)descriptor
+                                  error:(NSError *_Nullable *_Nullable)error;
 @end
 
 @implementation NVMTL4Compiler {
@@ -1588,74 +1403,46 @@ API_AVAILABLE(macos(26.0))
     NSString *_label;
     id<MTL4PipelineDataSetSerializer> _serializer;
     dispatch_queue_t _compileQueue;
-    std::atomic<uint64_t> _cancelled;
 }
 
-- (nullable instancetype)initWithDevice:(NVMTLDevice *)device descriptor:(MTL4CompilerDescriptor *)descriptor {
-    self = [super init];
-    if (!self || !device)
+- (nullable instancetype)initWithDevice:(NVMTLDevice *)device
+                             descriptor:(MTL4CompilerDescriptor *)descriptor
+                                  error:(NSError *_Nullable *_Nullable)error {
+    (void)error;
+    if (!device) {
         return nil;
+    }
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
     _nvDevice = device;
-    _label = [descriptor.label copy];
-    _serializer = descriptor.pipelineDataSetSerializer;
+    _label = descriptor ? [descriptor.label copy] : nil;
+    _serializer = descriptor ? descriptor.pipelineDataSetSerializer : nil;
     _compileQueue = dispatch_queue_create("com.lzhoang2801.nvmtl4.compiler", DISPATCH_QUEUE_CONCURRENT);
     return self;
 }
 
-- (id<MTLDevice>)device {
-    return static_cast<id<MTLDevice>>(_nvDevice);
-}
-- (nullable NSString *)label {
-    return _label;
-}
-- (nullable id<MTL4PipelineDataSetSerializer>)pipelineDataSetSerializer {
-    return _serializer;
-}
-
-// Work that already runs finishes normally. Tasks still waiting report the cancellation.
-- (void)cancel {
-    ++_cancelled;
-}
-
-- (NVMTL4CompileContext)contextWithOptions:(nullable MTL4CompilerTaskOptions *)options {
-    NSMutableArray<id<MTLBinaryArchive>> *archives = nil;
-    for (id<MTL4Archive> archive in options.lookupArchives) {
-        id object = nvmtlUnwrapProxy(archive);
-        if (![object isKindOfClass:[NVMTL4Archive class]])
-            continue;
-        archives = archives ?: [NSMutableArray array];
-        [archives addObject:static_cast<NVMTL4Archive *>(object).binaryArchive];
-    }
-    id serializer = nvmtlUnwrapProxy(_serializer);
-    return {_nvDevice,
-            archives,
-            false,
-            [serializer isKindOfClass:[NVMTL4PipelineDataSetSerializer class]] ? serializer : nil};
-}
-
-- (id<MTL4CompilerTask>)runTask:(void (^)(NSError *_Nullable cancelled))work {
-    NVMTL4CompilerTask *task = [[NVMTL4CompilerTask alloc] initWithCompiler:self];
-    const uint64_t cancelled = _cancelled;
-    dispatch_async(_compileQueue, ^{
-        @autoreleasepool {
-            [task markCompiling];
-            work(cancelled != self->_cancelled ? nvmtl4Error(9, @"The compiler cancelled this task") : nil);
-            [task markFinished];
-        }
-    });
-    return task;
-}
+- (id<MTLDevice>)device { return static_cast<id<MTLDevice>>(_nvDevice); }
+- (nullable NSString *)label { return _label; }
+- (nullable id<MTL4PipelineDataSetSerializer>)pipelineDataSetSerializer { return _serializer; }
+- (void)cancel {}
 
 - (nullable id<MTLLibrary>)newLibraryWithDescriptor:(MTL4LibraryDescriptor *)descriptor
                                               error:(NSError *_Nullable *_Nullable)error {
-    if (!descriptor.source) {
-        assignError(error, 5, @"The library descriptor has no source");
+    if (!descriptor || !descriptor.source) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"NVMTL4ErrorDomain"
+                                         code:5
+                                     userInfo:@{NSLocalizedDescriptionKey : @"MTL4LibraryDescriptor missing source"}];
+        }
         return nil;
     }
-    id<MTLLibrary> library = [_nvDevice newLibraryWithSource:descriptor.source options:descriptor.options error:error];
-    if (descriptor.name)
-        library.label = descriptor.name;
-    return library;
+    id<MTLLibrary> lib = [_nvDevice newLibraryWithSource:descriptor.source options:descriptor.options error:error];
+    if (lib && descriptor.name) {
+        lib.label = descriptor.name;
+    }
+    return lib;
 }
 
 - (nullable id<MTLDynamicLibrary>)newDynamicLibrary:(id<MTLLibrary>)library
@@ -1663,178 +1450,238 @@ API_AVAILABLE(macos(26.0))
     return [_nvDevice newDynamicLibrary:library error:error];
 }
 
-- (nullable id<MTLDynamicLibrary>)newDynamicLibraryWithURL:(NSURL *)url error:(NSError *_Nullable *_Nullable)error {
+- (nullable id<MTLDynamicLibrary>)newDynamicLibraryWithURL:(NSURL *)url
+                                                     error:(NSError *_Nullable *_Nullable)error {
     return [_nvDevice newDynamicLibraryWithURL:url error:error];
 }
 
-- (nullable id<MTLComputePipelineState>)
-    newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)descriptor
-                      compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)options
-                                    error:(NSError *_Nullable *_Nullable)error {
-    return compileMTL4ComputePipeline([self contextWithOptions:options], descriptor, nil, error);
+- (nullable id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)descriptor
+                                                          compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)compilerTaskOptions
+                                                                        error:(NSError *_Nullable *_Nullable)error {
+    (void)compilerTaskOptions;
+    return compileMTL4ComputePipeline(_nvDevice, descriptor, nil, error);
 }
 
-- (nullable id<MTLComputePipelineState>)
-    newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)descriptor
-                 dynamicLinkingDescriptor:(nullable MTL4PipelineStageDynamicLinkingDescriptor *)link
-                      compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)options
-                                    error:(NSError *_Nullable *_Nullable)error {
-    return compileMTL4ComputePipeline([self contextWithOptions:options], descriptor, link, error);
+- (nullable id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)descriptor
+                                                     dynamicLinkingDescriptor:(nullable MTL4PipelineStageDynamicLinkingDescriptor *)dynamicLinkingDescriptor
+                                                          compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)compilerTaskOptions
+                                                                        error:(NSError *_Nullable *_Nullable)error {
+    (void)compilerTaskOptions;
+    return compileMTL4ComputePipeline(_nvDevice, descriptor, dynamicLinkingDescriptor, error);
 }
 
-- (nullable id<MTLRenderPipelineState>)
-    newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)descriptor
-                     compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)options
-                                   error:(NSError *_Nullable *_Nullable)error {
-    return compileMTL4RenderPipeline([self contextWithOptions:options], [descriptor copy], nil, error);
+- (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)descriptor
+                                                        compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)compilerTaskOptions
+                                                                      error:(NSError *_Nullable *_Nullable)error {
+    (void)compilerTaskOptions;
+    return compileMTL4RenderPipeline(_nvDevice, descriptor, nil, error);
 }
 
-- (nullable id<MTLRenderPipelineState>)
-    newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)descriptor
-                dynamicLinkingDescriptor:(nullable MTL4RenderPipelineDynamicLinkingDescriptor *)link
-                     compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)options
-                                   error:(NSError *_Nullable *_Nullable)error {
-    return compileMTL4RenderPipeline([self contextWithOptions:options], [descriptor copy], [link copy], error);
+- (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)descriptor
+                                                   dynamicLinkingDescriptor:(nullable MTL4RenderPipelineDynamicLinkingDescriptor *)dynamicLinkingDescriptor
+                                                        compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)compilerTaskOptions
+                                                                      error:(NSError *_Nullable *_Nullable)error {
+    (void)compilerTaskOptions;
+    return compileMTL4RenderPipeline(_nvDevice, descriptor, dynamicLinkingDescriptor, error);
 }
 
-- (nullable id<MTLRenderPipelineState>)
-    newRenderPipelineStateBySpecializationWithDescriptor:(MTL4PipelineDescriptor *)descriptor
-                                                pipeline:(id<MTLRenderPipelineState>)pipeline
-                                                   error:(NSError *_Nullable *_Nullable)error {
-    id source = nvmtlUnwrapProxy(pipeline);
-    auto *state = [source isKindOfClass:[NVMTLRenderPipelineState class]]
-                      ? static_cast<NVMTLRenderPipelineState *>(source)
-                      : nil;
-    MTL4PipelineDescriptor *merged = [state.mtl4Descriptor copy];
-    if (!merged || [merged class] != [descriptor class]) {
-        assignError(error, 4, @"Specialization needs a Metal 4 pipeline and a descriptor of the same class");
-        return nil;
+- (nullable id<MTLRenderPipelineState>)newRenderPipelineStateBySpecializationWithDescriptor:(MTL4PipelineDescriptor *)descriptor
+                                                                                   pipeline:(id<MTLRenderPipelineState>)pipeline
+                                                                                      error:(NSError *_Nullable *_Nullable)error {
+    if (!descriptor && pipeline && [pipeline isKindOfClass:[NVMTLRenderPipelineState class]]) {
+        id orig = static_cast<NVMTLRenderPipelineState *>(pipeline).originatingMTL4Descriptor;
+        if ([orig isKindOfClass:[MTL4PipelineDescriptor class]]) {
+            return compileMTL4RenderPipeline(_nvDevice, static_cast<MTL4PipelineDescriptor *>(orig), nil, error);
+        }
     }
-    specializeColorAttachments(static_cast<MTL4RenderPipelineDescriptor *>(merged).colorAttachments,
-                               static_cast<MTL4RenderPipelineDescriptor *>(descriptor).colorAttachments);
-    return compileMTL4RenderPipeline([self contextWithOptions:nil], merged, state.mtl4Linking, error);
+    return compileMTL4RenderPipeline(_nvDevice, descriptor, nil, error);
 }
 
 - (nullable id<MTL4BinaryFunction>)newBinaryFunctionWithDescriptor:(MTL4BinaryFunctionDescriptor *)descriptor
-                                               compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)options
+                                               compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)compilerTaskOptions
                                                              error:(NSError *_Nullable *_Nullable)error {
-    return compileMTL4BinaryFunction([self contextWithOptions:options], descriptor, error);
+    (void)compilerTaskOptions;
+    if (!descriptor) return nil;
+    id<MTLFunction> fn = resolveMTL4FunctionDescriptor(descriptor.functionDescriptor, error);
+    if (!fn) return nil;
+    return [[NVMTL4BinaryFunction alloc] initWithName:(descriptor.name ?: fn.name) function:fn];
 }
 
-- (nullable id<MTL4MachineLearningPipelineState>)
-    newMachineLearningPipelineStateWithDescriptor:(MTL4MachineLearningPipelineDescriptor *)descriptor
-                                            error:(NSError *_Nullable *_Nullable)error {
+- (nullable id<MTL4MachineLearningPipelineState>)newMachineLearningPipelineStateWithDescriptor:(MTL4MachineLearningPipelineDescriptor *)descriptor
+                                                                                         error:(NSError *_Nullable *_Nullable)error {
     (void)descriptor;
-    assignError(error, 6, @"This device does not support machine learning pipelines");
+    if (error) {
+        *error = [NSError errorWithDomain:@"NVMTL4ErrorDomain"
+                                     code:6
+                                 userInfo:@{NSLocalizedDescriptionKey : @"MTL4 ML pipeline graph compilation is not supported on NVIDIA discrete GPUs"}];
+    }
     return nil;
 }
 
-#define NVMTL4_TASK(Handler, Result, Call)                                                                             \
-    return [self runTask:^(NSError *cancelled) {                                                                       \
-        NSError *error = cancelled;                                                                                    \
-        Result result = cancelled ? nil : Call;                                                                        \
-        if (Handler)                                                                                                   \
-            Handler(result, result ? nil : error);                                                                     \
-    }]
-
+// Async compiler task methods
 - (id<MTL4CompilerTask>)newLibraryWithDescriptor:(MTL4LibraryDescriptor *)descriptor
                                completionHandler:(MTLNewLibraryCompletionHandler)completionHandler {
-    MTL4LibraryDescriptor *source = [descriptor copy];
-    NVMTL4_TASK(completionHandler, id<MTLLibrary>, [self newLibraryWithDescriptor:source error:&error]);
+    NVMTL4CompilerTask *task = [[NVMTL4CompilerTask alloc] initWithCompiler:self];
+    MTL4LibraryDescriptor *copyDesc = [descriptor copy];
+    dispatch_async(_compileQueue, ^{
+        @autoreleasepool {
+            [task markCompiling];
+            NSError *err = nil;
+            id<MTLLibrary> lib = [self newLibraryWithDescriptor:copyDesc error:&err];
+            if (completionHandler) completionHandler(lib, err);
+            [task markFinished];
+        }
+    });
+    return task;
 }
 
 - (id<MTL4CompilerTask>)newDynamicLibrary:(id<MTLLibrary>)library
                         completionHandler:(MTLNewDynamicLibraryCompletionHandler)completionHandler {
-    NVMTL4_TASK(completionHandler, id<MTLDynamicLibrary>, [self newDynamicLibrary:library error:&error]);
+    NVMTL4CompilerTask *task = [[NVMTL4CompilerTask alloc] initWithCompiler:self];
+    dispatch_async(_compileQueue, ^{
+        @autoreleasepool {
+            [task markCompiling];
+            NSError *err = nil;
+            id<MTLDynamicLibrary> dylib = [self newDynamicLibrary:library error:&err];
+            if (completionHandler) completionHandler(dylib, err);
+            [task markFinished];
+        }
+    });
+    return task;
 }
 
 - (id<MTL4CompilerTask>)newDynamicLibraryWithURL:(NSURL *)url
                                completionHandler:(MTLNewDynamicLibraryCompletionHandler)completionHandler {
-    NVMTL4_TASK(completionHandler, id<MTLDynamicLibrary>, [self newDynamicLibraryWithURL:url error:&error]);
+    NVMTL4CompilerTask *task = [[NVMTL4CompilerTask alloc] initWithCompiler:self];
+    dispatch_async(_compileQueue, ^{
+        @autoreleasepool {
+            [task markCompiling];
+            NSError *err = nil;
+            id<MTLDynamicLibrary> dylib = [self newDynamicLibraryWithURL:url error:&err];
+            if (completionHandler) completionHandler(dylib, err);
+            [task markFinished];
+        }
+    });
+    return task;
 }
 
-- (id<MTL4CompilerTask>)
-    newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)descriptor
-                      compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)options
-                        completionHandler:(MTLNewComputePipelineStateCompletionHandler)completionHandler {
+- (id<MTL4CompilerTask>)newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)descriptor
+                                          compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)compilerTaskOptions
+                                            completionHandler:(MTLNewComputePipelineStateCompletionHandler)completionHandler {
     return [self newComputePipelineStateWithDescriptor:descriptor
                               dynamicLinkingDescriptor:nil
-                                   compilerTaskOptions:options
+                                   compilerTaskOptions:compilerTaskOptions
                                      completionHandler:completionHandler];
 }
 
-- (id<MTL4CompilerTask>)
-    newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)descriptor
-                 dynamicLinkingDescriptor:(nullable MTL4PipelineStageDynamicLinkingDescriptor *)link
-                      compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)options
-                        completionHandler:(MTLNewComputePipelineStateCompletionHandler)completionHandler {
-    MTL4ComputePipelineDescriptor *source = [descriptor copy];
-    MTL4PipelineStageDynamicLinkingDescriptor *linking = [link copy];
-    MTL4CompilerTaskOptions *lookup = [options copy];
-    NVMTL4_TASK(completionHandler,
-                id<MTLComputePipelineState>,
-                [self newComputePipelineStateWithDescriptor:source
-                                   dynamicLinkingDescriptor:linking
-                                        compilerTaskOptions:lookup
-                                                      error:&error]);
+- (id<MTL4CompilerTask>)newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)descriptor
+                                     dynamicLinkingDescriptor:(nullable MTL4PipelineStageDynamicLinkingDescriptor *)dynamicLinkingDescriptor
+                                          compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)compilerTaskOptions
+                                            completionHandler:(MTLNewComputePipelineStateCompletionHandler)completionHandler {
+    NVMTL4CompilerTask *task = [[NVMTL4CompilerTask alloc] initWithCompiler:self];
+    MTL4ComputePipelineDescriptor *dCopy = [descriptor copy];
+    MTL4PipelineStageDynamicLinkingDescriptor *dlCopy = [dynamicLinkingDescriptor copy];
+    MTL4CompilerTaskOptions *optCopy = [compilerTaskOptions copy];
+    dispatch_async(_compileQueue, ^{
+        @autoreleasepool {
+            [task markCompiling];
+            NSError *err = nil;
+            id<MTLComputePipelineState> pso = [self newComputePipelineStateWithDescriptor:dCopy
+                                                                 dynamicLinkingDescriptor:dlCopy
+                                                                      compilerTaskOptions:optCopy
+                                                                                    error:&err];
+            if (completionHandler) completionHandler(pso, err);
+            [task markFinished];
+        }
+    });
+    return task;
 }
 
-- (id<MTL4CompilerTask>)
-    newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)descriptor
-                     compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)options
-                       completionHandler:(MTLNewRenderPipelineStateCompletionHandler)completionHandler {
+- (id<MTL4CompilerTask>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)descriptor
+                                         compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)compilerTaskOptions
+                                           completionHandler:(MTLNewRenderPipelineStateCompletionHandler)completionHandler {
     return [self newRenderPipelineStateWithDescriptor:descriptor
                              dynamicLinkingDescriptor:nil
-                                  compilerTaskOptions:options
+                                  compilerTaskOptions:compilerTaskOptions
                                     completionHandler:completionHandler];
 }
 
-- (id<MTL4CompilerTask>)
-    newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)descriptor
-                dynamicLinkingDescriptor:(nullable MTL4RenderPipelineDynamicLinkingDescriptor *)link
-                     compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)options
-                       completionHandler:(MTLNewRenderPipelineStateCompletionHandler)completionHandler {
-    MTL4PipelineDescriptor *source = [descriptor copy];
-    MTL4RenderPipelineDynamicLinkingDescriptor *linking = [link copy];
-    MTL4CompilerTaskOptions *lookup = [options copy];
-    NVMTL4_TASK(completionHandler,
-                id<MTLRenderPipelineState>,
-                [self newRenderPipelineStateWithDescriptor:source
-                                  dynamicLinkingDescriptor:linking
-                                       compilerTaskOptions:lookup
-                                                     error:&error]);
+- (id<MTL4CompilerTask>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)descriptor
+                                    dynamicLinkingDescriptor:(nullable MTL4RenderPipelineDynamicLinkingDescriptor *)dynamicLinkingDescriptor
+                                         compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)compilerTaskOptions
+                                           completionHandler:(MTLNewRenderPipelineStateCompletionHandler)completionHandler {
+    NVMTL4CompilerTask *task = [[NVMTL4CompilerTask alloc] initWithCompiler:self];
+    MTL4PipelineDescriptor *dCopy = [descriptor copy];
+    MTL4RenderPipelineDynamicLinkingDescriptor *dlCopy = [dynamicLinkingDescriptor copy];
+    MTL4CompilerTaskOptions *optCopy = [compilerTaskOptions copy];
+    dispatch_async(_compileQueue, ^{
+        @autoreleasepool {
+            [task markCompiling];
+            NSError *err = nil;
+            id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:dCopy
+                                                               dynamicLinkingDescriptor:dlCopy
+                                                                    compilerTaskOptions:optCopy
+                                                                                  error:&err];
+            if (completionHandler) completionHandler(pso, err);
+            [task markFinished];
+        }
+    });
+    return task;
 }
 
-- (id<MTL4CompilerTask>)
-    newRenderPipelineStateBySpecializationWithDescriptor:(MTL4PipelineDescriptor *)descriptor
-                                                pipeline:(id<MTLRenderPipelineState>)pipeline
-                                       completionHandler:(MTLNewRenderPipelineStateCompletionHandler)completionHandler {
-    MTL4PipelineDescriptor *source = [descriptor copy];
-    NVMTL4_TASK(completionHandler,
-                id<MTLRenderPipelineState>,
-                [self newRenderPipelineStateBySpecializationWithDescriptor:source pipeline:pipeline error:&error]);
+- (id<MTL4CompilerTask>)newRenderPipelineStateBySpecializationWithDescriptor:(MTL4PipelineDescriptor *)descriptor
+                                                                    pipeline:(id<MTLRenderPipelineState>)pipeline
+                                                           completionHandler:(MTLNewRenderPipelineStateCompletionHandler)completionHandler {
+    NVMTL4CompilerTask *task = [[NVMTL4CompilerTask alloc] initWithCompiler:self];
+    MTL4PipelineDescriptor *dCopy = [descriptor copy];
+    dispatch_async(_compileQueue, ^{
+        @autoreleasepool {
+            [task markCompiling];
+            NSError *err = nil;
+            id<MTLRenderPipelineState> pso = [self newRenderPipelineStateBySpecializationWithDescriptor:dCopy
+                                                                                               pipeline:pipeline
+                                                                                                  error:&err];
+            if (completionHandler) completionHandler(pso, err);
+            [task markFinished];
+        }
+    });
+    return task;
 }
 
 - (id<MTL4CompilerTask>)newBinaryFunctionWithDescriptor:(MTL4BinaryFunctionDescriptor *)descriptor
-                                    compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)options
+                                    compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)compilerTaskOptions
                                       completionHandler:(MTL4NewBinaryFunctionCompletionHandler)completionHandler {
-    MTL4BinaryFunctionDescriptor *source = [descriptor copy];
-    MTL4CompilerTaskOptions *lookup = [options copy];
-    NVMTL4_TASK(completionHandler,
-                id<MTL4BinaryFunction>,
-                [self newBinaryFunctionWithDescriptor:source compilerTaskOptions:lookup error:&error]);
+    NVMTL4CompilerTask *task = [[NVMTL4CompilerTask alloc] initWithCompiler:self];
+    MTL4BinaryFunctionDescriptor *dCopy = [descriptor copy];
+    MTL4CompilerTaskOptions *optCopy = [compilerTaskOptions copy];
+    dispatch_async(_compileQueue, ^{
+        @autoreleasepool {
+            [task markCompiling];
+            NSError *err = nil;
+            id<MTL4BinaryFunction> bf = [self newBinaryFunctionWithDescriptor:dCopy
+                                                          compilerTaskOptions:optCopy
+                                                                        error:&err];
+            if (completionHandler) completionHandler(bf, err);
+            [task markFinished];
+        }
+    });
+    return task;
 }
 
-- (id<MTL4CompilerTask>)
-    newMachineLearningPipelineStateWithDescriptor:(MTL4MachineLearningPipelineDescriptor *)descriptor
-                                completionHandler:
-                                    (MTL4NewMachineLearningPipelineStateCompletionHandler)completionHandler {
-    NVMTL4_TASK(completionHandler,
-                id<MTL4MachineLearningPipelineState>,
-                [self newMachineLearningPipelineStateWithDescriptor:descriptor error:&error]);
+- (id<MTL4CompilerTask>)newMachineLearningPipelineStateWithDescriptor:(MTL4MachineLearningPipelineDescriptor *)descriptor
+                                                    completionHandler:(MTL4NewMachineLearningPipelineStateCompletionHandler)completionHandler {
+    NVMTL4CompilerTask *task = [[NVMTL4CompilerTask alloc] initWithCompiler:self];
+    dispatch_async(_compileQueue, ^{
+        @autoreleasepool {
+            [task markCompiling];
+            NSError *err = nil;
+            id<MTL4MachineLearningPipelineState> pso = [self newMachineLearningPipelineStateWithDescriptor:descriptor error:&err];
+            if (completionHandler) completionHandler(pso, err);
+            [task markFinished];
+        }
+    });
+    return task;
 }
-
-#undef NVMTL4_TASK
 
 @end
 
@@ -1847,55 +1694,180 @@ typedef void (^NVMTL4ComputeOpBlock)(NVMTLComputeCommandEncoder *enc);
 typedef void (^NVMTL4BlitOpBlock)(NVMTLBlitCommandEncoder *enc);
 typedef void (^NVMTL4CmdBufPassBlock)(NVMTLCommandBuffer *cb);
 
-static void bindRenderSlot(NVMTLRenderCommandEncoder *enc,
-                           MTLRenderStages stage,
-                           NVMTL4Slot slot,
-                           uint32_t index,
-                           id object,
-                           NSUInteger offset,
-                           NSUInteger stride) {
-#define NVMTL4_BIND(Stage)                                                                                             \
-    if (slot == NVMTL4Slot::Texture)                                                                                   \
-        [enc set##Stage##Texture:object atIndex:index];                                                                \
-    else if (slot == NVMTL4Slot::Sampler)                                                                              \
-        [enc set##Stage##SamplerState:object atIndex:index];                                                           \
-    else if ([object isKindOfClass:[NVMTLVisibleFunctionTable class]])                                                 \
-        [enc set##Stage##VisibleFunctionTable:object atBufferIndex:index];                                             \
-    else                                                                                                               \
-        [enc set##Stage##Buffer:object offset:offset atIndex:index]
-    switch (stage) {
-    case MTLRenderStageVertex:
-        if (slot == NVMTL4Slot::Buffer && ![object isKindOfClass:[NVMTLVisibleFunctionTable class]])
-            [enc setVertexBuffer:object offset:offset attributeStride:stride atIndex:index];
-        else {
-            NVMTL4_BIND(Vertex);
-        }
-        break;
-    case MTLRenderStageFragment:
-        NVMTL4_BIND(Fragment);
-        break;
-    case MTLRenderStageObject:
-        NVMTL4_BIND(Object);
-        break;
-    case MTLRenderStageMesh:
-        NVMTL4_BIND(Mesh);
-        break;
-    default:
-        break;
+struct NVMTL4AppliedSlotMasks {
+    uint32_t bufMask = 0u;
+    uint64_t texMask[2] {};
+    uint32_t samMask = 0u;
+};
+
+static void applyArgTableToRenderEncoder(NVMTLRenderCommandEncoder *enc,
+                                         const NVMTL4ArgTableSnapshot &snap,
+                                         MTLRenderStages stages,
+                                         NVMTL4AppliedSlotMasks *prevMasks) {
+    if (!snap.valid || stages == 0u) {
+        return;
     }
-#undef NVMTL4_BIND
+    if (prevMasks) {
+        uint32_t clearBm = prevMasks->bufMask & ~snap.boundBufferMask;
+        while (clearBm != 0u) {
+            const uint32_t i = static_cast<uint32_t>(__builtin_ctz(clearBm));
+            clearBm &= clearBm - 1u;
+            [enc nvApplyResolvedBufferVa:0u
+                        resolvedResource:nil
+                          resolvedOffset:0u
+                       resolvedRemaining:0u
+                                  length:0u
+                         attributeStride:MTLAttributeStrideStatic
+                                 atIndex:i
+                                   stage:stages];
+        }
+        for (uint32_t w = 0u; w < 2u; ++w) {
+            uint64_t clearTm = prevMasks->texMask[w] & ~snap.boundTextureMask[w];
+            while (clearTm != 0ull) {
+                const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(clearTm));
+                clearTm &= clearTm - 1ull;
+                const uint32_t i = (w << 6) | bit;
+                [enc nvApplyRawTextureHandle:0u atIndex:i stage:stages];
+            }
+        }
+        uint32_t clearSm = prevMasks->samMask & ~snap.boundSamplerMask;
+        while (clearSm != 0u) {
+            const uint32_t i = static_cast<uint32_t>(__builtin_ctz(clearSm));
+            clearSm &= clearSm - 1u;
+            [enc nvApplyRawSamplerHandle:0u atIndex:i stage:stages];
+        }
+        prevMasks->bufMask = snap.boundBufferMask;
+        prevMasks->texMask[0] = snap.boundTextureMask[0];
+        prevMasks->texMask[1] = snap.boundTextureMask[1];
+        prevMasks->samMask = snap.boundSamplerMask;
+    }
+    uint32_t bm = snap.boundBufferMask;
+    while (bm != 0u) {
+        const uint32_t i = static_cast<uint32_t>(__builtin_ctz(bm));
+        bm &= bm - 1u;
+        const NSUInteger st = (snap.bufferStrides[i] == 0xffffffffu) ? MTLAttributeStrideStatic : snap.bufferStrides[i];
+        const uint64_t va = snap.bufferAddresses[i];
+        if (va == 0u || snap.bufferResolvedRes[i] != nil) {
+            [enc nvApplyResolvedBufferVa:va
+                        resolvedResource:snap.bufferResolvedRes[i]
+                          resolvedOffset:snap.bufferResolvedOff[i]
+                       resolvedRemaining:snap.bufferResolvedRem[i]
+                                  length:0u
+                         attributeStride:st
+                                 atIndex:i
+                                   stage:stages];
+        } else {
+            [enc nvApplyRawBufferVa:va length:0u attributeStride:st atIndex:i stage:stages];
+        }
+    }
+    for (uint32_t w = 0u; w < 2u; ++w) {
+        uint64_t tm = snap.boundTextureMask[w];
+        while (tm != 0ull) {
+            const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(tm));
+            tm &= tm - 1ull;
+            const uint32_t i = (w << 6) | bit;
+            NVMTLTexture *rTex = snap.textureResolved[i];
+            if (rTex != nil) {
+                id<MTLTexture> texObj = static_cast<id<MTLTexture>>(rTex);
+                if (stages & MTLRenderStageVertex) {
+                    [enc setVertexTexture:texObj atIndex:i];
+                }
+                if (stages & MTLRenderStageFragment) {
+                    [enc setFragmentTexture:texObj atIndex:i];
+                }
+                if (stages & MTLRenderStageObject) {
+                    [enc setObjectTexture:texObj atIndex:i];
+                }
+                if (stages & MTLRenderStageMesh) {
+                    [enc setMeshTexture:texObj atIndex:i];
+                }
+            } else {
+                [enc nvApplyRawTextureHandle:snap.textureHandles[i] atIndex:i stage:stages];
+            }
+        }
+    }
+    uint32_t sm = snap.boundSamplerMask;
+    while (sm != 0u) {
+        const uint32_t i = static_cast<uint32_t>(__builtin_ctz(sm));
+        sm &= sm - 1u;
+        [enc nvApplyRawSamplerHandle:snap.samplerHandles[i] atIndex:i stage:stages];
+    }
 }
 
-static void bindComputeSlot(
-    NVMTLComputeCommandEncoder *enc, NVMTL4Slot slot, uint32_t index, id object, NSUInteger offset) {
-    if (slot == NVMTL4Slot::Texture)
-        [enc setTexture:object atIndex:index];
-    else if (slot == NVMTL4Slot::Sampler)
-        [enc setSamplerState:object atIndex:index];
-    else if ([object isKindOfClass:[NVMTLVisibleFunctionTable class]])
-        [enc setVisibleFunctionTable:object atBufferIndex:index];
-    else
-        [enc setBuffer:object offset:offset atIndex:index];
+static void applyArgTableToComputeEncoder(NVMTLComputeCommandEncoder *enc,
+                                          const NVMTL4ArgTableSnapshot &snap,
+                                          NVMTL4AppliedSlotMasks *prevMasks) {
+    if (!snap.valid) {
+        return;
+    }
+    if (prevMasks) {
+        uint32_t clearBm = prevMasks->bufMask & ~snap.boundBufferMask;
+        while (clearBm != 0u) {
+            const uint32_t i = static_cast<uint32_t>(__builtin_ctz(clearBm));
+            clearBm &= clearBm - 1u;
+            [enc nvApplyResolvedBufferVa:0u
+                        resolvedResource:nil
+                          resolvedOffset:0u
+                       resolvedRemaining:0u
+                                  length:0u
+                                 atIndex:i];
+        }
+        for (uint32_t w = 0u; w < 2u; ++w) {
+            uint64_t clearTm = prevMasks->texMask[w] & ~snap.boundTextureMask[w];
+            while (clearTm != 0ull) {
+                const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(clearTm));
+                clearTm &= clearTm - 1ull;
+                const uint32_t i = (w << 6) | bit;
+                [enc nvApplyRawTextureHandle:0u atIndex:i];
+            }
+        }
+        uint32_t clearSm = prevMasks->samMask & ~snap.boundSamplerMask;
+        while (clearSm != 0u) {
+            const uint32_t i = static_cast<uint32_t>(__builtin_ctz(clearSm));
+            clearSm &= clearSm - 1u;
+            [enc nvApplyRawSamplerHandle:0u atIndex:i];
+        }
+        prevMasks->bufMask = snap.boundBufferMask;
+        prevMasks->texMask[0] = snap.boundTextureMask[0];
+        prevMasks->texMask[1] = snap.boundTextureMask[1];
+        prevMasks->samMask = snap.boundSamplerMask;
+    }
+    uint32_t bm = snap.boundBufferMask;
+    while (bm != 0u) {
+        const uint32_t i = static_cast<uint32_t>(__builtin_ctz(bm));
+        bm &= bm - 1u;
+        const uint64_t va = snap.bufferAddresses[i];
+        if (va == 0u || snap.bufferResolvedRes[i] != nil) {
+            [enc nvApplyResolvedBufferVa:va
+                        resolvedResource:snap.bufferResolvedRes[i]
+                          resolvedOffset:snap.bufferResolvedOff[i]
+                       resolvedRemaining:snap.bufferResolvedRem[i]
+                                  length:0u
+                                 atIndex:i];
+        } else {
+            [enc nvApplyRawBufferVa:va length:0u atIndex:i];
+        }
+    }
+    for (uint32_t w = 0u; w < 2u; ++w) {
+        uint64_t tm = snap.boundTextureMask[w];
+        while (tm != 0ull) {
+            const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(tm));
+            tm &= tm - 1ull;
+            const uint32_t i = (w << 6) | bit;
+            NVMTLTexture *rTex = snap.textureResolved[i];
+            if (rTex != nil) {
+                [enc setTexture:static_cast<id<MTLTexture>>(rTex) atIndex:i];
+            } else {
+                [enc nvApplyRawTextureHandle:snap.textureHandles[i] atIndex:i];
+            }
+        }
+    }
+    uint32_t sm = snap.boundSamplerMask;
+    while (sm != 0u) {
+        const uint32_t i = static_cast<uint32_t>(__builtin_ctz(sm));
+        sm &= sm - 1u;
+        [enc nvApplyRawSamplerHandle:snap.samplerHandles[i] atIndex:i];
+    }
 }
 
 static MTLRenderPassDescriptor *convertMTL4RenderPassDescriptor(MTL4RenderPassDescriptor *desc,
@@ -1967,9 +1939,6 @@ static MTLRenderPassDescriptor *convertMTL4RenderPassDescriptor(MTL4RenderPassDe
     rp.tileHeight = desc.tileHeight;
     rp.imageblockSampleLength = desc.imageblockSampleLength;
     rp.threadgroupMemoryLength = desc.threadgroupMemoryLength;
-    rp.rasterizationRateMap = desc.rasterizationRateMap;
-    rp.visibilityResultType = desc.visibilityResultType;
-    rp.supportColorAttachmentMapping = desc.supportColorAttachmentMapping;
 
     NSUInteger nPos = [desc getSamplePositions:nil count:0u];
     if (nPos > 0u && nPos <= 8u) {
@@ -1987,7 +1956,6 @@ API_AVAILABLE(macos(26.0))
 - (nullable instancetype)initWithDevice:(NVMTLDevice *)device;
 - (void)appendPassBlock:(NVMTL4CmdBufPassBlock)block estBytes:(uint64_t)bytes;
 - (void)recordError:(NSString *)message;
-- (nullable NVMTLBuffer *)bufferForAddress:(uint64_t)address offset:(NSUInteger *)offset purpose:(NSString *)purpose;
 - (void)replayOntoCommandBuffer:(NVMTLCommandBuffer *)backingCb;
 - (uint64_t)currentGeneration;
 - (nullable id<MTL4CommandAllocator>)commandAllocator;
@@ -2000,7 +1968,7 @@ API_AVAILABLE(macos(26.0))
 enum class NVMTL4RenderOpKind : uint8_t {
     Block = 0,
     SetPipeline,
-    BindSlot,
+    ApplyArgTable,
     Draw,
     DrawIndexed,
     DrawIndirect,
@@ -2009,16 +1977,14 @@ enum class NVMTL4RenderOpKind : uint8_t {
 
 struct NVMTL4RenderOp {
     NVMTL4RenderOpKind kind;
-    NVMTL4Slot slot;
-    uint32_t slotIndex;
+    NVMTL4RenderOpBlock block;
+    id<MTLRenderPipelineState> pso;
+    uint32_t snapIdx;
     MTLRenderStages stages;
     MTLPrimitiveType prim;
     MTLIndexType idxType;
-    // The block, pipeline, bound object or index buffer, as the kind says.
-    id object;
-    NVMTLBuffer *indirect;
-    NSUInteger indexOffset;
-    NSUInteger indirectOffset;
+    uint64_t addr0;
+    uint64_t addr1;
     NSUInteger p0;
     NSUInteger p1;
     NSUInteger p2;
@@ -2034,17 +2000,25 @@ API_AVAILABLE(macos(26.0))
 @end
 
 @implementation NVMTL4RenderCommandEncoder {
-    NVMTL4CommandBuffer *_cmdBuf;
+    __weak NVMTL4CommandBuffer *_cmdBuf;
     MTLRenderPassDescriptor *_rpDesc;
     NSString *_label;
     NSUInteger _tileWidth;
     NSUInteger _tileHeight;
     std::vector<NVMTL4RenderOp> _ops;
-    NVMTL4RecordedSlots _recorded[4];
+    std::vector<std::shared_ptr<const NVMTL4ArgTableSnapshot>> _snaps;
     __strong NVMTL4ArgumentTable *_vsTable;
     __strong NVMTL4ArgumentTable *_fsTable;
     __strong NVMTL4ArgumentTable *_objTable;
     __strong NVMTL4ArgumentTable *_meshTable;
+    __strong NVMTL4ArgumentTable *_snapVsTable;
+    __strong NVMTL4ArgumentTable *_snapFsTable;
+    __strong NVMTL4ArgumentTable *_snapObjTable;
+    __strong NVMTL4ArgumentTable *_snapMeshTable;
+    uint64_t _snapVsGen;
+    uint64_t _snapFsGen;
+    uint64_t _snapObjGen;
+    uint64_t _snapMeshGen;
     BOOL _ended;
 }
 
@@ -2060,6 +2034,15 @@ API_AVAILABLE(macos(26.0))
         _tileWidth = desc ? desc.tileWidth : 0u;
         _tileHeight = desc ? desc.tileHeight : 0u;
         _ops.reserve(64);
+        _snaps.reserve(8);
+        _snapVsTable = nil;
+        _snapFsTable = nil;
+        _snapObjTable = nil;
+        _snapMeshTable = nil;
+        _snapVsGen = 0u;
+        _snapFsGen = 0u;
+        _snapObjGen = 0u;
+        _snapMeshGen = 0u;
         _ended = NO;
     }
     return self;
@@ -2068,7 +2051,7 @@ API_AVAILABLE(macos(26.0))
 - (void)pushRenderBlock:(NVMTL4RenderOpBlock)blk {
     NVMTL4RenderOp op {};
     op.kind = NVMTL4RenderOpKind::Block;
-    op.object = [blk copy];
+    op.block = blk;
     _ops.push_back(std::move(op));
 }
 
@@ -2078,40 +2061,50 @@ API_AVAILABLE(macos(26.0))
 - (NSUInteger)tileHeight { return _tileHeight; }
 
 - (void)setToolsDispatchBufferSPI:(uint64_t)gpuAddress atIndex:(NSUInteger)index stages:(MTLRenderStages)stages {
-    NSUInteger offset = 0u;
-    NVMTLBuffer *buffer = [_cmdBuf bufferForAddress:gpuAddress offset:&offset purpose:@"tools buffer"];
     [self pushRenderBlock:^(NVMTLRenderCommandEncoder *enc) {
-        if (stages & MTLRenderStageVertex)
-            [enc setVertexBuffer:buffer offset:offset atIndex:index];
-        if (stages & MTLRenderStageFragment)
-            [enc setFragmentBuffer:buffer offset:offset atIndex:index];
-        if (stages & MTLRenderStageObject)
-            [enc setObjectBuffer:buffer offset:offset atIndex:index];
-        if (stages & MTLRenderStageMesh)
-            [enc setMeshBuffer:buffer offset:offset atIndex:index];
+        [enc nvApplyRawBufferVa:gpuAddress length:0u attributeStride:MTLAttributeStrideStatic atIndex:index stage:stages];
     }];
 }
 - (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
 - (void)setDepthClipModeSPI:(NSUInteger)mode { (void)mode; }
 
-- (void)recordArgTablesBeforeDraw {
-    auto record = [&](NVMTL4ArgumentTable *table, NVMTL4RecordedSlots &last, MTLRenderStages stage) {
-        recordArgTable(
-            table, last, [&](NVMTL4Slot slot, uint32_t index, id object, NSUInteger offset, NSUInteger stride) {
-                NVMTL4RenderOp &op = _ops.emplace_back();
-                op.kind = NVMTL4RenderOpKind::BindSlot;
-                op.slot = slot;
-                op.slotIndex = index;
+- (void)snapshotArgTablesBeforeDraw {
+    auto maybeSnap = [&](NVMTL4ArgumentTable *tbl,
+                         __strong NVMTL4ArgumentTable *&lastTbl,
+                         uint64_t &lastGen,
+                         MTLRenderStages stage) {
+        if (!tbl) {
+            if (lastTbl != nil) {
+                lastTbl = nil;
+                lastGen = 0u;
+                auto emptySnap = std::make_shared<NVMTL4ArgTableSnapshot>();
+                emptySnap->valid = true;
+                const uint32_t idx = static_cast<uint32_t>(_snaps.size());
+                _snaps.push_back(std::move(emptySnap));
+                NVMTL4RenderOp op {};
+                op.kind = NVMTL4RenderOpKind::ApplyArgTable;
+                op.snapIdx = idx;
                 op.stages = stage;
-                op.object = object;
-                op.p0 = offset;
-                op.p1 = stride;
-            });
+                _ops.push_back(op);
+            }
+            return;
+        }
+        const uint64_t gen = [tbl generation];
+        if (tbl == lastTbl && gen == lastGen) return;
+        lastTbl = tbl;
+        lastGen = gen;
+        const uint32_t idx = static_cast<uint32_t>(_snaps.size());
+        _snaps.push_back([tbl snapshotShared]);
+        NVMTL4RenderOp op {};
+        op.kind = NVMTL4RenderOpKind::ApplyArgTable;
+        op.snapIdx = idx;
+        op.stages = stage;
+        _ops.push_back(op);
     };
-    record(_vsTable, _recorded[0], MTLRenderStageVertex);
-    record(_fsTable, _recorded[1], MTLRenderStageFragment);
-    record(_objTable, _recorded[2], MTLRenderStageObject);
-    record(_meshTable, _recorded[3], MTLRenderStageMesh);
+    maybeSnap(_vsTable, _snapVsTable, _snapVsGen, MTLRenderStageVertex);
+    maybeSnap(_fsTable, _snapFsTable, _snapFsGen, MTLRenderStageFragment);
+    maybeSnap(_objTable, _snapObjTable, _snapObjGen, MTLRenderStageObject);
+    maybeSnap(_meshTable, _snapMeshTable, _snapMeshGen, MTLRenderStageMesh);
 }
 
 - (void)setArgumentTable:(nullable id<MTL4ArgumentTable>)argumentTable atStages:(MTLRenderStages)stages {
@@ -2129,19 +2122,12 @@ API_AVAILABLE(macos(26.0))
     if (stages & MTLRenderStageMesh) _meshTable = tbl;
 }
 
-- (void)setColorAttachmentMap:(nullable MTLLogicalToPhysicalColorAttachmentMap *)mapping {
-    if (!_rpDesc.supportColorAttachmentMapping) {
-        [_cmdBuf recordError:@"The render pass does not support color attachment mapping"];
-        return;
-    }
-    MTLLogicalToPhysicalColorAttachmentMap *map = [mapping copy];
-    [self pushRenderBlock:^(NVMTLRenderCommandEncoder *enc) { [enc setColorAttachmentMap:map]; }];
-}
+- (void)setColorAttachmentMap:(nullable MTLLogicalToPhysicalColorAttachmentMap *)mapping { (void)mapping; }
 
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipelineState {
     NVMTL4RenderOp op {};
     op.kind = NVMTL4RenderOpKind::SetPipeline;
-    op.object = static_cast<id<MTLRenderPipelineState>>(nvmtlUnwrapProxy(pipelineState));
+    op.pso = static_cast<id<MTLRenderPipelineState>>(nvmtlUnwrapProxy(pipelineState));
     _ops.push_back(std::move(op));
 }
 - (void)setViewport:(MTLViewport)viewport {
@@ -2233,7 +2219,7 @@ API_AVAILABLE(macos(26.0))
            vertexCount:(NSUInteger)vertexCount
          instanceCount:(NSUInteger)instanceCount
           baseInstance:(NSUInteger)baseInstance {
-    [self recordArgTablesBeforeDraw];
+    [self snapshotArgTablesBeforeDraw];
     NVMTL4RenderOp op {};
     op.kind = NVMTL4RenderOpKind::Draw;
     op.prim = primitiveType;
@@ -2241,7 +2227,7 @@ API_AVAILABLE(macos(26.0))
     op.p1 = vertexCount;
     op.p2 = instanceCount;
     op.p3 = baseInstance;
-    _ops.push_back(std::move(op));
+    _ops.push_back(op);
 }
 
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
@@ -2281,67 +2267,57 @@ API_AVAILABLE(macos(26.0))
                 instanceCount:(NSUInteger)instanceCount
                    baseVertex:(NSInteger)baseVertex
                  baseInstance:(NSUInteger)baseInstance {
-    [self recordArgTablesBeforeDraw];
+    [self snapshotArgTablesBeforeDraw];
     NVMTL4RenderOp op {};
     op.kind = NVMTL4RenderOpKind::DrawIndexed;
     op.prim = primitiveType;
     op.idxType = indexType;
-    op.object = [_cmdBuf bufferForAddress:indexBuffer offset:&op.indexOffset purpose:@"index buffer"];
-    if (!op.object)
-        return;
+    op.addr0 = indexBuffer;
     op.p0 = indexCount;
     op.p1 = indexBufferLength;
     op.p2 = instanceCount;
     op.p3 = baseInstance;
     op.s0 = baseVertex;
-    _ops.push_back(std::move(op));
+    _ops.push_back(op);
 }
 
 - (void)drawPrimitives:(MTLPrimitiveType)primitiveType indirectBuffer:(MTLGPUAddress)indirectBuffer {
-    [self recordArgTablesBeforeDraw];
+    [self snapshotArgTablesBeforeDraw];
     NVMTL4RenderOp op {};
     op.kind = NVMTL4RenderOpKind::DrawIndirect;
     op.prim = primitiveType;
-    op.indirect = [_cmdBuf bufferForAddress:indirectBuffer offset:&op.indirectOffset purpose:@"indirect draw buffer"];
-    if (op.indirect)
-        _ops.push_back(std::move(op));
+    op.addr0 = indirectBuffer;
+    _ops.push_back(op);
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
                     indexType:(MTLIndexType)indexType
                   indexBuffer:(MTLGPUAddress)indexBuffer
             indexBufferLength:(NSUInteger)indexBufferLength
                indirectBuffer:(MTLGPUAddress)indirectBuffer {
-    [self recordArgTablesBeforeDraw];
+    [self snapshotArgTablesBeforeDraw];
     NVMTL4RenderOp op {};
     op.kind = NVMTL4RenderOpKind::DrawIndexedIndirect;
     op.prim = primitiveType;
     op.idxType = indexType;
-    op.object = [_cmdBuf bufferForAddress:indexBuffer offset:&op.indexOffset purpose:@"index buffer"];
-    op.indirect = [_cmdBuf bufferForAddress:indirectBuffer offset:&op.indirectOffset purpose:@"indirect draw buffer"];
+    op.addr0 = indexBuffer;
+    op.addr1 = indirectBuffer;
     op.p1 = indexBufferLength;
-    if (op.object && op.indirect)
-        _ops.push_back(std::move(op));
+    _ops.push_back(op);
 }
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer withRange:(NSRange)executionRange {
-    [self recordArgTablesBeforeDraw];
+    [self snapshotArgTablesBeforeDraw];
     [self pushRenderBlock:^(NVMTLRenderCommandEncoder *enc) {
         [enc executeCommandsInBuffer:indirectCommandBuffer withRange:executionRange];
     }];
 }
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer indirectBuffer:(MTLGPUAddress)indirectRangeBuffer {
-    NSUInteger offset = 0u;
-    NVMTLBuffer *range = [_cmdBuf bufferForAddress:indirectRangeBuffer offset:&offset purpose:@"indirect range buffer"];
-    if (!range)
-        return;
-    [self recordArgTablesBeforeDraw];
-    [self pushRenderBlock:^(NVMTLRenderCommandEncoder *enc) {
-        [enc executeCommandsInBuffer:indirectCommandBuffer indirectBuffer:range indirectBufferOffset:offset];
-    }];
+    (void)indirectCommandBuffer;
+    (void)indirectRangeBuffer;
 }
 - (void)drawMeshThreadgroups:(MTLSize)threadgroupsPerGrid
  threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup
    threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
-    [self recordArgTablesBeforeDraw];
+    [self snapshotArgTablesBeforeDraw];
     [self pushRenderBlock:^(NVMTLRenderCommandEncoder *enc) {
         [enc drawMeshThreadgroups:threadgroupsPerGrid
       threadsPerObjectThreadgroup:threadsPerObjectThreadgroup
@@ -2351,7 +2327,7 @@ API_AVAILABLE(macos(26.0))
 - (void)drawMeshThreads:(MTLSize)threadsPerGrid
 threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup
   threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
-    [self recordArgTablesBeforeDraw];
+    [self snapshotArgTablesBeforeDraw];
     [self pushRenderBlock:^(NVMTLRenderCommandEncoder *enc) {
         [enc drawMeshThreads:threadsPerGrid
  threadsPerObjectThreadgroup:threadsPerObjectThreadgroup
@@ -2361,22 +2337,14 @@ threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup
 - (void)drawMeshThreadgroupsWithIndirectBuffer:(MTLGPUAddress)indirectBuffer
                    threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup
                      threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
-    NSUInteger offset = 0u;
-    NVMTLBuffer *arguments = [_cmdBuf bufferForAddress:indirectBuffer offset:&offset purpose:@"indirect mesh buffer"];
-    if (!arguments)
-        return;
-    [self recordArgTablesBeforeDraw];
+    [self snapshotArgTablesBeforeDraw];
     [self pushRenderBlock:^(NVMTLRenderCommandEncoder *enc) {
-        [enc drawMeshThreadgroupsWithIndirectBuffer:arguments
-                               indirectBufferOffset:offset
-                        threadsPerObjectThreadgroup:threadsPerObjectThreadgroup
-                          threadsPerMeshThreadgroup:threadsPerMeshThreadgroup];
+        [enc nvDrawMeshThreadgroupsWithIndirectBufferVa:indirectBuffer
+                            threadsPerObjectThreadgroup:threadsPerObjectThreadgroup
+                              threadsPerMeshThreadgroup:threadsPerMeshThreadgroup];
     }];
 }
-- (void)dispatchThreadsPerTile:(MTLSize)threadsPerTile {
-    (void)threadsPerTile;
-    [_cmdBuf recordError:@"This GPU family has no tile shaders"];
-}
+- (void)dispatchThreadsPerTile:(MTLSize)threadsPerTile { (void)threadsPerTile; }
 
 static MTLRenderStages mapMTL4StagesToRenderStages(MTLStages stages, MTLRenderStages fallback) {
     MTLRenderStages out = 0u;
@@ -2411,7 +2379,7 @@ static MTLRenderStages mapMTL4StagesToRenderStages(MTLStages stages, MTLRenderSt
                    beforeStages:(MTLStages)beforeStages
               visibilityOptions:(MTL4VisibilityOptions)visibilityOptions {
     (void)visibilityOptions;
-    [self pushBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures
+    [self pushBarrierWithScope:(MTLBarrierScopeBuffers | MTLBarrierScopeTextures)
                          after:afterQueueStages
                         before:beforeStages];
 }
@@ -2419,7 +2387,7 @@ static MTLRenderStages mapMTL4StagesToRenderStages(MTLStages stages, MTLRenderSt
          beforeQueueStages:(MTLStages)beforeQueueStages
          visibilityOptions:(MTL4VisibilityOptions)visibilityOptions {
     (void)visibilityOptions;
-    [self pushBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures
+    [self pushBarrierWithScope:(MTLBarrierScopeBuffers | MTLBarrierScopeTextures)
                          after:afterStages
                         before:beforeQueueStages];
 }
@@ -2427,7 +2395,7 @@ static MTLRenderStages mapMTL4StagesToRenderStages(MTLStages stages, MTLRenderSt
               beforeEncoderStages:(MTLStages)beforeEncoderStages
                 visibilityOptions:(MTL4VisibilityOptions)visibilityOptions {
     (void)visibilityOptions;
-    [self pushBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures | MTLBarrierScopeRenderTargets
+    [self pushBarrierWithScope:(MTLBarrierScopeBuffers | MTLBarrierScopeTextures | MTLBarrierScopeRenderTargets)
                          after:afterEncoderStages
                         before:beforeEncoderStages];
 }
@@ -2447,11 +2415,12 @@ static MTLRenderStages mapMTL4StagesToRenderStages(MTLStages stages, MTLRenderSt
     id unwrappedHeap = nvmtlUnwrapProxy(counterHeap);
     if (!unwrappedHeap || ![unwrappedHeap isKindOfClass:[NVMTL4CounterHeap class]]) return;
     auto *heap = static_cast<NVMTL4CounterHeap *>(unwrappedHeap);
-    if (index >= heap.count) return;
-    id<MTLCounterSampleBuffer> samples = heap.samples;
+    if (index >= heap.count || heap.backingGpuVa == 0u) return;
+    const uint64_t va = heap.backingGpuVa + static_cast<uint64_t>(index) * 16ull;
+    NVMTLBuffer *backing = heap.backingBuffer;
     const BOOL barrier = (granularity == MTL4TimestampGranularityPrecise);
     [self pushRenderBlock:^(NVMTLRenderCommandEncoder *enc) {
-        [enc sampleCountersInBuffer:samples atSampleIndex:index withBarrier:barrier];
+        [enc nvSampleTimestampAtVa:va backingRes:backing barrier:barrier];
     }];
 }
 - (void)insertDebugSignpost:(NSString *)string {
@@ -2469,12 +2438,17 @@ static MTLRenderStages mapMTL4StagesToRenderStages(MTLStages stages, MTLRenderSt
 - (void)endEncoding {
     if (_ended) return;
     _ended = YES;
+    _snapVsTable = nil;
+    _snapFsTable = nil;
+    _snapObjTable = nil;
+    _snapMeshTable = nil;
     NVMTL4CommandBuffer *cb = _cmdBuf;
     MTLRenderPassDescriptor *rp = _rpDesc;
-    // Shared, so that copying the block does not copy the commands.
-    const auto recording = std::make_shared<const std::vector<NVMTL4RenderOp>>(std::move(_ops));
+    const auto ops = std::make_shared<const std::vector<NVMTL4RenderOp>>(std::move(_ops));
+    const auto snaps =
+        std::make_shared<const std::vector<std::shared_ptr<const NVMTL4ArgTableSnapshot>>>(std::move(_snaps));
     NSString *lbl = [_label copy];
-    const uint64_t est = 256u + recording->size() * 64u;
+    const uint64_t est = 256u + ops->size() * 64u;
     if (cb) {
         [cb appendPassBlock:^(NVMTLCommandBuffer *backingCb) {
             id<MTLRenderCommandEncoder> raw = [backingCb renderCommandEncoderWithDescriptor:rp];
@@ -2485,13 +2459,21 @@ static MTLRenderStages mapMTL4StagesToRenderStages(MTLStages stages, MTLRenderSt
             }
             NVMTLRenderCommandEncoder *enc = static_cast<NVMTLRenderCommandEncoder *>(unwrappedEnc);
             if (lbl) enc.label = lbl;
-            for (const NVMTL4RenderOp &op : *recording) {
+            NVMTL4AppliedSlotMasks stageMasks[4] {};
+            for (const NVMTL4RenderOp &op : *ops) {
                 switch (op.kind) {
                 case NVMTL4RenderOpKind::SetPipeline:
-                    [enc setRenderPipelineState:op.object];
+                    [enc setRenderPipelineState:op.pso];
                     break;
-                case NVMTL4RenderOpKind::BindSlot:
-                    bindRenderSlot(enc, op.stages, op.slot, op.slotIndex, op.object, op.p0, op.p1);
+                case NVMTL4RenderOpKind::ApplyArgTable:
+                    if ((*snaps)[op.snapIdx]) {
+                        NVMTL4AppliedSlotMasks *pm = nullptr;
+                        if (op.stages == MTLRenderStageVertex) pm = &stageMasks[0];
+                        else if (op.stages == MTLRenderStageFragment) pm = &stageMasks[1];
+                        else if (op.stages == MTLRenderStageObject) pm = &stageMasks[2];
+                        else if (op.stages == MTLRenderStageMesh) pm = &stageMasks[3];
+                        applyArgTableToRenderEncoder(enc, *(*snaps)[op.snapIdx], op.stages, pm);
+                    }
                     break;
                 case NVMTL4RenderOpKind::Draw:
                     [enc drawPrimitives:op.prim
@@ -2501,28 +2483,27 @@ static MTLRenderStages mapMTL4StagesToRenderStages(MTLStages stages, MTLRenderSt
                            baseInstance:op.p3];
                     break;
                 case NVMTL4RenderOpKind::DrawIndexed:
-                    [enc drawIndexedPrimitives:op.prim
-                                    indexCount:op.p0
-                                     indexType:op.idxType
-                                   indexBuffer:op.object
-                             indexBufferOffset:op.indexOffset
-                                 instanceCount:op.p2
-                                    baseVertex:op.s0
-                                  baseInstance:op.p3];
+                    [enc nvDrawIndexedPrimitives:op.prim
+                                      indexCount:op.p0
+                                       indexType:op.idxType
+                                   indexBufferVa:op.addr0
+                               indexBufferLength:op.p1
+                                   instanceCount:op.p2
+                                      baseVertex:op.s0
+                                    baseInstance:op.p3];
                     break;
                 case NVMTL4RenderOpKind::DrawIndirect:
-                    [enc drawPrimitives:op.prim indirectBuffer:op.indirect indirectBufferOffset:op.indirectOffset];
+                    [enc nvDrawPrimitives:op.prim indirectBufferVa:op.addr0];
                     break;
                 case NVMTL4RenderOpKind::DrawIndexedIndirect:
-                    [enc drawIndexedPrimitives:op.prim
-                                     indexType:op.idxType
-                                   indexBuffer:op.object
-                             indexBufferOffset:op.indexOffset
-                                indirectBuffer:op.indirect
-                          indirectBufferOffset:op.indirectOffset];
+                    [enc nvDrawIndexedPrimitives:op.prim
+                                       indexType:op.idxType
+                                   indexBufferVa:op.addr0
+                               indexBufferLength:op.p1
+                                indirectBufferVa:op.addr1];
                     break;
                 case NVMTL4RenderOpKind::Block:
-                    if (op.object) static_cast<NVMTL4RenderOpBlock>(op.object)(enc);
+                    if (op.block) op.block(enc);
                     break;
                 }
             }
@@ -2533,6 +2514,10 @@ static MTLRenderStages mapMTL4StagesToRenderStages(MTLStages stages, MTLRenderSt
     _fsTable = nil;
     _objTable = nil;
     _meshTable = nil;
+    _snapVsTable = nil;
+    _snapFsTable = nil;
+    _snapObjTable = nil;
+    _snapMeshTable = nil;
 }
 
 @end
@@ -2545,7 +2530,7 @@ enum class NVMTL4UnifiedSubKind : uint8_t {
     ComputeBlock = 0,
     BlitBlock = 1,
     ComputeSetPipeline,
-    ComputeBindSlot,
+    ComputeApplyArgTable,
     ComputeSetToolsBuf,
     ComputeSetTgMem,
     ComputeDispatchGroups,
@@ -2559,12 +2544,10 @@ struct NVMTL4UnifiedOp {
     NVMTL4ComputeOpBlock compOp;
     NVMTL4BlitOpBlock blitOp;
     id<MTLComputePipelineState> pso;
-    NVMTL4Slot slot;
-    id object;
+    uint32_t snapIdx;
     uint32_t tgIndex;
     uint32_t tgLength;
-    NVMTLBuffer *buffer;
-    NSUInteger offset;
+    uint64_t addr0;
     MTLSize size0;
     MTLSize size1;
 };
@@ -2631,13 +2614,15 @@ API_AVAILABLE(macos(26.0))
 @end
 
 @implementation NVMTL4ComputeCommandEncoder {
-    NVMTL4CommandBuffer *_cmdBuf;
+    __weak NVMTL4CommandBuffer *_cmdBuf;
     NSString *_label;
     std::vector<NVMTL4UnifiedOp> _ops;
-    NVMTL4RecordedSlots _recorded;
+    std::vector<std::shared_ptr<const NVMTL4ArgTableSnapshot>> _snaps;
     __strong id<MTLComputePipelineState> _currentPipeline;
     __strong NVMTL4ArgumentTable *_currentArgTable;
     __strong id<MTLComputePipelineState> _snapPipeline;
+    __strong NVMTL4ArgumentTable *_snapArgTable;
+    uint64_t _snapArgGen;
     uint32_t _tgMemLengths[NV_ROOT_CBUF_MAX_TG_BUFFERS];
     uint32_t _tgMemMask;
     uint64_t _tgGen;
@@ -2656,7 +2641,10 @@ API_AVAILABLE(macos(26.0))
     if (self) {
         _cmdBuf = cmdBuf;
         _ops.reserve(64);
+        _snaps.reserve(8);
         _snapPipeline = nil;
+        _snapArgTable = nil;
+        _snapArgGen = 0u;
         memset(_tgMemLengths, 0, sizeof(_tgMemLengths));
         _tgMemMask = 0u;
         _tgGen = 0u;
@@ -2684,7 +2672,8 @@ API_AVAILABLE(macos(26.0))
 - (void)pushBlit:(NVMTL4BlitOpBlock)blk {
     // Switching to blit closes any active backing compute encoder; force full state re-apply on next dispatch.
     _snapPipeline = nil;
-    _recorded.reset();
+    _snapArgTable = nil;
+    _snapArgGen = 0u;
     _snapTgGen = 0u;
     _snapToolsGen = 0u;
     NVMTL4UnifiedOp op {};
@@ -2701,15 +2690,33 @@ API_AVAILABLE(macos(26.0))
         op.pso = _currentPipeline;
         _ops.push_back(std::move(op));
     }
-    const bool appliedArgTable = recordArgTable(
-        _currentArgTable, _recorded, [&](NVMTL4Slot slot, uint32_t index, id object, NSUInteger offset, NSUInteger) {
-            NVMTL4UnifiedOp &op = _ops.emplace_back();
-            op.kind = NVMTL4UnifiedSubKind::ComputeBindSlot;
-            op.slot = slot;
-            op.tgIndex = index;
-            op.object = object;
-            op.offset = offset;
-        });
+    BOOL appliedArgTable = NO;
+    if (_currentArgTable) {
+        const uint64_t gen = [_currentArgTable generation];
+        if (_currentArgTable != _snapArgTable || gen != _snapArgGen) {
+            _snapArgTable = _currentArgTable;
+            _snapArgGen = gen;
+            const uint32_t idx = static_cast<uint32_t>(_snaps.size());
+            _snaps.push_back([_currentArgTable snapshotShared]);
+            NVMTL4UnifiedOp op {};
+            op.kind = NVMTL4UnifiedSubKind::ComputeApplyArgTable;
+            op.snapIdx = idx;
+            _ops.push_back(op);
+            appliedArgTable = YES;
+        }
+    } else if (_snapArgTable != nil) {
+        _snapArgTable = nil;
+        _snapArgGen = 0u;
+        auto emptySnap = std::make_shared<NVMTL4ArgTableSnapshot>();
+        emptySnap->valid = true;
+        const uint32_t idx = static_cast<uint32_t>(_snaps.size());
+        _snaps.push_back(std::move(emptySnap));
+        NVMTL4UnifiedOp op {};
+        op.kind = NVMTL4UnifiedSubKind::ComputeApplyArgTable;
+        op.snapIdx = idx;
+        _ops.push_back(op);
+        appliedArgTable = YES;
+    }
     if (_toolsBufMask != 0u && (_snapToolsGen != _toolsGen || appliedArgTable)) {
         _snapToolsGen = _toolsGen;
         uint32_t tm = _toolsBufMask;
@@ -2719,7 +2726,7 @@ API_AVAILABLE(macos(26.0))
             NVMTL4UnifiedOp op {};
             op.kind = NVMTL4UnifiedSubKind::ComputeSetToolsBuf;
             op.tgIndex = i;
-            op.buffer = [_cmdBuf bufferForAddress:_toolsBufAddresses[i] offset:&op.offset purpose:@"tools buffer"];
+            op.addr0 = _toolsBufAddresses[i];
             _ops.push_back(op);
         }
     }
@@ -2805,21 +2812,13 @@ API_AVAILABLE(macos(26.0))
     [self snapshotComputeStateBeforeDispatch];
     NVMTL4UnifiedOp op {};
     op.kind = NVMTL4UnifiedSubKind::ComputeDispatchIndirect;
-    op.buffer = [_cmdBuf bufferForAddress:indirectBuffer offset:&op.offset purpose:@"indirect dispatch buffer"];
+    op.addr0 = indirectBuffer;
     op.size1 = threadsPerThreadgroup;
-    if (op.buffer)
-        _ops.push_back(op);
+    _ops.push_back(op);
 }
 
 - (void)dispatchThreadsWithIndirectBuffer:(MTLGPUAddress)indirectBuffer {
-    NSUInteger offset = 0u;
-    NVMTLBuffer *buffer = [_cmdBuf bufferForAddress:indirectBuffer offset:&offset purpose:@"indirect dispatch buffer"];
-    if (!buffer)
-        return;
-    [self snapshotComputeStateBeforeDispatch];
-    [self pushCompute:^(NVMTLComputeCommandEncoder *enc) {
-        [enc dispatchThreadsWithIndirectBuffer:buffer indirectBufferOffset:offset];
-    }];
+    [self dispatchThreadgroupsWithIndirectBuffer:indirectBuffer threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
 }
 
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer withRange:(NSRange)executionRange {
@@ -2831,14 +2830,8 @@ API_AVAILABLE(macos(26.0))
 
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandbuffer
                  indirectBuffer:(MTLGPUAddress)indirectRangeBuffer {
-    NSUInteger offset = 0u;
-    NVMTLBuffer *range = [_cmdBuf bufferForAddress:indirectRangeBuffer offset:&offset purpose:@"indirect range buffer"];
-    if (!range)
-        return;
-    [self snapshotComputeStateBeforeDispatch];
-    [self pushCompute:^(NVMTLComputeCommandEncoder *enc) {
-        [enc executeCommandsInBuffer:indirectCommandbuffer indirectBuffer:range indirectBufferOffset:offset];
-    }];
+    (void)indirectCommandbuffer;
+    (void)indirectRangeBuffer;
 }
 
 // Unified Blit operations
@@ -3062,7 +3055,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 - (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range pattern4:(uint32_t)pattern4 {
     id<MTLBuffer> unwrapped = static_cast<id<MTLBuffer>>(nvmtlUnwrapProxy(buffer));
     [self pushBlit:^(NVMTLBlitCommandEncoder *bl) {
-        [bl fillBuffer:unwrapped range:range pattern4:pattern4];
+        SEL p4Sel = sel_registerName("fillBuffer:range:pattern4:");
+        if ([bl respondsToSelector:p4Sel]) {
+            reinterpret_cast<void (*)(id, SEL, id, NSRange, uint32_t)>(objc_msgSend)(bl, p4Sel, unwrapped, range, pattern4);
+        } else {
+            [bl fillBuffer:unwrapped range:range value:static_cast<uint8_t>(pattern4 & 0xffu)];
+        }
     }];
 }
 - (void)optimizeContentsForGPUAccess:(id<MTLTexture>)texture {
@@ -3092,36 +3090,36 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     [self pushBlit:^(NVMTLBlitCommandEncoder *bl) { [bl optimizeIndirectCommandBuffer:indirectCommandBuffer withRange:range]; }];
 }
 
-// The device reports supportsRaytracing = NO.
+// Acceleration structure stubs (RT not enabled on device)
 - (void)buildAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure
                         descriptor:(MTL4AccelerationStructureDescriptor *)descriptor
                      scratchBuffer:(MTL4BufferRange)scratchBuffer {
-    [_cmdBuf recordError:@"This device does not support ray tracing"];
+    (void)accelerationStructure; (void)descriptor; (void)scratchBuffer;
 }
 - (void)refitAccelerationStructure:(id<MTLAccelerationStructure>)sourceAccelerationStructure
                         descriptor:(MTL4AccelerationStructureDescriptor *)descriptor
                        destination:(nullable id<MTLAccelerationStructure>)destinationAccelerationStructure
                      scratchBuffer:(MTL4BufferRange)scratchBuffer {
-    [_cmdBuf recordError:@"This device does not support ray tracing"];
+    (void)sourceAccelerationStructure; (void)descriptor; (void)destinationAccelerationStructure; (void)scratchBuffer;
 }
 - (void)refitAccelerationStructure:(id<MTLAccelerationStructure>)sourceAccelerationStructure
                         descriptor:(MTL4AccelerationStructureDescriptor *)descriptor
                        destination:(nullable id<MTLAccelerationStructure>)destinationAccelerationStructure
                      scratchBuffer:(MTL4BufferRange)scratchBuffer
                            options:(MTLAccelerationStructureRefitOptions)options {
-    [_cmdBuf recordError:@"This device does not support ray tracing"];
+    (void)sourceAccelerationStructure; (void)descriptor; (void)destinationAccelerationStructure; (void)scratchBuffer; (void)options;
 }
 - (void)copyAccelerationStructure:(id<MTLAccelerationStructure>)sourceAccelerationStructure
           toAccelerationStructure:(id<MTLAccelerationStructure>)destinationAccelerationStructure {
-    [_cmdBuf recordError:@"This device does not support ray tracing"];
+    (void)sourceAccelerationStructure; (void)destinationAccelerationStructure;
 }
 - (void)writeCompactedAccelerationStructureSize:(id<MTLAccelerationStructure>)accelerationStructure
                                        toBuffer:(MTL4BufferRange)buffer {
-    [_cmdBuf recordError:@"This device does not support ray tracing"];
+    (void)accelerationStructure; (void)buffer;
 }
 - (void)copyAndCompactAccelerationStructure:(id<MTLAccelerationStructure>)sourceAccelerationStructure
                     toAccelerationStructure:(id<MTLAccelerationStructure>)destinationAccelerationStructure {
-    [_cmdBuf recordError:@"This device does not support ray tracing"];
+    (void)sourceAccelerationStructure; (void)destinationAccelerationStructure;
 }
 
 // Barriers, Fences, Timestamps, Debug
@@ -3159,11 +3157,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     id unwrappedHeap = nvmtlUnwrapProxy(counterHeap);
     if (!unwrappedHeap || ![unwrappedHeap isKindOfClass:[NVMTL4CounterHeap class]]) return;
     auto *heap = static_cast<NVMTL4CounterHeap *>(unwrappedHeap);
-    if (index >= heap.count) return;
-    id<MTLCounterSampleBuffer> samples = heap.samples;
+    if (index >= heap.count || heap.backingGpuVa == 0u) return;
+    const uint64_t va = heap.backingGpuVa + static_cast<uint64_t>(index) * 16ull;
+    NVMTLBuffer *backing = heap.backingBuffer;
     const BOOL barrier = (granularity == MTL4TimestampGranularityPrecise);
     [self pushCompute:^(NVMTLComputeCommandEncoder *enc) {
-        [enc sampleCountersInBuffer:samples atSampleIndex:index withBarrier:barrier];
+        [enc nvSampleTimestampAtVa:va backingRes:backing barrier:barrier];
     }];
 }
 - (void)insertDebugSignpost:(NSString *)string {
@@ -3182,26 +3181,30 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     if (_ended) return;
     _ended = YES;
     _snapPipeline = nil;
+    _snapArgTable = nil;
     NVMTL4CommandBuffer *cb = _cmdBuf;
-    // Shared, so that copying the block does not copy the commands.
-    const auto recording = std::make_shared<const std::vector<NVMTL4UnifiedOp>>(std::move(_ops));
+    const auto ops = std::make_shared<const std::vector<NVMTL4UnifiedOp>>(std::move(_ops));
+    const auto snaps =
+        std::make_shared<const std::vector<std::shared_ptr<const NVMTL4ArgTableSnapshot>>>(std::move(_snaps));
     NSString *lbl = [_label copy];
-    const uint64_t est = 256u + recording->size() * 64u;
+    const uint64_t est = 256u + ops->size() * 64u;
     if (cb) {
         [cb appendPassBlock:^(NVMTLCommandBuffer *backingCb) {
             NVMTLComputeCommandEncoder *compEnc = nil;
             NVMTLBlitCommandEncoder *blitEnc = nil;
+            NVMTL4AppliedSlotMasks compMasks {};
             auto closeActive = [&]() {
                 if (compEnc) {
                     [compEnc endEncoding];
                     compEnc = nil;
+                    compMasks = {};
                 }
                 if (blitEnc) {
                     [blitEnc endEncoding];
                     blitEnc = nil;
                 }
             };
-            for (const NVMTL4UnifiedOp &op : *recording) {
+            for (const NVMTL4UnifiedOp &op : *ops) {
                 if (op.kind != NVMTL4UnifiedSubKind::BlitBlock) {
                     if (blitEnc) {
                         [blitEnc endEncoding];
@@ -3223,11 +3226,13 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
                     case NVMTL4UnifiedSubKind::ComputeSetPipeline:
                         [compEnc setComputePipelineState:op.pso];
                         break;
-                    case NVMTL4UnifiedSubKind::ComputeBindSlot:
-                        bindComputeSlot(compEnc, op.slot, static_cast<uint32_t>(op.tgIndex), op.object, op.offset);
+                    case NVMTL4UnifiedSubKind::ComputeApplyArgTable:
+                        if ((*snaps)[op.snapIdx]) {
+                            applyArgTableToComputeEncoder(compEnc, *(*snaps)[op.snapIdx], &compMasks);
+                        }
                         break;
                     case NVMTL4UnifiedSubKind::ComputeSetToolsBuf:
-                        [compEnc setBuffer:op.buffer offset:op.offset atIndex:op.tgIndex];
+                        [compEnc nvApplyRawBufferVa:op.addr0 length:0u atIndex:op.tgIndex];
                         break;
                     case NVMTL4UnifiedSubKind::ComputeSetTgMem:
                         [compEnc setThreadgroupMemoryLength:op.tgLength atIndex:op.tgIndex];
@@ -3239,12 +3244,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
                         [compEnc dispatchThreads:op.size0 threadsPerThreadgroup:op.size1];
                         break;
                     case NVMTL4UnifiedSubKind::ComputeDispatchIndirect:
-                        [compEnc dispatchThreadgroupsWithIndirectBuffer:op.buffer
-                                                   indirectBufferOffset:op.offset
-                                                  threadsPerThreadgroup:op.size1];
+                        [compEnc nvDispatchThreadgroupsWithIndirectBufferVa:op.addr0 threadsPerThreadgroup:op.size1];
                         break;
                     case NVMTL4UnifiedSubKind::ComputeBarrier:
-                        [compEnc memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                        [compEnc nvBarrierWithFullFlush];
                         break;
                     case NVMTL4UnifiedSubKind::ComputeBlock:
                         if (op.compOp) op.compOp(compEnc);
@@ -3279,6 +3282,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     _currentPipeline = nil;
     _currentArgTable = nil;
     _snapPipeline = nil;
+    _snapArgTable = nil;
 }
 
 @end
@@ -3345,13 +3349,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     if (!_recordError) {
         _recordError = message ? [message copy] : @"Metal 4 command buffer recording error";
     }
-}
-
-- (nullable NVMTLBuffer *)bufferForAddress:(uint64_t)address offset:(NSUInteger *)offset purpose:(NSString *)purpose {
-    NVMTLBuffer *buffer = address ? [_nvDevice bufferForGpuAddress:address offset:offset] : nil;
-    if (!buffer)
-        [self recordError:[NSString stringWithFormat:@"No buffer contains the %@ address 0x%llx", purpose, address]];
-    return buffer;
 }
 
 - (void)beginInternalWithAllocator:(id<MTL4CommandAllocator>)allocator
@@ -3450,12 +3447,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     id unwrappedHeap = nvmtlUnwrapProxy(counterHeap);
     if (!unwrappedHeap || ![unwrappedHeap isKindOfClass:[NVMTL4CounterHeap class]]) return;
     auto *heap = static_cast<NVMTL4CounterHeap *>(unwrappedHeap);
-    if (index >= heap.count) return;
-    id<MTLCounterSampleBuffer> samples = heap.samples;
+    if (index >= heap.count || heap.backingGpuVa == 0u) return;
+    const uint64_t va = heap.backingGpuVa + static_cast<uint64_t>(index) * 16ull;
+    NVMTLBuffer *backing = heap.backingBuffer;
     [self appendPassBlock:^(NVMTLCommandBuffer *cb) {
-        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-        [blit sampleCountersInBuffer:samples atSampleIndex:index withBarrier:YES];
-        [blit endEncoding];
+        [cb nvEncodeTimestampAtVa:va backingRes:backing barrier:YES];
     } estBytes:64u];
 }
 
@@ -3468,21 +3464,23 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     if (!unwrappedHeap || ![unwrappedHeap isKindOfClass:[NVMTL4CounterHeap class]]) return;
     auto *heap = static_cast<NVMTL4CounterHeap *>(unwrappedHeap);
     if (range.length == 0u || range.location > heap.count || range.length > heap.count - range.location) return;
-    NSUInteger offset = 0u;
-    NVMTLBuffer *destination = [self bufferForAddress:bufferRange.bufferAddress
-                                               offset:&offset
-                                              purpose:@"counter destination"];
-    if (!destination) return;
-    id<MTLCounterSampleBuffer> samples = heap.samples;
+    if (heap.backingGpuVa == 0u || bufferRange.bufferAddress == 0u) return;
+    const uint64_t srcVa = heap.backingGpuVa + static_cast<uint64_t>(range.location) * 16ull;
+    const uint64_t dstVa = bufferRange.bufferAddress;
+    const uint32_t count = static_cast<uint32_t>(range.length);
+    NVMTLBuffer *backing = heap.backingBuffer;
     [self appendPassBlock:^(NVMTLCommandBuffer *cb) {
-        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-        if (fenceToWait) [blit waitForFence:fenceToWait];
-        [blit resolveCounters:samples
-                      inRange:range
-            destinationBuffer:static_cast<id<MTLBuffer>>(destination)
-            destinationOffset:offset];
-        if (fenceToUpdate) [blit updateFence:fenceToUpdate];
-        [blit endEncoding];
+        if (fenceToWait) {
+            id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+            [bl waitForFence:fenceToWait];
+            [bl endEncoding];
+        }
+        [cb nvEncodeResolveTimestampsFromVa:srcVa toVa:dstVa count:count backingRes:backing];
+        if (fenceToUpdate) {
+            id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+            [bl updateFence:fenceToUpdate];
+            [bl endEncoding];
+        }
     } estBytes:96u];
 }
 
@@ -3518,6 +3516,7 @@ API_AVAILABLE(macos(26.0))
     NSString *_label;
     dispatch_queue_t _feedbackQueue;
     std::mutex _queueLock;
+    NSMutableArray<id<MTLResidencySet>> *_residencySets;
     __weak id<MTL4CommandBuffer> _lastCommittedCb4;
     uint64_t _lastCommittedGen;
 }
@@ -3553,6 +3552,7 @@ API_AVAILABLE(macos(26.0))
     _feedbackQueue = (descriptor && descriptor.feedbackQueue)
                          ? descriptor.feedbackQueue
                          : dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    _residencySets = [[NSMutableArray alloc] initWithCapacity:8];
     _lastCommittedCb4 = nil;
     _lastCommittedGen = 0u;
     return self;
@@ -3623,6 +3623,9 @@ preprocessHandler:(nullable void (^)(void))preprocessHandler {
         return;
     }
     NVMTLCommandBuffer *backingCb = static_cast<NVMTLCommandBuffer *>(unwrappedCb);
+    for (id<MTLResidencySet> rs in _residencySets) {
+        [backingCb useResidencySet:rs];
+    }
     for (NSUInteger i = 0u; i < count; ++i) {
         id<MTL4CommandBuffer> cb4 = commandBuffers[i];
         if (!cb4) {
@@ -3699,6 +3702,9 @@ preprocessHandler:(nullable void (^)(void))preprocessHandler {
     id unwrapped = nvmtlUnwrapProxy(residencySet);
     if (!unwrapped) return;
     std::lock_guard<std::mutex> lock(_queueLock);
+    if (![_residencySets containsObject:unwrapped]) {
+        [_residencySets addObject:unwrapped];
+    }
     [_backingQueue addResidencySet:unwrapped];
 }
 
@@ -3713,6 +3719,7 @@ preprocessHandler:(nullable void (^)(void))preprocessHandler {
     id unwrapped = nvmtlUnwrapProxy(residencySet);
     if (!unwrapped) return;
     std::lock_guard<std::mutex> lock(_queueLock);
+    [_residencySets removeObject:unwrapped];
     [_backingQueue removeResidencySet:unwrapped];
 }
 
@@ -3759,130 +3766,6 @@ preprocessHandler:(nullable void (^)(void))preprocessHandler {
                           operations:(const MTL4CopySparseBufferMappingOperation[])operations
                                count:(NSUInteger)count {
     (void)sourceBuffer; (void)destinationBuffer; (void)operations; (void)count;
-}
-
-@end
-
-// ============================================================================
-// MARK: - NVMTL4TextureViewPool
-// ============================================================================
-
-API_AVAILABLE(macos(26.0))
-@interface NVMTL4TextureViewPool : NSObject <MTLTextureViewPool>
-- (nullable instancetype)initWithDevice:(NVMTLDevice *)device
-                             descriptor:(MTLResourceViewPoolDescriptor *)descriptor
-                                  error:(NSError *_Nullable *_Nullable)error;
-@end
-
-// Owns consecutive descriptors, so that a shader can index the views from baseResourceID.
-@implementation NVMTL4TextureViewPool {
-    NVMTLDevice *_nvDevice;
-    NSString *_label;
-    uint32_t _firstSlot;
-    std::vector<NVMTLTexture *> _views;
-    std::mutex _lock;
-}
-
-- (nullable instancetype)initWithDevice:(NVMTLDevice *)device
-                             descriptor:(MTLResourceViewPoolDescriptor *)descriptor
-                                  error:(NSError *_Nullable *_Nullable)error {
-    self = [super init];
-    if (!self)
-        return nil;
-    const NSUInteger count = descriptor.resourceViewCount;
-    _firstSlot = count <= UINT32_MAX ? [device allocTicSlots:static_cast<uint32_t>(count)] : 0u;
-    if (!_firstSlot) {
-        assignError(error, 10, @"The device has no room for that many texture views");
-        return nil;
-    }
-    _nvDevice = device;
-    _label = [descriptor.label copy];
-    _views.resize(count);
-    return self;
-}
-
-- (void)dealloc {
-    for (size_t i = 0u; i < _views.size(); ++i) {
-        [self forgetView:i];
-        [_nvDevice freeTicSlot:_firstSlot + static_cast<uint32_t>(i)];
-    }
-}
-
-- (void)forgetView:(size_t)index {
-    if (NVMTLTexture *view = _views[index])
-        [_nvDevice unregisterDescriptorHandle:[view textureHandleForSlot:_firstSlot + static_cast<uint32_t>(index)]];
-    _views[index] = nil;
-}
-
-- (id<MTLDevice>)device {
-    return static_cast<id<MTLDevice>>(_nvDevice);
-}
-- (nullable NSString *)label {
-    return _label;
-}
-- (NSUInteger)resourceViewCount {
-    return _views.size();
-}
-- (MTLResourceID)baseResourceID {
-    return {_firstSlot};
-}
-
-- (MTLResourceID)setTextureView:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
-    id object = nvmtlUnwrapProxy(texture);
-    std::lock_guard<std::mutex> lock(_lock);
-    if (index >= _views.size() || ![object isKindOfClass:[NVMTLTexture class]])
-        return {};
-    NVMTLTexture *view = object;
-    const uint32_t slot = _firstSlot + static_cast<uint32_t>(index);
-    const uint32_t handle = [view textureHandleForSlot:slot];
-    [self forgetView:index];
-    _views[index] = view;
-    [_nvDevice copyTicSlot:view.shaderTextureHandle & NV_TEXTURE_HANDLE_TIC_MASK toSlot:slot];
-    [_nvDevice registerDescriptorObject:view handle:handle];
-    return {handle};
-}
-
-- (MTLResourceID)setTextureView:(id<MTLTexture>)texture
-                     descriptor:(MTLTextureViewDescriptor *)descriptor
-                        atIndex:(NSUInteger)index {
-    return [self setTextureView:[texture newTextureViewWithDescriptor:descriptor] atIndex:index];
-}
-
-- (MTLResourceID)setTextureViewFromBuffer:(id<MTLBuffer>)buffer
-                               descriptor:(MTLTextureDescriptor *)descriptor
-                                   offset:(NSUInteger)offset
-                              bytesPerRow:(NSUInteger)bytesPerRow
-                                  atIndex:(NSUInteger)index {
-    return [self setTextureView:[buffer newTextureWithDescriptor:descriptor offset:offset bytesPerRow:bytesPerRow]
-                        atIndex:index];
-}
-
-- (MTLResourceID)copyResourceViewsFromPool:(id<MTLResourceViewPool>)sourcePool
-                               sourceRange:(NSRange)sourceRange
-                          destinationIndex:(NSUInteger)destinationIndex {
-    id object = nvmtlUnwrapProxy(sourcePool);
-    if (![object isKindOfClass:[NVMTL4TextureViewPool class]] || !sourceRange.length)
-        return {};
-    auto *source = static_cast<NVMTL4TextureViewPool *>(object);
-    std::vector<NVMTLTexture *> views;
-    {
-        std::lock_guard<std::mutex> lock(source->_lock);
-        if (sourceRange.location > source->_views.size() ||
-            sourceRange.length > source->_views.size() - sourceRange.location)
-            return {};
-        const auto first = source->_views.begin() + static_cast<ptrdiff_t>(sourceRange.location);
-        views.assign(first, first + static_cast<ptrdiff_t>(sourceRange.length));
-    }
-    if (destinationIndex > _views.size() || views.size() > _views.size() - destinationIndex)
-        return {};
-    MTLResourceID result {};
-    for (size_t i = 0u; i < views.size(); ++i) {
-        const MTLResourceID identifier =
-            [self setTextureView:static_cast<id<MTLTexture>>(views[i]) atIndex:destinationIndex + i];
-        if (!i)
-            result = identifier;
-    }
-    return result;
 }
 
 @end
@@ -4037,7 +3920,7 @@ id<MTL4Compiler> _Nullable NVMTL4CreateCompiler(NVMTLDevice *device,
         }
         return nil;
     }
-    return [[NVMTL4Compiler alloc] initWithDevice:device descriptor:descriptor];
+    return [[NVMTL4Compiler alloc] initWithDevice:device descriptor:descriptor error:error];
 }
 
 id<MTL4CounterHeap> _Nullable NVMTL4CreateCounterHeap(NVMTLDevice *device,
@@ -4081,26 +3964,20 @@ id<MTL4PipelineDataSetSerializer> _Nullable NVMTL4CreatePipelineDataSetSerialize
     return [[NVMTL4PipelineDataSetSerializer alloc] initWithDevice:device descriptor:descriptor];
 }
 
-id<MTLTextureViewPool> _Nullable NVMTL4CreateTextureViewPool(NVMTLDevice *device,
-                                                             MTLResourceViewPoolDescriptor *descriptor,
-                                                             NSError *_Nullable *_Nullable error) {
-    if (@available(macOS 26.0, *)) {
-    } else {
-        if (error) {
-            *error = nvmtlMacOS26RequiredError();
-        }
-        return nil;
-    }
-    return [[NVMTL4TextureViewPool alloc] initWithDevice:device descriptor:descriptor error:error];
-}
-
 id<MTLFunctionHandle> _Nullable NVMTL4FunctionHandleForBinaryFunction(NVMTLDevice *device,
                                                                       id<MTL4BinaryFunction> function) {
     if (@available(macOS 26.0, *)) {
     } else {
         return nil;
     }
-    return [device functionHandleWithFunction:NVMTL4UnderlyingFunction(function)];
+    if (!device || !function || !function.name) {
+        return nil;
+    }
+    const uint64_t fid = nvair_visible_function_id(function.name.UTF8String, nullptr, 0u, nullptr, 0u);
+    return static_cast<id<MTLFunctionHandle>>([[NVMTLFunctionHandle alloc] initWithFunctionType:function.functionType
+                                                                                           name:function.name
+                                                                                         device:device
+                                                                                     functionId:fid]);
 }
 
 #pragma clang diagnostic pop

@@ -10,7 +10,6 @@
 #include <algorithm>
 #include <bit>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <tuple>
@@ -1163,8 +1162,7 @@ bool nvair_opt_promote_const_scratch_to_rodata(nir_shader *nir,
             gload->num_components = static_cast<uint8_t>(comps);
             gload->src[0] = nir_src_for_ssa(gaddr);
             nir_intrinsic_set_align(gload, al, 0u);
-            nir_intrinsic_set_access(
-                gload, static_cast<gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_RESTRICT));
+            nir_intrinsic_set_access(gload, static_cast<gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER));
             nir_def_init(&gload->instr, &gload->def, comps, bits);
             nir_builder_instr_insert(&b, &gload->instr);
             nir_def_replace(&intrin->def, &gload->def);
@@ -1304,7 +1302,8 @@ static bool mergeScratchStores(nir_intrinsic_instr *left, nir_intrinsic_instr *r
     return true;
 }
 
-// Warp-interleaved scratch can use shared memory only when the shader leaves it unused.
+// Lower bounded dynamic per-thread scratch in compute shaders with zero shared memory usage
+// into bank-conflict-free stride-32 warp-interleaved SMEM; fail-closed to SLM otherwise.
 bool nvair_opt_lower_scratch_to_smem(nir_shader *nir,
                                      const struct nv_device_info &dev,
                                      const NVAirReflection &refl,
@@ -1952,71 +1951,6 @@ static bool strip_mine_loop(nir_shader *nir, nir_loop *loop) {
     return true;
 }
 
-unsigned nvair_opt_global_chunks(nir_shader *shader, uint32_t max_buf_align) {
-    nir_load_store_vectorize_options options {};
-    options.modes = nir_var_mem_global;
-    options.cb_data = &max_buf_align;
-    options.callback = [](unsigned mul,
-                          unsigned offset,
-                          unsigned bits,
-                          unsigned count,
-                          int64_t hole,
-                          nir_intrinsic_instr *low,
-                          nir_intrinsic_instr *high,
-                          void *cb_data) {
-        const unsigned bytes = count * (bits / CHAR_BIT);
-        unsigned combined_align = nir_combined_align(mul, offset);
-        const uint32_t max_align = cb_data ? *static_cast<const uint32_t *>(cb_data) : 0u;
-        if (max_align != 0u) {
-            combined_align = std::min<unsigned>(combined_align, max_align);
-        }
-        return hole <= 0 &&
-               (count <= 4 || std::has_single_bit(count)) &&
-               bytes <= sizeof(uint32_t) * 4 &&
-               bytes <= combined_align &&
-               !((nir_intrinsic_access(low) | nir_intrinsic_access(high)) & (ACCESS_VOLATILE | ACCESS_COHERENT));
-    };
-    nir_opt_load_store_vectorize(shader, &options);
-
-    // The backend recovers alignment from address arithmetic. Freeze the selected widths before splitting.
-    unsigned triples = 0;
-    bool split = false;
-    nir_foreach_block(block, nir_shader_get_entrypoint(shader)) {
-        nir_foreach_instr(ins, block) {
-            if (ins->type != nir_instr_type_intrinsic)
-                continue;
-            auto *op = nir_instr_as_intrinsic(ins);
-            if (op->intrinsic != nir_intrinsic_load_global && op->intrinsic != nir_intrinsic_load_global_constant)
-                continue;
-            nir_intrinsic_set_access(op,
-                                     static_cast<gl_access_qualifier>(nir_intrinsic_access(op) | ACCESS_KEEP_SCALAR));
-            split |= !std::has_single_bit(unsigned(op->num_components));
-#ifdef DEBUG
-            triples += op->num_components == 3;
-#endif
-        }
-    }
-    if (split) {
-        nir_lower_mem_access_bit_sizes_options exact {};
-        exact.modes = static_cast<nir_variable_mode>(nir_var_mem_global | nir_var_mem_constant);
-        exact.callback = [](nir_intrinsic_op op,
-                            uint8_t bytes,
-                            uint8_t bits,
-                            uint32_t,
-                            uint32_t,
-                            bool,
-                            gl_access_qualifier,
-                            const void *) {
-            auto count = static_cast<uint8_t>(bytes * CHAR_BIT / bits);
-            if (op == nir_intrinsic_load_global || op == nir_intrinsic_load_global_constant)
-                count = std::bit_floor(count);
-            return nir_mem_access_size_align {count, bits, 1, nir_mem_access_shift_method_scalar};
-        };
-        nir_lower_mem_access_bit_sizes(shader, &exact);
-    }
-    return triples;
-}
-
 static constexpr auto kImmutableAccess = static_cast<gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
 
 static bool pipeline_shared_reads(nir_shader *shader, nir_loop *loop) {
@@ -2082,16 +2016,14 @@ static bool pipeline_shared_reads(nir_shader *shader, nir_loop *loop) {
                     return false;
                 shared.push_back(instr);
                 continue;
-            case nir_intrinsic_load_global_nv: {
-                const auto acc = nir_intrinsic_access(op);
+            case nir_intrinsic_load_global_nv:
                 if (barriers ||
-                    (acc && (acc & ~ACCESS_RESTRICT) != kImmutableAccess) ||
+                    (nir_intrinsic_access(op) && nir_intrinsic_access(op) != kImmutableAccess) ||
                     op->def.num_components != 1 ||
                     op->def.bit_size != 32)
                     return false;
                 ++loads;
                 break;
-            }
             case nir_intrinsic_ldc_nv:
                 if (!nir_src_is_const(op->src[0]) ||
                     !nir_src_is_const(op->src[1]) ||
@@ -2399,8 +2331,7 @@ static nir_def *bounded_word(nir_builder &b, nir_def *addr, nir_def *condition, 
         base = add->src[0].src.ssa;
     }
     auto *length = nir_channel(&b, len.src.ssa, len.swizzle[0]);
-    if ((access & (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_VOLATILE | ACCESS_COHERENT)) ==
-        kImmutableAccess) {
+    if (access == kImmutableAccess) {
         _nir_load_global_constant_bounded_indices idx {};
         idx.access = access;
         idx.align_mul = width;
@@ -2465,8 +2396,7 @@ static bool predicate_zero_load(nir_builder &b, nir_if *branch, const uint32_t *
         load->src[0].ssa->bit_size != 64)
         return false;
     const auto flags = nir_intrinsic_access(load);
-    const auto base_flags = static_cast<gl_access_qualifier>(flags & ~ACCESS_RESTRICT);
-    if (base_flags && base_flags != ACCESS_CAN_REORDER && base_flags != kImmutableAccess)
+    if (flags && flags != ACCESS_CAN_REORDER && flags != kImmutableAccess)
         return false;
     // Store vectorization cannot see an intervening bounded or predicated mutable read.
     const bool immutable = load->intrinsic == nir_intrinsic_load_global_constant || (flags & ACCESS_CAN_REORDER);
@@ -2499,7 +2429,7 @@ static bool predicate_zero_load(nir_builder &b, nir_if *branch, const uint32_t *
     // The LDG predicate suppresses the memory access and returns all-zero bits when false.
     b.cursor = nir_before_cf_node(&branch->cf_node);
     auto *addr = load->src[0].ssa;
-    const auto access = immutable ? static_cast<gl_access_qualifier>(flags | kImmutableAccess) : flags;
+    const auto access = immutable ? kImmutableAccess : flags;
     // Keep loop predicates explicit so read-ahead can mask the final iteration.
     auto *val = branch->cf_node.parent->type == nir_cf_node_function
                     ? bounded_word(b, addr, branch->condition.ssa, access)
@@ -2806,6 +2736,10 @@ static RootBufTrace trace_root_buf_origin(nir_def *def,
     return res;
 }
 
+// Fragment helper lanes execute global loads when gr_gpcs_tpcs_sm_disp_ctrl bit 3 is clear
+// (required for derivatives/R2UR, matching NVK). Metal shaders such as QuartzCore's
+// buffer_image_blit_frag_lpf can compute negative edge offsets on helper pixels (e.g. floor(uv) = -1),
+// faulting on the unmapped page before the buffer unless guarded by a predicated LDG (SM73+).
 static bool extract_root_cbuf_field64(const nir_intrinsic_instr *intr,
                                       uint32_t expected_comps,
                                       uint32_t expected_bits,
@@ -2837,32 +2771,6 @@ static nir_def *strip_scalar_movs(nir_def *def) {
         def = alu->src[0].src.ssa;
     }
     return def;
-}
-
-static bool is_fragment_interlock_addr(nir_def *def) {
-    def = strip_scalar_movs(def);
-    if (!def || def->bit_size != 64u || def->num_components != 1u || !nir_def_is_alu(def)) {
-        return false;
-    }
-    const nir_alu_instr *alu = nir_def_as_alu(def);
-    if (alu->op != nir_op_iadd) {
-        return false;
-    }
-    for (int side = 0; side < 2; ++side) {
-        nir_def *s = strip_scalar_movs(alu->src[side].src.ssa);
-        if (!s || !nir_def_is_intrinsic(s)) {
-            continue;
-        }
-        const nir_intrinsic_instr *intr = nir_def_as_intrinsic(s);
-        if (intr->intrinsic == nir_intrinsic_ldc_nv &&
-            nir_src_is_const(intr->src[0]) &&
-            nir_src_as_uint(intr->src[0]) == NV_FRAGMENT_INTERLOCK_CBUF_INDEX &&
-            nir_src_is_const(intr->src[1]) &&
-            nir_src_as_uint(intr->src[1]) + static_cast<uint64_t>(nir_intrinsic_base(intr)) == 0ull) {
-            return true;
-        }
-    }
-    return false;
 }
 
 static bool extract_direct_root_buf_slot(nir_def *def, uint32_t *out_slot) {
@@ -3072,10 +2980,6 @@ static bool extract_u32_scaled_offset(nir_def *canon_base, uint32_t slot, nir_de
     return false;
 }
 
-// Fragment helper lanes execute global loads when gr_gpcs_tpcs_sm_disp_ctrl bit 3 is clear
-// (required for derivatives/R2UR, matching NVK). Metal shaders such as QuartzCore's
-// buffer_image_blit_frag_lpf can compute negative edge offsets on helper pixels (e.g. floor(uv) = -1),
-// faulting on the unmapped page before the buffer unless guarded by a predicated LDG (SM73+).
 bool nvair_opt_bounds_check_frag_global_loads(nir_shader *nir, size_t rodata_size) {
     if (!nir || nir->info.stage != MESA_SHADER_FRAGMENT) {
         return false;
@@ -3161,6 +3065,7 @@ bool nvair_opt_bounds_check_frag_global_loads(nir_shader *nir, size_t rodata_siz
             return h ^ (std::hash<uint32_t> {}(k.slot) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2));
         }
     };
+
     struct IdxBoundKey {
         uint32_t slot;
         uint32_t total_end;
@@ -3309,6 +3214,9 @@ bool nvair_opt_bounds_check_frag_global_loads(nir_shader *nir, size_t rodata_siz
                     !is_nv) {
                     continue;
                 }
+                if (nir_intrinsic_has_access(intr) && (nir_intrinsic_access(intr) & ACCESS_VOLATILE)) {
+                    continue;
+                }
                 const unsigned comps = intr->def.num_components;
                 const unsigned bits = intr->def.bit_size;
                 if (bits < 8u || (bits % 8u) != 0u || comps == 0u) {
@@ -3338,12 +3246,6 @@ bool nvair_opt_bounds_check_frag_global_loads(nir_shader *nir, size_t rodata_siz
 
                 int64_t const_off = 0;
                 nir_def *canon_base = has_uaddr ? nullptr : decompose_const_offset(addr, base_imm, const_off);
-                if (!has_uaddr && !is_nv && nir_intrinsic_has_access(intr) &&
-                    (nir_intrinsic_access(intr) & ACCESS_VOLATILE) != 0u &&
-                    is_fragment_interlock_addr(canon_base)) {
-                    // Driver-synthesized fragment interlock ticket poll load from dedicated cbuf.
-                    continue;
-                }
                 uint32_t ro_max_off = 0u;
                 if (!has_uaddr && rodata_size > 0u && is_clamped_rodata_addr(canon_base, &ro_max_off) &&
                     const_off >= 0 &&
@@ -4888,7 +4790,7 @@ uint32_t nvair_opt_coalesce_ldsm(nir_shader *nir) {
         }
     }
     if (mmas.empty()) {
-        return 0u;
+        return false;
     }
 
     std::unordered_set<nir_instr *> erased;

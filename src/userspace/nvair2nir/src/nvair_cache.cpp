@@ -6,7 +6,6 @@
 //
 
 #include "nvair_internal.hpp"
-#include "nvair2nir/binding_types.hpp"
 #include "../../nv_device_profile.h"
 #include "compiler/shader_enums.h"
 
@@ -18,28 +17,41 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
-#include <memory>
+#include <list>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
+#ifdef __APPLE__
 #include <CommonCrypto/CommonDigest.h>
-#include <dirent.h>
 #include <dispatch/dispatch.h>
+#endif
+
+#if defined(_WIN32)
+#include <direct.h>
+#include <io.h>
+#include <process.h>
+#include <sys/stat.h>
+#else
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <unistd.h>
+#endif
 
 namespace nvair {
 
 static constexpr uint32_t kCacheMagic = 0x4E565343u;
-static constexpr uint32_t kCacheFormatVersion = 52u;
+static constexpr uint32_t kCacheFormatVersion = 53u;
 static constexpr uint8_t kEarlyFragmentTests = 1u << 1;
 static constexpr uint32_t kDiskCacheVersion = NVAIR_CODEGEN_REVISION;
 
+#ifdef __APPLE__
 using Sha256Ctx = CC_SHA256_CTX;
 
 static void sha256_init(Sha256Ctx &ctx) { CC_SHA256_Init(&ctx); }
@@ -55,18 +67,152 @@ static void sha256_update(Sha256Ctx &ctx, const void *data, size_t len) {
 }
 
 static void sha256_final(Sha256Ctx &ctx, uint8_t out[32]) { CC_SHA256_Final(out, &ctx); }
+#else
+struct Sha256Ctx {
+    uint32_t state[8];
+    uint64_t bitcount;
+    uint8_t buffer[64];
+};
+
+static constexpr uint32_t kSha256K[64] {
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+};
+
+static inline uint32_t rotr32(uint32_t x, uint32_t n) { return (x >> n) | (x << (32u - n)); }
+
+static void sha256_init(Sha256Ctx &ctx) {
+    ctx.state[0] = 0x6a09e667u;
+    ctx.state[1] = 0xbb67ae85u;
+    ctx.state[2] = 0x3c6ef372u;
+    ctx.state[3] = 0xa54ff53au;
+    ctx.state[4] = 0x510e527fu;
+    ctx.state[5] = 0x9b05688cu;
+    ctx.state[6] = 0x1f83d9abu;
+    ctx.state[7] = 0x5be0cd19u;
+    ctx.bitcount = 0;
+}
+
+static void sha256_transform(Sha256Ctx &ctx, const uint8_t block[64]) {
+    uint32_t w[64];
+    for (int i = 0; i < 16; ++i) {
+        w[i] = (static_cast<uint32_t>(block[i * 4 + 0]) << 24) |
+               (static_cast<uint32_t>(block[i * 4 + 1]) << 16) |
+               (static_cast<uint32_t>(block[i * 4 + 2]) << 8) |
+               static_cast<uint32_t>(block[i * 4 + 3]);
+    }
+    for (int i = 16; i < 64; ++i) {
+        const uint32_t s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        const uint32_t s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+
+    uint32_t a = ctx.state[0];
+    uint32_t b = ctx.state[1];
+    uint32_t c = ctx.state[2];
+    uint32_t d = ctx.state[3];
+    uint32_t e = ctx.state[4];
+    uint32_t f = ctx.state[5];
+    uint32_t g = ctx.state[6];
+    uint32_t h = ctx.state[7];
+
+    for (int i = 0; i < 64; ++i) {
+        const uint32_t s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+        const uint32_t ch = (e & f) ^ ((~e) & g);
+        const uint32_t t1 = h + s1 + ch + kSha256K[i] + w[i];
+        const uint32_t s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+        const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        const uint32_t t2 = s0 + maj;
+
+        h = g;
+        g = f;
+        f = e;
+        e = d + t1;
+        d = c;
+        c = b;
+        b = a;
+        a = t1 + t2;
+    }
+
+    ctx.state[0] += a;
+    ctx.state[1] += b;
+    ctx.state[2] += c;
+    ctx.state[3] += d;
+    ctx.state[4] += e;
+    ctx.state[5] += f;
+    ctx.state[6] += g;
+    ctx.state[7] += h;
+}
+
+static void sha256_update(Sha256Ctx &ctx, const void *data, size_t len) {
+    const auto *p = static_cast<const uint8_t *>(data);
+    size_t idx = static_cast<size_t>((ctx.bitcount >> 3) & 63u);
+    ctx.bitcount += static_cast<uint64_t>(len) << 3;
+
+    if (idx > 0 && idx + len >= 64) {
+        const size_t fill = 64 - idx;
+        std::memcpy(ctx.buffer + idx, p, fill);
+        sha256_transform(ctx, ctx.buffer);
+        p += fill;
+        len -= fill;
+        idx = 0;
+    }
+    while (len >= 64) {
+        sha256_transform(ctx, p);
+        p += 64;
+        len -= 64;
+    }
+    if (len > 0) {
+        std::memcpy(ctx.buffer + idx, p, len);
+    }
+}
+
+static void sha256_final(Sha256Ctx &ctx, uint8_t out[32]) {
+    uint8_t pad[64] {};
+    pad[0] = 0x80u;
+    const uint64_t bits = ctx.bitcount;
+    const size_t idx = static_cast<size_t>((bits >> 3) & 63u);
+    const size_t pad_len = (idx < 56) ? (56 - idx) : (120 - idx);
+    sha256_update(ctx, pad, pad_len);
+
+    uint8_t len_be[8];
+    for (int i = 0; i < 8; ++i) {
+        len_be[i] = static_cast<uint8_t>((bits >> (56 - i * 8)) & 0xFFu);
+    }
+    sha256_update(ctx, len_be, 8);
+
+    for (int i = 0; i < 8; ++i) {
+        out[i * 4 + 0] = static_cast<uint8_t>((ctx.state[i] >> 24) & 0xFFu);
+        out[i * 4 + 1] = static_cast<uint8_t>((ctx.state[i] >> 16) & 0xFFu);
+        out[i * 4 + 2] = static_cast<uint8_t>((ctx.state[i] >> 8) & 0xFFu);
+        out[i * 4 + 3] = static_cast<uint8_t>(ctx.state[i] & 0xFFu);
+    }
+}
+
+#endif
 
 static std::string hex_key(const uint8_t key[32]) {
     static const char kHex[] = "0123456789abcdef";
-    constexpr size_t keyBytes = sizeof(NVAirShaderResult::cache_key);
-    constexpr unsigned digitBits = 4;
-    constexpr unsigned digitMask = (1u << digitBits) - 1;
-    std::string s(keyBytes * 2, '0');
-    for (size_t i = 0; i < keyBytes; ++i) {
-        s[i * 2] = kHex[key[i] >> digitBits];
-        s[i * 2 + 1] = kHex[key[i] & digitMask];
+    std::string s(64, '0');
+    for (int i = 0; i < 32; ++i) {
+        s[static_cast<size_t>(i * 2 + 0)] = kHex[(key[i] >> 4) & 0xFu];
+        s[static_cast<size_t>(i * 2 + 1)] = kHex[key[i] & 0xFu];
     }
     return s;
+}
+
+static void make_dir_if_needed(const std::string &path) {
+#if defined(_WIN32)
+    _mkdir(path.c_str());
+#else
+    mkdir(path.c_str(), 0755);
+#endif
 }
 
 struct DiskHeader {
@@ -101,8 +247,6 @@ struct DiskHeader {
     uint32_t asm_size;
     NVAirReflection reflection;
 };
-
-static_assert(NVAIR_MAX_VARYINGS == MAX_VARYING);
 
 static bool valid_stage_io(NVAirStage stage, const NVAirStageIO &io) {
     const auto slot = io.semantic_slot;
@@ -148,7 +292,10 @@ static bool valid_cache_header(const DiskHeader &hdr, bool disk, size_t bytes, c
         hdr.code_size > kMaxSectionBytes ||
         hdr.rodata_size > kMaxSectionBytes ||
         hdr.asm_size > kMaxSectionBytes ||
-        bytes != sizeof(hdr) + hdr.code_size + hdr.rodata_size + hdr.asm_size ||
+        bytes != sizeof(hdr) +
+                     static_cast<size_t>(hdr.code_size) +
+                     static_cast<size_t>(hdr.rodata_size) +
+                     static_cast<size_t>(hdr.asm_size) ||
         hdr.matrix_usage > NVAIR_MATRIX_UNKNOWN ||
         r.max_threads_per_threadgroup > NVAIR_MAX_WORKGROUP_THREADS ||
         hdr.prefer_unsplit_single_warp > 1 ||
@@ -174,17 +321,15 @@ static bool valid_cache_header(const DiskHeader &hdr, bool disk, size_t bytes, c
     if (mesh && (local[0] > NVAIR_WARP_SIZE || local[1] != 1 || local[2] != 1))
         return false;
     auto validFlag = [](const bool &flag) { return *reinterpret_cast<const uint8_t *>(&flag) <= 1u; };
-    if (!validFlag(r.entry.group.fixed) ||
-        !validFlag(r.has_fixed_workgroup_size) ||
-        !nvair_cached_stage_matches(r.entry.stage, &r.entry.group, hdr.stage, &r, local) ||
-        (hdr.stage == NVAIR_STAGE_OBJECT &&
-         !nvair_object_storage_matches(&r.object_storage, &r, hdr.task_payload_smem_size, hdr.smem_size)))
+    if (!validFlag(r.has_fixed_workgroup_size))
+        return false;
+    if (!validFlag(r.stencil_reference.enabled) ||
+        (r.stencil_reference.enabled && (r.stage != NVAIR_STAGE_FRAGMENT || (hdr.flags & kEarlyFragmentTests))))
         return false;
     const auto &wg = r.workgroup_size;
     if (r.has_fixed_workgroup_size &&
         (!nvair_workgroup_threads(wg[0], wg[1], wg[2]) || !nvair_workgroup_fits(&r, wg[0], wg[1], wg[2])))
         return false;
-    uint32_t directSlots = 0;
     for (uint32_t i = 0; i < r.num_bindings; ++i) {
         const auto &b = r.bindings[i];
         uint32_t limit;
@@ -201,51 +346,25 @@ static bool valid_cache_header(const DiskHeader &hdr, bool disk, size_t bytes, c
             limit = NV_ROOT_CBUF_MAX_TG_BUFFERS;
             break;
         case NVAIR_BINDING_TEXTURE:
-            if (!validFlag(b.texture.is_depth))
-                return false;
             limit = NV_ROOT_CBUF_MAX_TEXTURES;
             break;
         case NVAIR_BINDING_SAMPLER:
             limit = NV_ROOT_CBUF_MAX_SAMPLERS;
             break;
-        case NVAIR_BINDING_OBJECT_PAYLOAD:
-            limit = 1;
-            break;
         default:
             return false;
         }
         if (b.slot >= limit ||
-            !validFlag(b.unused) ||
-            !valid_binding_type(b) ||
+            !b.array_size ||
             b.array_size > limit - b.slot ||
             b.access < NVAIR_ACCESS_READ ||
             b.access > NVAIR_ACCESS_SAMPLE ||
             !std::memchr(b.name, 0, sizeof(b.name)))
             return false;
-        if (b.kind == NVAIR_BINDING_BUFFER && b.address_space == NVAIR_ADDRESS_SPACE_DEVICE && b.array_size == 1)
-            directSlots |= 1u << b.slot;
     }
-    const uint32_t masks = r.disjoint_ro_buffer_mask | r.writable_buffer_mask;
-    if (!validFlag(r.stencil_reference.enabled) ||
-        !validFlag(r.uses_opencl_dispatch) ||
-        !validFlag(r.uses_base_draw) ||
-        (r.stencil_reference.enabled && (r.stage != NVAIR_STAGE_FRAGMENT || (hdr.flags & kEarlyFragmentTests))))
-        return false;
-    if (!validFlag(r.has_untracked_global_writes) ||
-        !validFlag(r.requires_disjoint_buffers) ||
-        (masks & ~directSlots) ||
-        (r.disjoint_ro_buffer_mask & r.writable_buffer_mask) ||
-        (r.has_untracked_global_writes && r.disjoint_ro_buffer_mask) ||
-        (r.requires_disjoint_buffers && (!r.disjoint_ro_buffer_mask || !r.writable_buffer_mask)) ||
-        (!compute && (masks || r.has_untracked_global_writes)))
-        return false;
-    uint32_t inputs = 0, outputs = 0;
     for (uint32_t i = 0; i < r.num_stage_ios; ++i) {
         const auto &io = r.stage_ios[i];
-        if (!validFlag(io.is_output) ||
-            !validFlag(io.is_per_primitive) ||
-            (io.is_output ? ++outputs > NVAIR_MAX_STAGE_OUTPUTS : ++inputs > NVAIR_MAX_VARYINGS) ||
-            !valid_stage_io(r.stage, io) ||
+        if (!valid_stage_io(r.stage, io) ||
             !io.components ||
             io.components > 4 ||
             io.interp > NVAIR_INTERP_FLAT ||
@@ -331,52 +450,7 @@ static void unpack_disk_header(const DiskHeader &hdr, CacheRecord &out_rec) {
     std::memcpy(out_rec.sph, hdr.sph, sizeof(out_rec.sph));
     std::memcpy(out_rec.gs_sph, hdr.gs_sph, sizeof(out_rec.gs_sph));
     out_rec.reflection = hdr.reflection;
-    out_rec.prefer_unsplit_single_warp = hdr.prefer_unsplit_single_warp;
-}
-
-bool ShaderCache::load(const uint8_t *key, CacheRecord &out) {
-    std::lock_guard lock(mutex);
-    for (auto it = entries.begin(); it != entries.end(); ++it) {
-        if (std::memcmp(it->key, key, sizeof(it->key)))
-            continue;
-        // Each caller owns its copy even if another thread immediately evicts the record.
-        out = it->record;
-        entries.splice(entries.begin(), entries, it);
-#ifdef DEBUG
-        if (count_hits)
-            ++memory_hits;
-#endif
-        return true;
-    }
-    return false;
-}
-
-void ShaderCache::store(const uint8_t *key, CacheRecord &&record) {
-    // Charge retained capacities, inline reflection, the string terminator and both list links.
-    const size_t charge = sizeof(Entry) +
-                          2 * sizeof(void *) +
-                          record.code.capacity() +
-                          record.rodata.capacity() +
-                          record.asm_str.capacity() +
-                          1;
-    if (charge > kByteBudget || record.code.empty())
-        return;
-    std::lock_guard lock(mutex);
-    for (auto it = entries.begin(); it != entries.end(); ++it) {
-        if (!std::memcmp(it->key, key, sizeof(it->key))) {
-            entries.splice(entries.begin(), entries, it);
-            return;
-        }
-    }
-    while (bytes > kByteBudget - charge) {
-        bytes -= entries.back().bytes;
-        entries.pop_back();
-    }
-    auto &entry = entries.emplace_front();
-    std::memcpy(entry.key, key, sizeof(entry.key));
-    entry.record = std::move(record);
-    entry.bytes = charge;
-    bytes += charge;
+    out_rec.prefer_unsplit_single_warp = hdr.prefer_unsplit_single_warp != 0;
 }
 
 void populate_cache_record(const NVAirShaderResult &res, CacheRecord &out_rec) {
@@ -459,38 +533,6 @@ void apply_cache_record(const CacheRecord &rec, NVAirShaderResult &out_res) {
     out_res.reflection = rec.reflection;
 }
 
-bool valid_function_constants(const NVAirFunctionConstant *constants, uint32_t count) {
-    if (!constants && count)
-        return false;
-    for (uint32_t i = 0; i < count; ++i) {
-        if (!constants[i].byte_size || constants[i].byte_size > sizeof(constants[i].data))
-            return false;
-    }
-    return true;
-}
-
-NVAirStatus select_library_function(
-    const uint8_t *&data, size_t &size, const char *name, NVAirStage &stage, std::string &err) {
-    if (!data || size < 4)
-        return NVAIR_ERR_INVALID_ARG;
-    if (std::memcmp(data, "MTLB", 4))
-        return NVAIR_OK;
-    std::vector<MetallibSlice> slices;
-    auto status = parse_metallib_container(data, size, slices, err);
-    if (status != NVAIR_OK)
-        return status;
-    for (const auto &slice : slices) {
-        if (name && *name && std::strcmp(slice.entry.name, name))
-            continue;
-        data = slice.bitcode_ptr;
-        size = slice.bitcode_size;
-        stage = slice.entry.stage;
-        return NVAIR_OK;
-    }
-    err = "Metallib function not found";
-    return NVAIR_ERR_ENTRY_NOT_FOUND;
-}
-
 void compute_compile_cache_key(uint8_t sm,
                                uint16_t chipset,
                                const uint8_t *bitcode,
@@ -507,15 +549,12 @@ void compute_compile_cache_key(uint8_t sm,
         sha256_update(ctx, bitcode, bitcode_size);
     }
     if (opts) {
-        auto hash_name = [&](const char *name) {
-            const char *value = name ? name : "";
-            sha256_update(ctx, value, std::strlen(value) + 1);
-        };
-        hash_name(opts->entry_name);
-        if (opts->stage_input)
+        if (opts->entry_name) {
+            sha256_update(ctx, opts->entry_name, std::strlen(opts->entry_name) + 1);
+        }
+        if (opts->stage_input) {
             sha256_update(ctx, opts->stage_input, sizeof(*opts->stage_input));
-        sha256_update(ctx, &opts->dump_nir, sizeof(opts->dump_nir));
-        sha256_update(ctx, &opts->skip_cache, sizeof(opts->skip_cache));
+        }
         sha256_update(ctx, opts->workgroup_size_override, sizeof(opts->workgroup_size_override));
         sha256_update(ctx, &opts->max_total_threads_per_threadgroup, sizeof(opts->max_total_threads_per_threadgroup));
         const uint8_t flags = (opts->force_sample_shading ? 1u : 0u) |
@@ -531,15 +570,24 @@ void compute_compile_cache_key(uint8_t sm,
         sha256_update(ctx, &opts->raytracing_runtime_size, sizeof(opts->raytracing_runtime_size));
         if (opts->raytracing_runtime_size)
             sha256_update(ctx, opts->raytracing_runtime, opts->raytracing_runtime_size);
-        sha256_update(ctx, &opts->assume_disjoint_ro_buffer_mask, sizeof(opts->assume_disjoint_ro_buffer_mask));
         auto hash_fconsts = [&](const NVAirFunctionConstant *fcs, uint32_t count) {
             if (!fcs || count == 0u) {
                 return;
             }
             for (uint32_t fi = 0u; fi < count; ++fi) {
                 const NVAirFunctionConstant &fc = fcs[fi];
-                const uint32_t sz = fc.byte_size;
-                sha256_update(ctx, &fc.index, sizeof(fc.index));
+                const uint32_t sz = std::min<uint32_t>(fc.byte_size, sizeof(fc.data));
+                sha256_update(ctx, &fc.is_named, sizeof(fc.is_named));
+                if (fc.is_named) {
+                    const size_t nlen = strnlen(fc.name, sizeof(fc.name));
+                    const uint32_t nlen32 = static_cast<uint32_t>(nlen);
+                    sha256_update(ctx, &nlen32, sizeof(nlen32));
+                    if (nlen > 0u) {
+                        sha256_update(ctx, fc.name, nlen);
+                    }
+                } else {
+                    sha256_update(ctx, &fc.index, sizeof(fc.index));
+                }
                 sha256_update(ctx, &sz, sizeof(sz));
                 if (sz > 0u) {
                     sha256_update(ctx, fc.data, sz);
@@ -552,7 +600,14 @@ void compute_compile_cache_key(uint8_t sm,
         if (opts->linked_functions && opts->num_linked_functions > 0) {
             for (uint32_t i = 0; i < opts->num_linked_functions; ++i) {
                 const NVAirLinkedFunction &lf = opts->linked_functions[i];
-                hash_name(lf.name);
+                if (lf.name) {
+                    sha256_update(ctx, lf.name, std::strlen(lf.name) + 1);
+                }
+                if (lf.entry_name && lf.entry_name[0]) {
+                    static const uint8_t kEnTag[2] {'E', 'N'};
+                    sha256_update(ctx, kEnTag, sizeof(kEnTag));
+                    sha256_update(ctx, lf.entry_name, std::strlen(lf.entry_name) + 1);
+                }
                 const uint64_t bsz = static_cast<uint64_t>(lf.bitcode_size);
                 sha256_update(ctx, &bsz, sizeof(bsz));
                 if (lf.bitcode && lf.bitcode_size > 0) {
@@ -595,6 +650,10 @@ void compute_compile_cache_key(uint8_t sm,
             sha256_update(ctx, kMbaTag, sizeof(kMbaTag));
             sha256_update(ctx, &opts->max_buffer_align, sizeof(opts->max_buffer_align));
         }
+        if (opts->disable_unwritten_readonly_opt) {
+            static const uint8_t kNroTag[4] {'N', 'R', 'O', 1u};
+            sha256_update(ctx, kNroTag, sizeof(kNroTag));
+        }
         if (opts->opencl_inline_dispatch) {
             static const uint8_t kCidTag[4] {'C', 'I', 'D', 1u};
             sha256_update(ctx, kCidTag, sizeof(kCidTag));
@@ -605,15 +664,35 @@ void compute_compile_cache_key(uint8_t sm,
             sha256_update(ctx, &opts->opencl_write_fmt_bits, sizeof(opts->opencl_write_fmt_bits));
         }
     }
+    if (const char *ie = std::getenv("NVMTL_IF_ELSE_MAX"); ie && *ie) {
+        static const uint8_t kIeTag[4] {'I', 'E', 'M', 1u};
+        sha256_update(ctx, kIeTag, sizeof(kIeTag));
+        sha256_update(ctx, ie, strlen(ie));
+    }
+    if (const char *clg = std::getenv("NVMTL_CL_TARGET_GPRS"); clg && *clg) {
+        static const uint8_t kClgTag[4] {'C', 'L', 'G', 1u};
+        sha256_update(ctx, kClgTag, sizeof(kClgTag));
+        sha256_update(ctx, clg, strlen(clg));
+    }
+    if (const char *uro = std::getenv("NVMTL_UNWRITTEN_RO"); uro && *uro) {
+        static const uint8_t kUroTag[4] {'U', 'R', 'O', 2u};
+        sha256_update(ctx, kUroTag, sizeof(kUroTag));
+        sha256_update(ctx, uro, strlen(uro));
+    }
     if (const char *smem = std::getenv("NVMTL_MAX_SMEM_SCRATCH"); smem && *smem) {
         static const uint8_t kSmemTag[4] {'S', 'M', 'S', 1u};
         sha256_update(ctx, kSmemTag, sizeof(kSmemTag));
-        sha256_update(ctx, smem, std::strlen(smem));
+        sha256_update(ctx, smem, strlen(smem));
     }
     if (const char *pie = std::getenv("NVMTL_POST_IF_ELSE"); pie && *pie) {
         static const uint8_t kPieTag[4] {'P', 'I', 'E', 1u};
         sha256_update(ctx, kPieTag, sizeof(kPieTag));
-        sha256_update(ctx, pie, std::strlen(pie));
+        sha256_update(ctx, pie, strlen(pie));
+    }
+    if (const char *hcd = std::getenv("NVMTL_HW_CBUF_DEVICE_RO"); hcd && *hcd) {
+        static const uint8_t kHcdTag[4] {'H', 'C', 'D', 1u};
+        sha256_update(ctx, kHcdTag, sizeof(kHcdTag));
+        sha256_update(ctx, hcd, strlen(hcd));
     }
     static constexpr const char *kNakPatchEnvVars[] {
         "NVK_STRONG_GLOBAL_LOADS",
@@ -641,8 +720,8 @@ void compute_compile_cache_key(uint8_t sm,
     for (const char *name : kNakPatchEnvVars) {
         if (const char *val = std::getenv(name); val && *val) {
             static const uint8_t kNakEnvTag[4] {'N', 'E', 'N', 'V'};
-            const uint32_t nlen = static_cast<uint32_t>(std::strlen(name));
-            const uint32_t vlen = static_cast<uint32_t>(std::strlen(val));
+            const uint32_t nlen = static_cast<uint32_t>(strlen(name));
+            const uint32_t vlen = static_cast<uint32_t>(strlen(val));
             sha256_update(ctx, kNakEnvTag, sizeof(kNakEnvTag));
             sha256_update(ctx, &nlen, sizeof(nlen));
             sha256_update(ctx, name, nlen);
@@ -654,6 +733,9 @@ void compute_compile_cache_key(uint8_t sm,
 }
 
 static void maybe_prune_obsolete_cache_async(const char *cache_dir) {
+#if defined(_WIN32)
+    (void)cache_dir;
+#else
     if (!cache_dir || !cache_dir[0]) {
         return;
     }
@@ -689,7 +771,7 @@ static void maybe_prune_obsolete_cache_async(const char *cache_dir) {
         return;
     }
     try {
-        // Capture only value-owned directory strings; touch no globals so exit() cannot race destructors.
+        // Capture only value-owned directory string; touch no globals so exit() cannot race destructors.
         std::thread([dir, marker]() {
             DIR *dp = ::opendir(dir.c_str());
             if (!dp) {
@@ -764,6 +846,7 @@ static void maybe_prune_obsolete_cache_async(const char *cache_dir) {
         }).detach();
     } catch (...) {
     }
+#endif
 }
 
 bool cache_load_record(const char *cache_dir, const uint8_t key[32], CacheRecord &out_rec) {
@@ -772,6 +855,7 @@ bool cache_load_record(const char *cache_dir, const uint8_t key[32], CacheRecord
     }
     maybe_prune_obsolete_cache_async(cache_dir);
     const std::string path = std::string(cache_dir) + "/" + hex_key(key) + ".nvsass";
+#if !defined(_WIN32)
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         return false;
@@ -817,34 +901,70 @@ bool cache_load_record(const char *cache_dir, const uint8_t key[32], CacheRecord
     }
 
     unpack_disk_header(hdr, out_rec);
-
-    const uint8_t *code_ptr = raw + sizeof(hdr);
-    out_rec.code.assign(code_ptr, code_ptr + hdr.code_size);
-    const uint8_t *rodata_ptr = code_ptr + hdr.code_size;
+    const uint8_t *p = raw + sizeof(hdr);
+    out_rec.code.assign(p, p + hdr.code_size);
+    p += hdr.code_size;
     if (hdr.rodata_size > 0) {
-        out_rec.rodata.assign(rodata_ptr, rodata_ptr + hdr.rodata_size);
+        out_rec.rodata.assign(p, p + hdr.rodata_size);
+        p += hdr.rodata_size;
     } else {
         out_rec.rodata.clear();
     }
-    const uint8_t *asm_ptr = rodata_ptr + hdr.rodata_size;
     if (hdr.asm_size > 0) {
-        out_rec.asm_str.assign(reinterpret_cast<const char *>(asm_ptr), hdr.asm_size);
+        out_rec.asm_str.assign(reinterpret_cast<const char *>(p), hdr.asm_size);
     } else {
         out_rec.asm_str.clear();
     }
     return true;
+#else
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        return false;
+    }
+
+    DiskHeader hdr {};
+    if (!in.read(reinterpret_cast<char *>(&hdr), sizeof(hdr))) {
+        return false;
+    }
+    in.seekg(0, std::ios::end);
+    const std::streamoff end_pos = in.tellg();
+    if (!in || end_pos < 0 || !valid_cache_header(hdr, true, static_cast<size_t>(end_pos), key) ||
+        !in.seekg(sizeof(hdr))) {
+        return false;
+    }
+
+    unpack_disk_header(hdr, out_rec);
+
+    out_rec.code.resize(hdr.code_size);
+    if (!in.read(reinterpret_cast<char *>(out_rec.code.data()), hdr.code_size)) {
+        return false;
+    }
+    out_rec.rodata.resize(hdr.rodata_size);
+    if (hdr.rodata_size > 0 && !in.read(reinterpret_cast<char *>(out_rec.rodata.data()), hdr.rodata_size)) {
+        return false;
+    }
+    out_rec.asm_str.resize(hdr.asm_size);
+    if (hdr.asm_size > 0 && !in.read(&out_rec.asm_str[0], hdr.asm_size)) {
+        return false;
+    }
+    return true;
+#endif
 }
 
 bool cache_store_record(const char *cache_dir, const uint8_t key[32], const CacheRecord &rec) {
     if (!cache_dir || !cache_dir[0]) {
         return false;
     }
-    mkdir(cache_dir, 0755);
+    make_dir_if_needed(cache_dir);
     maybe_prune_obsolete_cache_async(cache_dir);
 
     const std::string base = std::string(cache_dir) + "/" + hex_key(key);
     const std::string final_path = base + ".nvsass";
+#if defined(_WIN32)
+    const int pid = _getpid();
+#else
     const int pid = static_cast<int>(getpid());
+#endif
     static std::atomic<uint64_t> s_tmp_seq {0};
     const uint64_t seq = s_tmp_seq.fetch_add(1u, std::memory_order_relaxed);
     const uint64_t tid_hash = static_cast<uint64_t>(std::hash<std::thread::id> {}(std::this_thread::get_id()));
@@ -853,18 +973,20 @@ bool cache_store_record(const char *cache_dir, const uint8_t key[32], const Cach
 
     DiskHeader hdr {};
     pack_disk_header(key, rec, hdr);
-    // Disk entries and archive keys share the codegen revision. Archive blobs use a separate format version.
+    // Explicit binary archives retain their format and lookup key across codegen revisions.
     hdr.version = kDiskCacheVersion;
-    if (!valid_cache_header(hdr, true, sizeof(hdr) + rec.code.size() + rec.rodata.size() + rec.asm_str.size(), key))
+    if (!valid_cache_header(hdr, true, sizeof(hdr) + rec.code.size() + rec.rodata.size() + rec.asm_str.size(), key)) {
         return false;
+    }
 
-    const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+#if !defined(_WIN32)
+    const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (fd < 0) {
         return false;
     }
-    struct iovec iov[4];
+    struct iovec iov[4] {};
     int iovcnt = 0;
-    iov[iovcnt++] = {&hdr, sizeof(hdr)};
+    iov[iovcnt++] = {const_cast<DiskHeader *>(&hdr), sizeof(hdr)};
     if (!rec.code.empty()) {
         iov[iovcnt++] = {const_cast<uint8_t *>(rec.code.data()), rec.code.size()};
     }
@@ -901,18 +1023,51 @@ bool cache_store_record(const char *cache_dir, const uint8_t key[32], const Cach
         return false;
     }
     return true;
+#else
+    {
+        std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!out) {
+            return false;
+        }
+        out.write(reinterpret_cast<const char *>(&hdr), sizeof(hdr));
+        if (!rec.code.empty()) {
+            out.write(reinterpret_cast<const char *>(rec.code.data()), static_cast<std::streamsize>(rec.code.size()));
+        }
+        if (!rec.rodata.empty()) {
+            out.write(reinterpret_cast<const char *>(rec.rodata.data()),
+                      static_cast<std::streamsize>(rec.rodata.size()));
+        }
+        if (!rec.asm_str.empty()) {
+            out.write(rec.asm_str.data(), static_cast<std::streamsize>(rec.asm_str.size()));
+        }
+        if (!out.good()) {
+            std::remove(tmp_path.c_str());
+            return false;
+        }
+    }
+
+    std::remove(final_path.c_str());
+    if (std::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
+        std::remove(tmp_path.c_str());
+        return false;
+    }
+    return true;
+#endif
 }
 
-void cache_store_record_async(const char *cache_dir, const uint8_t key[32], const CacheRecord &rec) {
-    if (!cache_dir || !cache_dir[0] || !key) {
+void cache_store_record_async(const char *cache_dir,
+                              const uint8_t key[32],
+                              std::shared_ptr<const CacheRecord> rec) {
+    if (!cache_dir || !cache_dir[0] || !key || !rec) {
         return;
     }
+#ifdef __APPLE__
     static const bool s_sync = []() {
         const char *e = std::getenv("NVMTL_SYNC_SHADER_CACHE");
         return e && e[0] == '1';
     }();
     if (s_sync) {
-        (void)cache_store_record(cache_dir, key, rec);
+        (void)cache_store_record(cache_dir, key, *rec);
         return;
     }
     static dispatch_queue_t s_write_queue = []() {
@@ -929,25 +1084,32 @@ void cache_store_record_async(const char *cache_dir, const uint8_t key[32], cons
     struct WriteTask {
         std::string dir;
         std::array<uint8_t, 32> key;
-        CacheRecord rec;
+        std::shared_ptr<const CacheRecord> rec;
     };
-    auto *task = new WriteTask {std::string(cache_dir), {}, rec};
+    auto *task = new WriteTask {std::string(cache_dir), {}, std::move(rec)};
     std::memcpy(task->key.data(), key, 32);
     dispatch_async_f(s_write_queue, task, [](void *ctx) {
         std::unique_ptr<WriteTask> t(static_cast<WriteTask *>(ctx));
-        (void)cache_store_record(t->dir.c_str(), t->key.data(), t->rec);
+        (void)cache_store_record(t->dir.c_str(), t->key.data(), *t->rec);
         s_pending.fetch_sub(1u, std::memory_order_acq_rel);
     });
+#else
+    (void)cache_store_record(cache_dir, key, *rec);
+#endif
 }
 
 bool cache_serialize_record(const uint8_t key[32], const CacheRecord &rec, std::vector<uint8_t> &out_blob) {
-    if (!key)
+    if (!key) {
         return false;
+    }
+
     DiskHeader hdr {};
     pack_disk_header(key, rec, hdr);
     const size_t size = sizeof(hdr) + rec.code.size() + rec.rodata.size() + rec.asm_str.size();
-    if (!valid_cache_header(hdr, false, size, key))
+    if (!valid_cache_header(hdr, false, size, key)) {
         return false;
+    }
+
     out_blob.resize(size);
     uint8_t *dst = out_blob.data();
     std::memcpy(dst, &hdr, sizeof(hdr));
@@ -966,13 +1128,15 @@ bool cache_serialize_record(const uint8_t key[32], const CacheRecord &rec, std::
 
 bool cache_deserialize_record(
     const void *data, size_t size, const uint8_t *expected_key, CacheRecord &out_rec, uint8_t out_key[32]) {
+    if (!data || size < sizeof(DiskHeader)) {
+        return false;
+    }
     const auto *src = static_cast<const uint8_t *>(data);
     DiskHeader hdr {};
-    if (!data || size < sizeof(hdr))
+    std::memcpy(&hdr, src, sizeof(hdr));
+    if (!valid_cache_header(hdr, false, size, expected_key)) {
         return false;
-    std::memcpy(&hdr, data, sizeof(hdr));
-    if (!valid_cache_header(hdr, false, size, expected_key))
-        return false;
+    }
 
     if (out_key) {
         std::memcpy(out_key, hdr.key, 32);
@@ -996,6 +1160,106 @@ bool cache_deserialize_record(
     return true;
 }
 
+namespace {
+
+using CacheKey32 = std::array<uint8_t, 32>;
+
+struct CacheKey32Hash {
+    size_t operator()(const CacheKey32 &k) const noexcept {
+        uint64_t h0 = 0, h1 = 0;
+        std::memcpy(&h0, k.data(), sizeof(h0));
+        std::memcpy(&h1, k.data() + 8, sizeof(h1));
+        return static_cast<size_t>(h0 ^ (h1 * 0x9e3779b97f4a7c15ull));
+    }
+};
+
+struct MemCacheEntry {
+    CacheKey32 key;
+    std::shared_ptr<const CacheRecord> rec;
+    size_t bytes = 0;
+};
+
+struct MemShaderCache {
+    static constexpr size_t kMaxEntries = 4096u;
+    static constexpr size_t kMaxBytes = 64u * 1024u * 1024u;
+
+    std::mutex mu;
+    std::list<MemCacheEntry> lru;
+    std::unordered_map<CacheKey32, std::list<MemCacheEntry>::iterator, CacheKey32Hash> index;
+    size_t total_bytes = 0;
+};
+
+static bool mem_cache_enabled() {
+    static const bool enabled = []() {
+        const char *e = std::getenv("NVMTL_NO_MEM_SHADER_CACHE");
+        return !(e && e[0] == '1');
+    }();
+    return enabled;
+}
+
+static MemShaderCache &mem_shader_cache() {
+    static auto *cache = new MemShaderCache();
+    return *cache;
+}
+
+static size_t estimate_record_bytes(const CacheRecord &rec) {
+    return sizeof(CacheRecord) + rec.code.size() + rec.rodata.size() + rec.asm_str.size();
+}
+
+} // namespace
+
+std::shared_ptr<const CacheRecord> cache_mem_lookup(const uint8_t key[32]) {
+    if (!key || !mem_cache_enabled()) {
+        return nullptr;
+    }
+    CacheKey32 k {};
+    std::memcpy(k.data(), key, 32);
+    MemShaderCache &c = mem_shader_cache();
+    std::lock_guard<std::mutex> g(c.mu);
+    auto it = c.index.find(k);
+    if (it == c.index.end()) {
+        return nullptr;
+    }
+    if (it->second != c.lru.begin()) {
+        c.lru.splice(c.lru.begin(), c.lru, it->second);
+    }
+    return it->second->rec;
+}
+
+void cache_mem_insert(const uint8_t key[32], std::shared_ptr<const CacheRecord> rec) {
+    if (!key || !rec || rec->code.empty() || !mem_cache_enabled()) {
+        return;
+    }
+    const size_t entry_bytes = estimate_record_bytes(*rec);
+    if (entry_bytes > MemShaderCache::kMaxBytes / 2u) {
+        return;
+    }
+    CacheKey32 k {};
+    std::memcpy(k.data(), key, 32);
+    MemShaderCache &c = mem_shader_cache();
+    std::lock_guard<std::mutex> g(c.mu);
+    auto it = c.index.find(k);
+    if (it != c.index.end()) {
+        c.total_bytes -= it->second->bytes;
+        it->second->rec = std::move(rec);
+        it->second->bytes = entry_bytes;
+        c.total_bytes += entry_bytes;
+        if (it->second != c.lru.begin()) {
+            c.lru.splice(c.lru.begin(), c.lru, it->second);
+        }
+    } else {
+        c.lru.push_front(MemCacheEntry {k, std::move(rec), entry_bytes});
+        c.index.emplace(k, c.lru.begin());
+        c.total_bytes += entry_bytes;
+    }
+    while (c.lru.size() > MemShaderCache::kMaxEntries || c.total_bytes > MemShaderCache::kMaxBytes) {
+        const auto &back = c.lru.back();
+        c.total_bytes -= back.bytes;
+        c.index.erase(back.key);
+        c.lru.pop_back();
+    }
+}
+
 }
 
 extern "C" void nvair_sha256(const void *data, size_t size, uint8_t out_hash[32]) {
@@ -1007,13 +1271,36 @@ extern "C" void nvair_sha256(const void *data, size_t size, uint8_t out_hash[32]
     nvair::sha256_final(ctx, out_hash);
 }
 
-uint64_t nvair::hash_visible_function(
-    const char *name, const uint8_t *bc, size_t bc_sz, const NVAirFunctionConstant *fconsts, uint32_t num_fconsts) {
+extern "C" uint64_t nvair_visible_function_id(const char *name,
+                                              const void *bitcode,
+                                              size_t bitcode_size,
+                                              const NVAirFunctionConstant *fconsts,
+                                              uint32_t num_fconsts) {
     nvair::Sha256Ctx ctx;
     nvair::sha256_init(ctx);
     const char *n = name ? name : "";
     nvair::sha256_update(ctx, n, std::strlen(n) + 1);
 
+    // Hash the bitcode slice so identically named functions specialized by the frontend stay distinct.
+    const auto *bc = static_cast<const uint8_t *>(bitcode);
+    size_t bc_sz = bitcode_size;
+    std::vector<nvair::MetallibSlice> slices;
+    if (bc && bc_sz >= 4 && std::memcmp(bc, "MTLB", 4) == 0) {
+        std::string err;
+        if (nvair::parse_metallib_container(bc, bc_sz, slices, err) == NVAIR_OK && !slices.empty()) {
+            const nvair::MetallibSlice *picked = &slices[0];
+            if (n[0] != '\0') {
+                for (const auto &sl : slices) {
+                    if (std::strcmp(sl.entry.name, n) == 0) {
+                        picked = &sl;
+                        break;
+                    }
+                }
+            }
+            bc = picked->bitcode_ptr;
+            bc_sz = picked->bitcode_size;
+        }
+    }
     const uint64_t bc_len64 = static_cast<uint64_t>(bc_sz);
     nvair::sha256_update(ctx, &bc_len64, sizeof(bc_len64));
     if (bc && bc_sz > 0) {
@@ -1025,12 +1312,29 @@ uint64_t nvair::hash_visible_function(
         for (uint32_t i = 0; i < num_fconsts; ++i) {
             order[i] = i;
         }
-        std::sort(
-            order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return fconsts[a].index < fconsts[b].index; });
+        std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+            if (fconsts[a].is_named != fconsts[b].is_named) {
+                return fconsts[a].is_named < fconsts[b].is_named;
+            }
+            if (fconsts[a].is_named) {
+                return std::strncmp(fconsts[a].name, fconsts[b].name, sizeof(fconsts[a].name)) < 0;
+            }
+            return fconsts[a].index < fconsts[b].index;
+        });
         for (uint32_t idx : order) {
             const NVAirFunctionConstant &fc = fconsts[idx];
-            const uint32_t sz = fc.byte_size;
-            nvair::sha256_update(ctx, &fc.index, sizeof(fc.index));
+            const uint32_t sz = std::min<uint32_t>(fc.byte_size, sizeof(fc.data));
+            nvair::sha256_update(ctx, &fc.is_named, sizeof(fc.is_named));
+            if (fc.is_named) {
+                const size_t nlen = strnlen(fc.name, sizeof(fc.name));
+                const uint32_t nlen32 = static_cast<uint32_t>(nlen);
+                nvair::sha256_update(ctx, &nlen32, sizeof(nlen32));
+                if (nlen > 0u) {
+                    nvair::sha256_update(ctx, fc.name, nlen);
+                }
+            } else {
+                nvair::sha256_update(ctx, &fc.index, sizeof(fc.index));
+            }
             nvair::sha256_update(ctx, &sz, sizeof(sz));
             if (sz > 0) {
                 nvair::sha256_update(ctx, fc.data, sz);
@@ -1045,5 +1349,17 @@ uint64_t nvair::hash_visible_function(
                     (static_cast<uint32_t>(digest[3]) << 24);
     // The intersection table reserves zero for empty slots and one for opaque triangles.
     id32 |= 1u;
-    return id32 == 1u ? 2u : id32;
+    return id32 == 1u ? 2u : static_cast<uint64_t>(id32);
+}
+
+extern "C" uint8_t nvair_blob_matrix_usage(const void *data, size_t size) {
+    if (!data || size < sizeof(nvair::DiskHeader))
+        return NVAIR_MATRIX_UNKNOWN;
+    const auto *bytes = static_cast<const uint8_t *>(data);
+    uint32_t magic, version;
+    std::memcpy(&magic, bytes + offsetof(nvair::DiskHeader, magic), sizeof(magic));
+    std::memcpy(&version, bytes + offsetof(nvair::DiskHeader, version), sizeof(version));
+    if (magic != nvair::kCacheMagic || version != nvair::kCacheFormatVersion)
+        return NVAIR_MATRIX_UNKNOWN;
+    return bytes[offsetof(nvair::DiskHeader, matrix_usage)];
 }

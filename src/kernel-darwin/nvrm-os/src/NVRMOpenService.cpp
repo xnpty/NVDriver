@@ -10,6 +10,7 @@
 
 #include <libkern/libkern.h>
 #include <libkern/OSAtomic.h>
+#include <kern/clock.h>
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
 #include <IOKit/IOLib.h>
@@ -25,19 +26,17 @@
 #include "NVRMOpen/NVRMOpenService.hpp"
 #include "NVRMOpen/NVDisplayFramebuffer.hpp"
 #include "NVRMOpen/NVAGDC.hpp"
+#include "NVRMOpen/NVRMUserClient.hpp"
 
 extern "C" {
 #include <os-interface.h>
-#include <pfmReqHndlr.h>
-extern NV_STATUS nvrm_pmgr_configure_tgp(nv_state_t *nv, NvU8 enable);
+NV_STATUS nvrm_pmgr_configure_tgp(nv_state_t *nv, NvU8 enable);
 }
 
-static constexpr uint32_t kBar1MiBShift = 20U;
-static constexpr uint64_t kBar1MiB = 1ULL << kBar1MiBShift;
-static constexpr uint64_t kBar1MiBMask = kBar1MiB - 1U;
 static constexpr uint8_t kBar1ExpansionROMTag = 0x30U;
 enum class Bar1Result { Skipped, Resized, ConsoleMoved, Failed };
 static_assert(kBar1ExpansionROMTag == kIOPCIConfigExpansionROMBase);
+static Bar1Result bar1Resize(NVRMOpenAdapter *adapter);
 static bool bar1Reapply(const NVRMOpenAdapter *adapter);
 static void bar1RestoreFirmware(IOPCIDevice *gpu, bool forShutdown, bool handedOff);
 
@@ -67,32 +66,6 @@ static bool readBootConsolePhysical(PE_Video *outInfo, uint64_t *outPhysBase) {
     return true;
 }
 
-struct NVRMPowerWatch {
-    IOService *service;
-    IONotifier *notifier;
-    NVRMPowerWatch *next;
-};
-
-struct NVRMPlatformPower {
-    IOLock *lock;
-    thread_call_t call;
-    IONotifier *published;
-    IONotifier *gpuInterest;
-    IOACPIPlatformDevice *gpu;
-    NVRMPowerWatch *sources;
-#ifdef DEBUG
-    IOACPIPlatformDevice *bus;
-    IONotifier *busInterest;
-    bool platformDirty;
-#endif
-    unsigned pending;
-    bool stopping;
-    bool sourceDirty;
-    bool statusDirty;
-    uint32_t auxiliary;
-    uint32_t delivered;
-};
-
 namespace NVRMOpenRegistry {
 
 #ifdef DEBUG
@@ -111,176 +84,80 @@ static uint32_t gRmRefCount = 0;
 static uint32_t gNvkmsRefCount = 0;
 static bool gNvkmsStopping = false;
 static bool gInitialized = false;
-enum : uint32_t { SourceAC = 1U, BatteryPresent = 2U, SourceValid = 4U };
-static uint32_t gPowerStateBits = SourceAC;
-static bool gNotebookChassis;
+static volatile SInt32 gPowerStateBits = 1; // bit 0: AC plugged (default 1), bit 1: battery present, bit 2: probed
 
-static bool mobileProfile(const OSData *table) {
-    // ACPI FADT, Preferred_PM_Profile is byte 45 starting with revision 2.
-    constexpr size_t profileOffset = 45U;
-    constexpr uint8_t mobile = 2U;
-    if (!table || table->getLength() <= profileOffset)
+static bool readPowerSourceProperties(IOService *ps, bool *outAcPlugged, bool *outBatteryPresent) {
+    if (ps == nullptr) {
         return false;
-    const auto *bytes = static_cast<const uint8_t *>(table->getBytesNoCopy());
-    uint32_t length = 0;
-    memcpy(&length, bytes + 4, sizeof(length));
-    if (memcmp(bytes, "FACP", 4) || bytes[8] < 2 || length <= profileOffset || length > table->getLength())
-        return false;
-    uint8_t checksum = 0;
-    for (uint32_t i = 0; i < length; ++i)
-        checksum += bytes[i];
-    return !checksum && bytes[profileOffset] == mobile;
-}
+    }
+    bool batteryPresent = false;
+    bool acPlugged = true;
 
-bool isNotebookChassis() { return __atomic_load_n(&gNotebookChassis, __ATOMIC_ACQUIRE); }
+    OSObject *battObj = ps->copyProperty("BatteryInstalled");
+    if (OSBoolean *battBool = OSDynamicCast(OSBoolean, battObj)) {
+        batteryPresent = battBool->getValue();
+    }
+    OSSafeReleaseNULL(battObj);
 
-// ACPI_NOTIFY_POWER_LEVEL_D1 through D5 select auxiliary states P0 through P4.
-static constexpr UInt32 kAuxPowerD1 = 0xD1U;
-static constexpr UInt32 kAuxPowerD5 = 0xD5U;
+    if (batteryPresent) {
+        OSObject *extObj = ps->copyProperty("ExternalConnected");
+        if (OSBoolean *extBool = OSDynamicCast(OSBoolean, extObj)) {
+            acPlugged = extBool->getValue();
+        }
+        OSSafeReleaseNULL(extObj);
+    }
 
-static void queuePowerEvent(NVRMPlatformPower *power, uint32_t event = 0, bool platform = false) {
-    NVScopedLock guard(power->lock);
-    if (power->stopping)
-        return;
-    if (platform) {
-#ifdef DEBUG
-        if (event != PFM_REQ_HNDLR_EVENT_STATUS_CHANGE)
-            return;
-        power->platformDirty = true;
-#else
-        return;
-#endif
-    } else if (!event)
-        power->sourceDirty = true;
-    else if (event == PFM_REQ_HNDLR_EVENT_STATUS_CHANGE)
-        power->statusDirty = true;
-    else if (event >= kAuxPowerD1 && event <= kAuxPowerD5)
-        power->auxiliary = event;
-    else
-        return;
-    // A coalesced submission shares the pending invocation's reference.
-    if (!thread_call_enter(power->call))
-        ++power->pending;
-}
-
-static bool powerSourcePublished(void *target, void *, IOService *, IONotifier *) {
-    queuePowerEvent(static_cast<NVRMPlatformPower *>(target));
+    if (outAcPlugged != nullptr) {
+        *outAcPlugged = acPlugged;
+    }
+    if (outBatteryPresent != nullptr) {
+        *outBatteryPresent = batteryPresent;
+    }
     return true;
 }
 
-static IOReturn powerSourceInterest(void *target, void *, UInt32 type, IOService *, void *, vm_size_t) {
-    if (type == kIOPMMessageBatteryStatusHasChanged || type == kIOMessageServiceIsTerminated)
-        queuePowerEvent(static_cast<NVRMPlatformPower *>(target));
-    return kIOReturnSuccess;
+bool updatePowerSourceCache(bool acPlugged, bool batteryPresent) {
+    const SInt32 bits = (acPlugged ? 1 : 0) | (batteryPresent ? 2 : 0) | 4;
+    const SInt32 prev = __atomic_exchange_n(&gPowerStateBits, bits, __ATOMIC_ACQ_REL);
+    return (prev != bits);
 }
 
-static IOReturn acpiPowerInterest(void *target, void *, UInt32 type, IOService *provider, void *arg, vm_size_t size) {
-    auto *power = static_cast<NVRMPlatformPower *>(target);
-    if (type == kIOACPIMessageDeviceNotification && arg && (!size || size == sizeof(UInt32))) {
-        UInt32 event = 0;
-        memcpy(&event, arg, sizeof(event));
-        if (provider == power->gpu) {
-            if (event)
-                queuePowerEvent(power, event);
-        }
-#ifdef DEBUG
-        else if (provider == power->bus)
-            queuePowerEvent(power, event, true);
-#endif
-    }
-    return kIOReturnSuccess;
-}
-
-static void removeSourceWatches(NVRMPlatformPower *power, bool all) {
-    auto **link = &power->sources;
-    while (auto *watch = *link) {
-        if (!all && !watch->service->isInactive()) {
-            link = &watch->next;
-            continue;
-        }
-        *link = watch->next;
-        watch->notifier->remove();
-        watch->service->release();
-        IOFree(watch, sizeof(*watch));
-    }
-}
-
-static void watchPowerSource(NVRMPlatformPower *power, IOService *source) {
-    for (auto *watch = power->sources; watch; watch = watch->next)
-        if (watch->service == source)
-            return;
-    auto *watch = static_cast<NVRMPowerWatch *>(IOMallocZero(sizeof(NVRMPowerWatch)));
-    if (!watch) {
-        NVRM_LOG("Cannot allocate battery status watch");
-        return;
-    }
-    watch->notifier = source->registerInterest(gIOGeneralInterest, powerSourceInterest, power, nullptr);
-    if (!watch->notifier) {
-        IOFree(watch, sizeof(*watch));
-        NVRM_LOG("Cannot monitor battery status");
-        return;
-    }
-    source->retain();
-    watch->service = source;
-    watch->next = power->sources;
-    power->sources = watch;
-}
-
-static uint32_t refreshPowerSource(NVRMPlatformPower *power = nullptr) {
-    if (power)
-        removeSourceWatches(power, false);
-    auto *match = IOService::serviceMatching("IOPMPowerSource");
-    auto *sources = match ? IOService::getMatchingServices(match) : nullptr;
-    OSSafeReleaseNULL(match);
-    uint32_t bits = SourceAC;
-    bool conflicting = false;
-    if (sources) {
-        while (auto *obj = sources->getNextObject()) {
-            auto *source = OSDynamicCast(IOService, obj);
-            if (!source || source->isInactive())
-                continue;
-            if (power)
-                watchPowerSource(power, source);
-            auto *battery = source->copyProperty(kIOPMPSBatteryInstalledKey);
-            const auto *installed = OSDynamicCast(OSBoolean, battery);
-            if (installed) {
-                if (installed->getValue())
-                    bits |= BatteryPresent;
-                auto *external = source->copyProperty(kIOPMPSExternalConnectedKey);
-                if (auto *ac = OSDynamicCast(OSBoolean, external)) {
-                    if (installed->getValue() || (isNotebookChassis() && ac->getValue())) {
-                        if ((bits & SourceValid) && bool(bits & SourceAC) != ac->getValue())
-                            conflicting = true;
-                        bits = (bits & BatteryPresent) | SourceValid | (ac->getValue() ? SourceAC : 0U);
-                    }
-                } else if (installed->getValue()) {
-                    conflicting = true;
+void queryPowerSource(bool *outAcPlugged, bool *outBatteryPresent, bool forceRefresh) {
+    SInt32 bits = __atomic_load_n(&gPowerStateBits, __ATOMIC_ACQUIRE);
+    if (forceRefresh || (bits & 4) == 0) {
+        bool acPlugged = true;
+        bool batteryPresent = false;
+        if (OSDictionary *matching = IOService::serviceMatching("IOPMPowerSource")) {
+            IOService *ps = IOService::copyMatchingService(matching);
+            matching->release();
+            if (ps != nullptr) {
+                readPowerSourceProperties(ps, &acPlugged, &batteryPresent);
+                ps->release();
+                (void)updatePowerSourceCache(acPlugged, batteryPresent);
+                bits = __atomic_load_n(&gPowerStateBits, __ATOMIC_ACQUIRE);
+            } else if ((bits & 4) == 0) {
+                SInt32 expected = bits;
+                if (!__atomic_compare_exchange_n(
+                        &gPowerStateBits, &expected, 1 | 4, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    bits = expected;
+                } else {
+                    bits = 1 | 4;
                 }
-                OSSafeReleaseNULL(external);
             }
-            OSSafeReleaseNULL(battery);
         }
-        sources->release();
     }
-    if (conflicting)
-        bits = (bits & BatteryPresent) | SourceAC;
-    __atomic_store_n(&gPowerStateBits, bits, __ATOMIC_RELEASE);
-    return bits;
-}
-
-bool queryPowerSource(bool *outAcPlugged, bool *outBatteryPresent) {
-    const auto bits = __atomic_load_n(&gPowerStateBits, __ATOMIC_ACQUIRE);
-    if (outAcPlugged)
-        *outAcPlugged = (bits & SourceAC) != 0;
-    if (outBatteryPresent)
-        *outBatteryPresent = (bits & BatteryPresent) != 0;
-    return (bits & SourceValid) != 0;
+    if (outAcPlugged != nullptr) {
+        *outAcPlugged = ((bits & 1) != 0);
+    }
+    if (outBatteryPresent != nullptr) {
+        *outBatteryPresent = ((bits & 2) != 0);
+    }
 }
 
 void syncNotebookTgp(NVRMOpenAdapter *adapter, bool acPlugged, bool batteryPresent, bool force) {
+    (void)batteryPresent;
     if (adapter == nullptr ||
         !adapter->tgpBootEnabled ||
-        !batteryPresent ||
         !adapter->rmAdapterInit ||
         __atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
         return;
@@ -377,18 +254,9 @@ bool retainGlobalRm() {
     if (!initialize()) {
         return false;
     }
-    NVScopedLock pmGuard(pmTransitionLock);
     NVScopedLock guard(gRegistryLock);
     bool ok = true;
     if (gRmRefCount == 0) {
-        guard.unlock();
-        // RM snapshots notebook identity during global construction, before adapter probe.
-        auto *device = findPlatformBus();
-        __atomic_store_n(
-            &gNotebookChassis, device && mobileProfile(device->getACPITableData("FACP")), __ATOMIC_RELEASE);
-        OSSafeReleaseNULL(device);
-        refreshPowerSource();
-        guard.lock();
         ok = (rm_init_rm(nullptr) != NV_FALSE);
         // Export cleanup walks the control device's event list even for adapter-owned memory.
         if (ok && !rm_init_event_locks(nullptr, &gControlState)) {
@@ -456,10 +324,6 @@ void releaseGlobalNvkms() {
 }
 
 IOLock *getKernelMapLock() { return gKernelMapLock; }
-
-IOLock *getConsoleAccessLock() { return gConsoleAccessLock; }
-
-bool bootConsoleHeldLocked() { return gBootConsoleHeld || gRmConsoleDisableDepth; }
 
 IOLock *getNvkmsLock() { return gNvkmsLock; }
 
@@ -681,41 +545,32 @@ IOPCIDevice *findPciDeviceByBDF(uint32_t domain, uint8_t bus, uint8_t dev, uint8
     return findIn(it);
 }
 
-static BootConsole classifyBootConsole(const NVRMOpenAdapter *adapter) {
-    BootConsole console {};
-    auto &info = console.video;
-    uint64_t phys = 0;
-    if (!readBootConsolePhysical(&info, &phys))
-        return console;
-    console.kind = BootConsole::Kind::Foreign;
-    if (adapter->pciSubClass ||
-        info.v_width > UINT32_MAX ||
-        info.v_height > UINT32_MAX ||
-        !info.v_depth ||
-        info.v_depth > 32 ||
-        !info.v_rowBytes ||
-        info.v_rowBytes > UINT32_MAX ||
-        info.v_width * info.v_depth > info.v_rowBytes * 8ULL)
-        return console;
-    const auto &fb = adapter->nv.bars[NV_GPU_BAR_INDEX_FB];
-    const auto &imem = adapter->nv.bars[NV_GPU_BAR_INDEX_IMEM];
-    constexpr uint64_t kLegacyVbiosConsoleOffset = 16ULL << 20;
-    const uint64_t bytes = info.v_rowBytes * info.v_height;
-    const auto fits = [phys, bytes](const auto &bar) {
-        return bar.cpu_address &&
-               phys >= bar.cpu_address &&
-               bytes <= bar.size &&
-               phys - bar.cpu_address <= bar.size - bytes &&
-               bytes - 1 <= UINT64_MAX - phys;
-    };
-    if (fits(fb)) {
-        console.kind = phys == fb.cpu_address ? BootConsole::Kind::EfiBar1Base : BootConsole::Kind::InteriorBar1;
-    } else if (fits(imem) && phys - imem.cpu_address == kLegacyVbiosConsoleOffset) {
-        console.kind = BootConsole::Kind::LegacyVbiosBar2;
+bool adapterOwnsBootConsole(const NVRMOpenAdapter *adapter, PE_Video *outConsoleInfo) {
+    // A 3D-only controller cannot own the firmware GOP console.
+    if (!adapter || adapter->pciSubClass != 0x00) {
+        return false;
     }
-    if (console.owned())
-        console.bytes = bytes;
-    return console;
+    const uint64_t bar1 = adapter->nv.bars[NV_GPU_BAR_INDEX_FB].cpu_address;
+    const uint64_t bar1Len = adapter->nv.bars[NV_GPU_BAR_INDEX_FB].size;
+    const uint64_t bar2 = adapter->nv.bars[NV_GPU_BAR_INDEX_IMEM].cpu_address;
+    const uint64_t bar2Len = adapter->nv.bars[NV_GPU_BAR_INDEX_IMEM].size;
+
+    PE_Video info {};
+    uint64_t cBase = 0;
+    if (!readBootConsolePhysical(&info, &cBase)) {
+        return false;
+    }
+
+    constexpr uint64_t kGopOffset = 16ULL << 20;
+    const bool inBar1 = bar1 != 0 && bar1Len != 0 && cBase >= bar1 && cBase - bar1 < bar1Len;
+    const bool inBar2 = bar2 != 0 && bar2Len > kGopOffset && cBase >= bar2 && cBase - bar2 == kGopOffset;
+    if (!inBar1 && !inBar2) {
+        return false;
+    }
+    if (outConsoleInfo) {
+        *outConsoleInfo = info;
+    }
+    return true;
 }
 
 #ifdef DEBUG
@@ -745,7 +600,7 @@ static bool anyAdapterOwnsBootConsole() {
     NVScopedLock guard(gRegistryLock);
     for (uint32_t i = 0; i < kNVRMMaxAdapters; ++i) {
         NVRMOpenAdapter *a = gAdapters[i];
-        if (a != nullptr && a->bootConsole.owned()) {
+        if (a != nullptr && a->ownsBootConsole) {
             return true;
         }
     }
@@ -792,7 +647,7 @@ bool isBootConsoleHandedOff() {
     for (uint32_t i = 0; i < kNVRMMaxAdapters; ++i) {
         NVRMOpenAdapter *a = gAdapters[i];
         if (a != nullptr &&
-            a->bootConsole.owned() &&
+            a->ownsBootConsole &&
             (__atomic_load_n(&a->consoleDisabled, __ATOMIC_ACQUIRE) ||
              __atomic_load_n(&a->nv.is_shutdown, __ATOMIC_ACQUIRE) != NV_FALSE)) {
             return true;
@@ -952,9 +807,6 @@ static void suspendDisplays() {
         if (!adapter || !hasNvkmsDevice(adapter)) {
             continue;
         }
-        // A peer that never enters RM suspend retains its VRAM through the global display barrier.
-        if (!adapter->suspended)
-            adapter->vramPreserved = true;
         active = true;
         stopNvkmsEvents(adapter->nvkmsKapiDevice, false);
         drainNvkmsDevice(adapter);
@@ -993,40 +845,14 @@ static void suspendDisplays() {
     }
 }
 
-static bool validateResumedDisplayResources(NVRMOpenAdapter *adapter) {
-    if (!adapter->numHwHeads)
-        return true;
-    auto *info = static_cast<NvKmsKapiDeviceResourcesInfo *>(IOMallocZero(sizeof(NvKmsKapiDeviceResourcesInfo)));
-    if (!info)
-        return false;
-    const bool restored = adapter->nvkmsOwnerHeld &&
-                          adapter->nvkmsKapiTable.getDeviceResourcesInfo(adapter->nvkmsKapiDevice, info) &&
-                          info->numHeads == adapter->numHwHeads;
-    IOFree(info, sizeof(*info));
-    return restored;
-}
-
-static IOReturn displayResumeStatus(NVRMOpenAdapter *adapter) {
-    if (gNvkmsSuspended || !hasNvkmsDevice(adapter))
-        return kIOReturnSuccess;
-    if (!__atomic_load_n(&adapter->nvkmsKapiReady, __ATOMIC_ACQUIRE))
-        return kIOReturnIOError;
-    NVScopedLock flip(adapter->displayFlipLock);
-    for (const auto &head : adapter->heads) {
-        if (head.replayFailed)
-            return kIOReturnIOError;
-    }
-    return kIOReturnSuccess;
-}
-
-static IOReturn resumeDisplays(NVScopedLock &pmGuard, NVRMOpenAdapter *requester = nullptr) {
+static void resumeDisplays(NVScopedLock &pmGuard) {
     if (!gNvkmsSuspended) {
-        return kIOReturnSuccess;
+        return;
     }
     // The final resume allocates a core channel on every remaining device, including failed peers.
     for (auto *adapter : gAdapters) {
         if (adapter && adapter->suspended && hasNvkmsDevice(adapter)) {
-            return kIOReturnSuccess;
+            return;
         }
     }
     {
@@ -1043,17 +869,8 @@ static IOReturn resumeDisplays(NVScopedLock &pmGuard, NVRMOpenAdapter *requester
         if (!adapter || !hasNvkmsDevice(adapter)) {
             continue;
         }
-        if (!validateResumedDisplayResources(adapter)) {
-            NVScopedLock guard(adapter->displayFlipLock);
-            for (auto &head : adapter->heads)
-                head.restoreStorage(false);
-            NVRM_LOG("NVKMS resource query failed on GPU %u, keeping display offline", adapter->info.gpuIndex);
-            continue;
-        }
-        drainScanoutBackings(adapter, adapter->nvkmsKapiDevice);
-        ++adapter->surfaceGeneration;
+        drainScanoutBackings(adapter, adapter->nvkmsKapiDevice, false);
         for (auto &head : adapter->heads) {
-            head.restoreViews(adapter);
             if (auto *fb = head.framebuffer) {
                 fb->retain();
                 heads[count++] = fb;
@@ -1066,25 +883,242 @@ static IOReturn resumeDisplays(NVScopedLock &pmGuard, NVRMOpenAdapter *requester
     pmGuard.unlock();
     // A sibling may already have received its On request while the other PCI devices were asleep.
     for (uint32_t i = 0; i < count; ++i) {
-        const auto rc = heads[i]->handleSystemWake();
-        if (rc != kIOReturnSuccess) {
-            NVRM_LOG("Display wake recommit failed (0x%x)", rc);
-        }
+        heads[i]->handleSystemWake();
         heads[i]->release();
     }
-    if (!requester)
-        return kIOReturnSuccess;
-    pmGuard.lock();
-    for (auto *adapter : gAdapters) {
-        if (adapter == requester)
-            return displayResumeStatus(adapter);
+}
+
+static IOReturn s3PanelMethod(IOACPIPlatformDevice *dev, const char *method, UInt32 argument, UInt32 *result) {
+    OSObject *parameter = OSNumber::withNumber(argument, 32);
+    if (!parameter) {
+        return kIOReturnNoMemory;
     }
-    return kIOReturnNotReady;
+    const IOReturn status = result ? dev->evaluateInteger(method, result, &parameter, 1)
+                                   : dev->evaluateObject(method, nullptr, &parameter, 1);
+    parameter->release();
+    return status;
+}
+
+static bool s3HasMuxMethods(IOACPIPlatformDevice *dev) {
+    return dev && dev->validateObject("MXDM") == kIOReturnSuccess && dev->validateObject("MXDS") == kIOReturnSuccess;
+}
+
+static bool s3FixEnabled(const NVRMOpenAdapter *adapter) {
+    UInt32 enabled = 1;
+    if (PE_parse_boot_argn("nvrms3fix", &enabled, sizeof(enabled)) && enabled == 0) {
+        return false;
+    }
+    if (!adapter || !adapter->pciDevice || adapter->nv.pci_info.vendor_id != 0x10DEU) {
+        return false;
+    }
+    IOPMrootDomain *root = IOService::getPMRootDomain();
+    if (!root) {
+        return false;
+    }
+    OSObject *deepIdle = root->copyProperty("IOPMDeepIdleSupported");
+    const bool isDeepIdle = (deepIdle == kOSBooleanTrue);
+    OSSafeReleaseNULL(deepIdle);
+    return !isDeepIdle;
+}
+
+static IOACPIPlatformDevice *findPanelMuxDevice(IOPCIDevice *pci, IOACPIPlatformDevice **outGpuAcpi) {
+    if (outGpuAcpi) {
+        *outGpuAcpi = nullptr;
+    }
+    IOACPIPlatformDevice *gpuAcpi = findPciAcpiDevice(pci);
+    if (!gpuAcpi) {
+        return nullptr;
+    }
+
+    IOACPIPlatformDevice *bestMux = nullptr;
+    if (const IORegistryPlane *acpiPlane = IORegistryEntry::getPlane("IOACPIPlane")) {
+        if (OSIterator *children = gpuAcpi->getChildIterator(acpiPlane)) {
+            while (OSObject *obj = children->getNextObject()) {
+                if (!obj->metaCast("IOACPIPlatformDevice")) {
+                    continue;
+                }
+                auto *child = static_cast<IOACPIPlatformDevice *>(obj);
+                if (!s3HasMuxMethods(child)) {
+                    continue;
+                }
+                UInt64 adr = 0;
+                const bool isInternalPanel =
+                    child->evaluateInteger("_ADR", &adr) == kIOReturnSuccess && ((adr & 0x0f00ULL) == 0x0400ULL);
+                if (!bestMux || isInternalPanel) {
+                    OSSafeReleaseNULL(bestMux);
+                    child->retain();
+                    bestMux = child;
+                    if (isInternalPanel) {
+                        break;
+                    }
+                }
+            }
+            children->release();
+        }
+    }
+
+    if (!bestMux && s3HasMuxMethods(gpuAcpi)) {
+        gpuAcpi->retain();
+        bestMux = gpuAcpi;
+    }
+
+    if (outGpuAcpi) {
+        *outGpuAcpi = gpuAcpi;
+    } else {
+        gpuAcpi->release();
+    }
+    return bestMux;
+}
+
+static void clearS3PanelState(NVRMOpenAdapter *adapter) {
+    if (!adapter) {
+        return;
+    }
+    OSSafeReleaseNULL(adapter->s3PanelState.muxDevice);
+    OSSafeReleaseNULL(adapter->s3PanelState.gpuAcpi);
+    adapter->s3PanelState = NVRMS3PanelState {};
+}
+
+static void saveS3PanelState(NVRMOpenAdapter *adapter) {
+    clearS3PanelState(adapter);
+    if (!s3FixEnabled(adapter)) {
+        return;
+    }
+
+    IOACPIPlatformDevice *gpuAcpi = nullptr;
+    IOACPIPlatformDevice *mux = findPanelMuxDevice(adapter->pciDevice, &gpuAcpi);
+    if (!mux) {
+        OSSafeReleaseNULL(gpuAcpi);
+        NVRM_LOG("S3 wake: no ACPI eDP MUX found");
+        return;
+    }
+
+    NVRMS3PanelState state {};
+    if (gpuAcpi && gpuAcpi->validateObject("DMMP") == kIOReturnSuccess) {
+        UInt32 muxPad = 0;
+        if (gpuAcpi->evaluateInteger("DMMP", &muxPad) == kIOReturnSuccess && muxPad != 0) {
+            state.muxPad = muxPad;
+            state.hasMuxPad = true;
+        } else {
+            NVRM_LOG("S3 eDP: DMMP unavailable or zero; skipping MUX save");
+            OSSafeReleaseNULL(gpuAcpi);
+            mux->release();
+            return;
+        }
+    }
+    if (gpuAcpi && gpuAcpi->validateObject("DLRP") == kIOReturnSuccess) {
+        UInt32 resetPad = 0;
+        if (gpuAcpi->evaluateInteger("DLRP", &resetPad) == kIOReturnSuccess && resetPad != 0) {
+            state.resetPad = resetPad;
+            state.hasResetPad = true;
+        }
+    }
+
+    UInt32 mode = 0;
+    UInt32 route = 0;
+    if (s3PanelMethod(mux, "MXDM", 0, &mode) != kIOReturnSuccess ||
+        s3PanelMethod(mux, "MXDS", 0, &route) != kIOReturnSuccess) {
+        NVRM_LOG("S3 eDP: MXDM/MXDS query failed; skipping MUX save");
+        OSSafeReleaseNULL(gpuAcpi);
+        mux->release();
+        return;
+    }
+    state.mode = mode;
+    state.route = route;
+    if ((!state.hasResetPad || !state.hasMuxPad || state.resetPad != state.muxPad) &&
+        mux->validateObject("LRST") == kIOReturnSuccess) {
+        UInt32 reset = 0;
+        if (s3PanelMethod(mux, "LRST", 0, &reset) == kIOReturnSuccess && reset <= 2) {
+            state.reset = reset;
+            state.hasResetMethod = true;
+        }
+    }
+    state.gpuAcpi = gpuAcpi;
+    state.muxDevice = mux;
+    adapter->s3PanelState = state;
+    NVRM_LOG("S3 eDP before sleep: mode=%u route=%u reset=%u hasReset=%u",
+             state.mode,
+             state.route,
+             state.reset,
+             state.hasResetMethod ? 1U : 0U);
+}
+
+static void restoreS3PanelState(NVRMOpenAdapter *adapter) {
+    if (!adapter) {
+        return;
+    }
+    const NVRMS3PanelState saved = adapter->s3PanelState;
+    adapter->s3PanelState = NVRMS3PanelState {};
+    IOACPIPlatformDevice *gpuAcpi = saved.gpuAcpi;
+    IOACPIPlatformDevice *mux = saved.muxDevice;
+    if (!mux) {
+        OSSafeReleaseNULL(gpuAcpi);
+        return;
+    }
+
+    // MXDM 2 is discrete-only; MXDS 2 routes the internal panel to NVIDIA.
+    if (saved.mode == 2 && saved.route == 2) {
+        UInt32 curMuxPad = 0;
+        UInt32 curResetPad = 0;
+        bool muxPadOk = true;
+        if (saved.hasMuxPad) {
+            muxPadOk = gpuAcpi && gpuAcpi->evaluateInteger("DMMP", &curMuxPad) == kIOReturnSuccess &&
+                       curMuxPad == saved.muxPad;
+        }
+        bool resetPadOk = true;
+        if (saved.hasResetPad) {
+            resetPadOk = gpuAcpi && gpuAcpi->evaluateInteger("DLRP", &curResetPad) == kIOReturnSuccess &&
+                         curResetPad == saved.resetPad && (!saved.hasMuxPad || curResetPad != curMuxPad);
+        }
+        UInt32 curMode = 0;
+        UInt32 curRoute = 0;
+        const bool queryOk = muxPadOk && s3PanelMethod(mux, "MXDM", 0, &curMode) == kIOReturnSuccess &&
+                             s3PanelMethod(mux, "MXDS", 0, &curRoute) == kIOReturnSuccess;
+        UInt32 curReset = 0;
+        if (queryOk && saved.hasResetMethod) {
+            (void)s3PanelMethod(mux, "LRST", 0, &curReset);
+        }
+        NVRM_LOG("S3 eDP after wake: queryOk=%u muxPadOk=%u mode=%u route=%u reset=%u",
+                 queryOk ? 1U : 0U,
+                 muxPadOk ? 1U : 0U,
+                 curMode,
+                 curRoute,
+                 curReset);
+
+        if (queryOk && curMode == saved.mode) {
+            if (curRoute == 1) {
+                static constexpr UInt32 kCandidates[] = {0x11U, 0x12U, 2U};
+                IOReturn lastStatus = kIOReturnSuccess;
+                for (UInt32 arg : kCandidates) {
+                    UInt32 out = 0;
+                    lastStatus = s3PanelMethod(mux, "MXDS", arg, &out);
+                    curRoute = 0;
+                    if (lastStatus == kIOReturnSuccess) {
+                        (void)s3PanelMethod(mux, "MXDS", 0, &curRoute);
+                    }
+                    if (curRoute == 2) {
+                        break;
+                    }
+                }
+                NVRM_LOG("S3 eDP discrete route restore: status=0x%x route=%u", lastStatus, curRoute);
+            }
+
+            if (curRoute == 2 && resetPadOk && saved.hasResetMethod && saved.reset == 2 && curReset == 1) {
+                const IOReturn status = s3PanelMethod(mux, "LRST", saved.reset, nullptr);
+                UInt32 restored = 0;
+                if (status == kIOReturnSuccess) {
+                    (void)s3PanelMethod(mux, "LRST", 0, &restored);
+                }
+                NVRM_LOG("S3 eDP link reset restore: status=0x%x state=%u", status, restored);
+            }
+        }
+    }
+    OSSafeReleaseNULL(gpuAcpi);
+    mux->release();
 }
 
 static void suspendClientReleases(NVRMOpenAdapter *adapter) {
     RmReleaseGuard releases(adapter);
-    NVScopedLock aperture(adapter->bar1MapLock);
     __atomic_store_n(&adapter->suspended, true, __ATOMIC_RELEASE);
 }
 
@@ -1095,9 +1129,10 @@ static void quiesceAdapter(NVRMOpenAdapter *adapter) {
             adapter->preSuspendHook(adapter->pmHookContext);
         }
     }
+    suspendClientReleases(adapter);
+    quiesceUserClients(adapter);
     rmQuiescePerfBoost(adapter, false);
     rmClearPerfBoostFloor(adapter);
-    suspendClientReleases(adapter);
     {
         NVScopedLock bus(adapter->displayI2cLock);
     }
@@ -1145,13 +1180,13 @@ static bool restartClientChannels(NVRMOpenAdapter *adapter) {
         adapter->safeToMmap = true;
     }
     __atomic_store_n(&adapter->suspended, false, __ATOMIC_RELEASE);
+    resumeUserClients(adapter);
     drainClientReleases(adapter);
     return true;
 }
 
 static IOReturn resumeRm(NVRMOpenAdapter *adapter, NVScopedLock &pmGuard) {
     if (adapter->nv.flags & NV_FLAG_SUSPENDED) {
-        refreshPowerSource();
         const NV_STATUS status = restorePower(adapter);
         if (status != NV_OK) {
             disableInterrupts(adapter);
@@ -1165,26 +1200,33 @@ static IOReturn resumeRm(NVRMOpenAdapter *adapter, NVScopedLock &pmGuard) {
         disableInterrupts(adapter);
         return kIOReturnIOError;
     }
-    adapter->tgpAppliedState = -1;
-    adapter->tgpFailCount = 0;
-    rmResumePerfBoost(adapter);
     if (adapter->nv.rc_timer_enabled && adapter->rcTimer) {
         adapter->rcTimer->setTimeout(1, kSecondScale);
     }
+    adapter->tgpAppliedState = -1;
+    adapter->tgpFailCount = 0;
+    rmResumePerfBoost(adapter);
     {
         NVScopedLock guard(adapter->pmHookLock);
         if (adapter->postResumeHook) {
             adapter->postResumeHook(adapter->pmHookContext, adapter->vramPreserved);
         }
     }
-    if (adapter->platformPower)
-        adapter->platformPower->delivered = 0;
     if (!anyAdapterSuspended()) {
-        for (auto *peer : gAdapters)
-            if (peer && peer->platformPower)
-                queuePowerEvent(peer->platformPower);
+        bool acPlugged = true, batteryPresent = false;
+        queryPowerSource(&acPlugged, &batteryPresent, true);
+        if (batteryPresent) {
+            rm_power_source_change_event(nullptr, !acPlugged);
+        }
+        if (!acPlugged) {
+            rmClearPerfBoostFloor(adapter);
+        }
+        if (batteryPresent || adapter->tgpBootEnabled) {
+            syncNotebookTgp(adapter, acPlugged, batteryPresent, true);
+        }
     }
-    return resumeDisplays(pmGuard, adapter);
+    resumeDisplays(pmGuard);
+    return kIOReturnSuccess;
 }
 
 static bool systemHibernating() {
@@ -1206,11 +1248,13 @@ static void suspendAdapter(NVRMOpenAdapter *adapter) {
         return;
     }
     quiesceAdapter(adapter);
+    saveS3PanelState(adapter);
     suspendDisplays();
     nv_revoke_gpu_mappings(&adapter->nv);
     const NV_STATUS stop = rm_stop_user_channels(nullptr, &adapter->nv);
     if (stop != NV_OK) {
         NVRM_LOG("RM channel stop failed (0x%x)", stop);
+        clearS3PanelState(adapter);
         adapter->vramPreserved = true;
         resumeRm(adapter, pmGuard);
         return;
@@ -1223,6 +1267,7 @@ static void suspendAdapter(NVRMOpenAdapter *adapter) {
     if (status != NV_OK) {
         // RM can fail after changing power depth. Roll it back with IRQs still enabled.
         NVRM_LOG("RM suspend failed (0x%x)", status);
+        clearS3PanelState(adapter);
         resumeRm(adapter, pmGuard);
         return;
     }
@@ -1241,12 +1286,14 @@ IOReturn resumeAdapter(NVRMOpenAdapter *adapter) {
     if (!adapter || !registered || !adapter->rmAdapterInit || adapter->stopping || adapter->nv.is_shutdown) {
         return kIOReturnNotReady;
     }
-    if (!adapter->suspended)
-        return displayResumeStatus(adapter);
+    if (!adapter->suspended) {
+        return kIOReturnSuccess;
+    }
     if (!bar1Reapply(adapter)) {
         NVRM_LOG("PCI configuration invalid after sleep, keeping adapter suspended");
         return kIOReturnIOError;
     }
+    restoreS3PanelState(adapter);
     if (adapter->hibernating && (adapter->nv.flags & NV_FLAG_SUSPENDED)) {
         const auto &pci = adapter->nv.pci_info;
         if (!rm_wait_for_bar_firewall(
@@ -1285,7 +1332,7 @@ static void stopDisplayEvents(NVRMOpenAdapter *adapter) {
     }
 }
 
-static bool teardownNvkmsDevice(NVRMOpenAdapter *adapter) {
+static void teardownNvkmsDevice(NVRMOpenAdapter *adapter) {
     drainNvkmsDevice(adapter);
     nvkmsResetBacklight(adapter);
 
@@ -1294,10 +1341,12 @@ static bool teardownNvkmsDevice(NVRMOpenAdapter *adapter) {
         if (dev) {
             detachSuspendedNvkmsDevice(adapter, dev);
         }
-        return true;
+        return;
     }
-    if (!dev)
-        return drainScanoutBackings(adapter, nullptr);
+    if (dev == nullptr) {
+        drainScanoutBackings(adapter, nullptr, true);
+        return;
+    }
     const struct NvKmsKapiFunctionsTable &kapi = adapter->nvkmsKapiTable;
     if (adapter->nvkmsOwnerHeld && kapi.releaseOwnership != nullptr) {
         kapi.releaseOwnership(dev);
@@ -1311,27 +1360,22 @@ static bool teardownNvkmsDevice(NVRMOpenAdapter *adapter) {
         }
         nvkmsNotifyHeadEvent(adapter, h, NVRM_DISPLAY_EVENT_MODESET, td.sequence);
         nvkmsFreeHeadAuxSurfaces(adapter, h, dev, td);
-        td.scanout.release(adapter, dev);
+        td.scanout.release(kapi, dev);
     }
 
-    adapter->firstModesetCommitted = false;
-    drainDeferredSurfaces(adapter, dev);
-    if (!drainScanoutBackings(adapter, dev)) {
-        // Remove EVO from global power walks but leave the RM client backing published descriptors alive.
-        __atomic_store_n(&adapter->nv.is_shutdown, NV_TRUE, __ATOMIC_RELEASE);
-        detachSuspendedNvkmsDevice(adapter, dev);
-        return false;
-    }
     {
         const auto state = IOSimpleLockLockDisableInterrupt(adapter->nvkmsDeviceLock);
         adapter->nvkmsKapiDevice = nullptr;
         IOSimpleLockUnlockEnableInterrupt(adapter->nvkmsDeviceLock, state);
     }
+    __atomic_store_n(&adapter->nvkmsKapiReady, false, __ATOMIC_RELEASE);
+    adapter->firstModesetCommitted = false;
+    drainDeferredSurfaces(adapter, dev);
+    drainScanoutBackings(adapter, dev, true);
     nvkmsFreeQueryClient(adapter);
     if (kapi.freeDevice != nullptr) {
         kapi.freeDevice(dev);
     }
-    return true;
 }
 
 static void shutdownGspRmCore(NVRMOpenAdapter *adapter) {
@@ -1432,7 +1476,6 @@ bool NVRMOpen::start(IOService *provider) {
     _adapter->pciDevice = _pciDevice;
     _adapter->pmHookLock = IOLockAlloc();
     _adapter->mmapLock = IOLockAlloc();
-    _adapter->bar1MapLock = IOLockAlloc();
     _adapter->displayFlipLock = IOLockAlloc();
     _adapter->displayTopologyLock = IOLockAlloc();
     _adapter->displayI2cLock = IOLockAlloc();
@@ -1452,7 +1495,6 @@ bool NVRMOpen::start(IOService *provider) {
     _adapter->tgpFailCount = 0;
     if (_adapter->pmHookLock == nullptr ||
         _adapter->mmapLock == nullptr ||
-        _adapter->bar1MapLock == nullptr ||
         _adapter->displayFlipLock == nullptr ||
         _adapter->displayTopologyLock == nullptr ||
         _adapter->displayI2cLock == nullptr ||
@@ -1553,15 +1595,23 @@ bool NVRMOpen::start(IOService *provider) {
         return false;
     }
 
-    bool consoleMoved = false;
-    if (!prepareBar1(consoleMoved)) {
+    const auto resize = bar1Resize(_adapter);
+    if (resize == Bar1Result::Failed) {
         teardown();
         return false;
     }
-    const auto console = NVRMOpenRegistry::classifyBootConsole(_adapter);
+    if (resize == Bar1Result::Resized || resize == Bar1Result::ConsoleMoved) {
+        _bar1Resized = true;
+        if (!probePciBars(nullptr, nullptr)) {
+            NVRM_LOG("Failed to refresh PCI BARs after BAR1 resize");
+            teardown();
+            return false;
+        }
+    }
+    const bool ownsConsole = NVRMOpenRegistry::adapterOwnsBootConsole(_adapter, nullptr);
     {
         NVScopedLock guard(NVRMOpenRegistry::gRegistryLock);
-        _adapter->bootConsole = console;
+        _adapter->ownsBootConsole = ownsConsole;
     }
 
     if (!setupInterrupts()) {
@@ -1570,17 +1620,33 @@ bool NVRMOpen::start(IOService *provider) {
         return false;
     }
 
-    {
-        NVScopedLock guard(NVRMOpenRegistry::pmTransitionLock);
-        NVRMOpenRegistry::refreshPowerSource();
-    }
+    setupPowerSourceMonitoring();
+
     if (!bringupGspRm()) {
         NVRM_LOG("GSP-RM initialization failed for %s", _adapter->info.chipName);
         teardown();
         return false;
     }
 
-    setupPowerSourceMonitoring();
+    if (_powerSourceService != nullptr) {
+        refreshPowerSourceFromService(_powerSourceService);
+    }
+    {
+        bool acPlugged = true, batteryPresent = false;
+        NVScopedLock pmGuard(NVRMOpenRegistry::pmTransitionLock);
+        NVRMOpenRegistry::queryPowerSource(&acPlugged, &batteryPresent, _powerSourceService == nullptr);
+        if (!NVRMOpenRegistry::anyAdapterSuspended()) {
+            if (batteryPresent) {
+                rm_power_source_change_event(nullptr, !acPlugged);
+            }
+            if (!acPlugged) {
+                NVRMOpenRegistry::rmClearPerfBoostFloor(_adapter);
+            }
+            if (batteryPresent || _adapter->tgpBootEnabled) {
+                NVRMOpenRegistry::syncNotebookTgp(_adapter, acPlugged, batteryPresent, true);
+            }
+        }
+    }
 
     PMinit();
     provider->joinPMtree(this);
@@ -1588,7 +1654,8 @@ bool NVRMOpen::start(IOService *provider) {
     _pmInitialized = true;
 
     const bool displayReady = bringupNvkmsAndDisplay();
-    if (consoleMoved && (!displayReady || !_fbCount || _adapter->info.displayCapability != NVRM_DISPLAY_CAPABLE)) {
+    if (resize == Bar1Result::ConsoleMoved &&
+        (!displayReady || !_fbCount || _adapter->info.displayCapability != NVRM_DISPLAY_CAPABLE)) {
         NVRM_LOG("Display startup failed after moving the firmware console");
         teardown();
         return false;
@@ -1598,6 +1665,31 @@ bool NVRMOpen::start(IOService *provider) {
     }
 
     publishGpuRegistryProperties();
+
+    // Publish parallel native Vulkan (Mesa NVK) RMAPI bridge service ("NVRM").
+    // Never fails NVRMOpen::start() if unavailable.
+    {
+#pragma push_macro("NVRM")
+#ifdef NVRM
+#undef NVRM
+#endif
+        NVRM *bridge = NVRM::withAdapter(_adapter);
+        if (bridge != nullptr) {
+            if (bridge->attach(this)) {
+                if (bridge->start(this)) {
+                    _nvrmBridgeService = bridge;
+                    bridge->registerService();
+                    NVRM_LOG("Published parallel NVRM bridge service for native Vulkan/NVK");
+                } else {
+                    bridge->detach(this);
+                    bridge->release();
+                }
+            } else {
+                bridge->release();
+            }
+        }
+#pragma pop_macro("NVRM")
+    }
 
     if (!_adapter->displayOnly) {
         NVRMOpenRegistry::rmSetUploadBudget(_adapter);
@@ -1610,6 +1702,7 @@ bool NVRMOpen::start(IOService *provider) {
         }
         startGuard.unlock();
         if (!canMatch) {
+            _pciDevice->removeProperty("LoadAccelerator");
             NVRM_LOG("No framebuffer VRAM descriptor available, withholding accelerator matching");
         } else if (_pciDevice->setProperty("LoadAccelerator", kOSBooleanTrue)) {
             _pciDevice->registerService();
@@ -1621,12 +1714,14 @@ bool NVRMOpen::start(IOService *provider) {
     }
 
     registerService();
-    NVRM_DBG("Started %s at PCI %02x:%02x.%x (BAR1=%llu MiB, GSP-RM=%u)",
+    NVRM_DBG("Started %s at PCI %02x:%02x.%x (BAR0=0x%llx, BAR1=0x%llx [%llu MiB], GSP-RM=%u)",
              _adapter->info.chipName,
              bus,
              dev,
              fn,
-             _adapter->info.bar1Length >> kBar1MiBShift,
+             _adapter->info.bar0PhysAddr,
+             _adapter->info.bar1PhysAddr,
+             _adapter->info.bar1Length >> 20,
              _adapter->info.gspRmActive);
     return true;
 }
@@ -1662,7 +1757,7 @@ void NVRMOpen::teardown() {
         pmGuard.unlock();
         _pciDevice->setBusMasterEnable(false);
         _pciDevice->close(this);
-        NVRM_LOG("GPU removed without RM shutdown, reboot required to reclaim it");
+        NVRM_LOG("Suspended GPU removed without RM shutdown, reboot required to reclaim it");
         return;
     }
     const bool handedOff = _adapter && __atomic_load_n(&_adapter->consoleDisabled, __ATOMIC_ACQUIRE);
@@ -1675,6 +1770,7 @@ void NVRMOpen::teardown() {
     clearPciBars();
 
     if (_adapter != nullptr) {
+        NVRMOpenRegistry::clearS3PanelState(_adapter);
         if (_adapter->displayFlipScratch != nullptr) {
             IOFree(_adapter->displayFlipScratch, sizeof(NVRMDisplayFlipScratch));
             _adapter->displayFlipScratch = nullptr;
@@ -1696,13 +1792,13 @@ void NVRMOpen::teardown() {
             IORecursiveLockFree(_adapter->clientReleases.lock);
             _adapter->clientReleases.lock = nullptr;
         }
-        if (_adapter->rmTelemetryLock != nullptr) {
-            IOLockFree(_adapter->rmTelemetryLock);
-            _adapter->rmTelemetryLock = nullptr;
-        }
         if (_adapter->perfBoostLock != nullptr) {
             IOLockFree(_adapter->perfBoostLock);
             _adapter->perfBoostLock = nullptr;
+        }
+        if (_adapter->rmTelemetryLock != nullptr) {
+            IOLockFree(_adapter->rmTelemetryLock);
+            _adapter->rmTelemetryLock = nullptr;
         }
         if (_displayStartLock) {
             IOLockFree(_displayStartLock);
@@ -1719,10 +1815,6 @@ void NVRMOpen::teardown() {
         if (_adapter->displayTopologyLock != nullptr) {
             IOLockFree(_adapter->displayTopologyLock);
             _adapter->displayTopologyLock = nullptr;
-        }
-        if (_adapter->bar1MapLock) {
-            IOLockFree(_adapter->bar1MapLock);
-            _adapter->bar1MapLock = nullptr;
         }
         if (_adapter->displayFlipLock != nullptr) {
             IOLockFree(_adapter->displayFlipLock);
@@ -1765,12 +1857,16 @@ IOReturn NVRMOpen::setPowerState(unsigned long powerStateOrdinal, IOService *wha
     if (_adapter) {
         if (powerStateOrdinal == 0) {
             NVRMOpenRegistry::suspendAdapter(_adapter);
-        } else if (NVRMOpenRegistry::resumeAdapter(_adapter) == kIOReturnSuccess &&
-                   !__atomic_load_n(&_adapter->numHeads, __ATOMIC_ACQUIRE) &&
-                   __atomic_load_n(&_adapter->numHwHeads, __ATOMIC_ACQUIRE)) {
-            NVNvkmsDeviceRef dev(_adapter);
-            if (dev.get()) {
-                startDisplayClients(false);
+        } else if (NVRMOpenRegistry::resumeAdapter(_adapter) == kIOReturnSuccess) {
+            if (!__atomic_load_n(&_adapter->numHeads, __ATOMIC_ACQUIRE) &&
+                __atomic_load_n(&_adapter->numHwHeads, __ATOMIC_ACQUIRE)) {
+                NVNvkmsDeviceRef dev(_adapter);
+                if (dev.get()) {
+                    startDisplayClients(false);
+                }
+            }
+            if (_powerSourceService != nullptr) {
+                refreshPowerSourceFromService(_powerSourceService);
             }
         }
     }
@@ -1794,14 +1890,18 @@ bool NVRMOpen::stopAdapter(NVScopedLock &pmGuard) {
 
     // IOFramebuffer stop takes the controller gate. Its wake callback takes the PM lock.
     pmGuard.unlock();
+    if (_nvrmBridgeService != nullptr) {
+        _nvrmBridgeService->markStopping();
+        _nvrmBridgeService->stop(this);
+        _nvrmBridgeService->detach(this);
+        OSSafeReleaseNULL(_nvrmBridgeService);
+    }
     stopDisplayClients();
     pmGuard.lock();
 
-    if (!NVRMOpenRegistry::teardownNvkmsDevice(_adapter)) {
-        __atomic_store_n(&_adapter->nv.is_shutdown, NV_TRUE, __ATOMIC_RELEASE);
-        NVRMOpenRegistry::disableInterrupts(_adapter);
-        NVRM_LOG("Display mappings still retained at stop, preserving GPU backing until reboot");
-    } else if (!_adapter->nv.is_shutdown) {
+    NVRMOpenRegistry::clearS3PanelState(_adapter);
+    NVRMOpenRegistry::teardownNvkmsDevice(_adapter);
+    if (!_adapter->nv.is_shutdown) {
         NVRMOpenRegistry::shutdownGspRmCore(_adapter);
         __atomic_store_n(&_adapter->nv.is_shutdown, NV_TRUE, __ATOMIC_RELEASE);
     }
@@ -1812,178 +1912,196 @@ bool NVRMOpen::stopAdapter(NVScopedLock &pmGuard) {
 
 void NVRMOpen::systemWillShutdown(IOOptionBits specifier) {
     if (specifier == kIOMessageSystemWillRestart || specifier == kIOMessageSystemWillPowerOff) {
-        NVScopedLock pmGuard(NVRMOpenRegistry::pmTransitionLock);
-        if (stopAdapter(pmGuard)) {
-            _pciDevice->setBusMasterEnable(false);
-            IODelay(1);
-            // A quarantined RM still owns the relocated window behind published descriptors.
-            if (!_adapter->rmAdapterInit) {
-                bar1RestoreFirmware(_pciDevice, true, true);
-                _bar1Resized = false;
+        int noShutdown = 0;
+        if (PE_parse_boot_argn("-nvrmnoshutdown", &noShutdown, sizeof(noShutdown))) {
+            NVRM_LOG("systemWillShutdown: skipped (-nvrmnoshutdown)");
+            super::systemWillShutdown(specifier);
+            return;
+        }
+        teardownPowerSourceMonitoring();
+
+        struct ShutdownWork {
+            NVRMOpen *self;
+            IOLock *lock;
+            bool done;
+            bool timedOut;
+
+            static void entry(void *param, wait_result_t) {
+                auto *w = static_cast<ShutdownWork *>(param);
+                NVRMOpen *svc = w->self;
+                {
+                    NVScopedLock pmGuard(NVRMOpenRegistry::pmTransitionLock);
+                    if (svc->stopAdapter(pmGuard)) {
+                        if (svc->_pciDevice != nullptr) {
+                            svc->_pciDevice->setBusMasterEnable(false);
+                            IODelay(1);
+                            bar1RestoreFirmware(svc->_pciDevice, true, true);
+                            svc->_bar1Resized = false;
+                        }
+                    }
+                }
+                bool freeSelf = false;
+                IOLockLock(w->lock);
+                w->done = true;
+                freeSelf = w->timedOut;
+                IOLockWakeup(w->lock, &w->done, true);
+                IOLockUnlock(w->lock);
+                svc->release();
+                if (freeSelf) {
+                    IOLockFree(w->lock);
+                    IOFree(w, sizeof(*w));
+                }
+                thread_terminate(current_thread());
+            }
+        };
+
+        auto *work = static_cast<ShutdownWork *>(IOMallocZero(sizeof(ShutdownWork)));
+        IOLock *lock = work ? IOLockAlloc() : nullptr;
+        thread_t worker = THREAD_NULL;
+        if (work != nullptr && lock != nullptr) {
+            work->self = this;
+            work->lock = lock;
+            this->retain();
+            if (kernel_thread_start(&ShutdownWork::entry, work, &worker) == KERN_SUCCESS) {
+                thread_deallocate(worker);
+                uint64_t deadline = 0;
+                clock_interval_to_deadline(4000U, kMillisecondScale, &deadline);
+                IOLockLock(lock);
+                while (!work->done) {
+                    const int waitRc = IOLockSleepDeadline(lock, &work->done, deadline, THREAD_UNINT);
+                    if (waitRc == THREAD_TIMED_OUT) {
+                        break;
+                    }
+                }
+                const bool completed = work->done;
+                if (!completed) {
+                    work->timedOut = true;
+                }
+                IOLockUnlock(lock);
+                if (completed) {
+                    IOLockFree(lock);
+                    IOFree(work, sizeof(*work));
+                } else {
+                    NVRM_LOG("systemWillShutdown: GSP/NVKMS teardown timed out after 4000 ms; continuing shutdown");
+                    if (_pciDevice != nullptr) {
+                        _pciDevice->setBusMasterEnable(false);
+                    }
+                }
+            } else {
+                this->release();
+                IOLockFree(lock);
+                IOFree(work, sizeof(*work));
+                NVRM_LOG("systemWillShutdown: kernel_thread_start failed; skipping blocking teardown");
+            }
+        } else {
+            if (lock != nullptr) {
+                IOLockFree(lock);
+            }
+            if (work != nullptr) {
+                IOFree(work, sizeof(*work));
             }
         }
     }
     super::systemWillShutdown(specifier);
 }
 
-static void platformPowerWorker(thread_call_param_t context, thread_call_param_t) {
-    using namespace NVRMOpenRegistry;
-    auto *adapter = static_cast<NVRMOpenAdapter *>(context);
-    auto *power = adapter->platformPower;
-    NVScopedLock pmGuard(pmTransitionLock);
-    NVScopedLock guard(power->lock);
-    if (!power->stopping &&
-        !adapter->stopping &&
-        !adapter->nv.is_shutdown &&
-        adapter->rmClientReady &&
-        !anyAdapterSuspended()) {
-        const bool refresh = power->sourceDirty;
-        const bool status = power->statusDirty;
-        const auto auxiliary = power->auxiliary;
-#ifdef DEBUG
-        bool probe = power->platformDirty;
-        power->platformDirty = false;
-#endif
-        power->sourceDirty = power->statusDirty = false;
-        power->auxiliary = 0;
-        guard.unlock();
-
-        if (refresh) {
-            const auto bits = refreshPowerSource(power);
-            if (!(bits & SourceValid)) {
-                power->delivered = 0;
-            } else if (adapter->mobileConfig && bits != power->delivered) {
-                const auto rc = rmSyncPowerSource(adapter, bits & SourceAC);
-                power->delivered = rc == NV_OK ? bits : 0;
-                NVRM_DBG("GPU %u power source %s, RM status 0x%x",
-                         adapter->info.gpuIndex,
-                         bits & SourceAC ? "AC" : "battery",
-                         rc);
-                if (rc == NV_OK) {
-                    NVNvkmsDeviceRef dev(adapter);
-                    if (dev.get())
-                        finishNvkmsPreflight(dev.get());
-                } else if (rc != NV_ERR_NOT_SUPPORTED) {
-                    NVRM_LOG("GPU %u power source reconciliation failed (0x%x)", adapter->info.gpuIndex, rc);
-                }
-                if (!(bits & SourceAC)) {
-                    rmClearPerfBoostFloor(adapter);
-                } else {
-                    __atomic_store_n(&adapter->lastPerfBoostNs, 0ULL, __ATOMIC_RELEASE);
-                }
-                syncNotebookTgp(adapter, (bits & SourceAC) != 0, (bits & BatteryPresent) != 0, false);
-#ifdef DEBUG
-                probe = true;
-#endif
-            }
-        }
-        if (auxiliary || status)
-            NVRM_DBG("GPU %u ACPI auxiliary=0x%x PRH change=%u", adapter->info.gpuIndex, auxiliary, status);
-        if (auxiliary)
-            rm_acpi_notify(nullptr, &adapter->nv, auxiliary);
-        if (status)
-            rm_acpi_notify(nullptr, &adapter->nv, PFM_REQ_HNDLR_EVENT_STATUS_CHANGE);
-#ifdef DEBUG
-        if (probe && power->bus)
-            rmProbeNvpcf(adapter);
-#endif
-        guard.lock();
+void NVRMOpen::refreshPowerSourceFromService(IOService *service) {
+    bool acPlugged = true, batteryPresent = false;
+    if (!NVRMOpenRegistry::readPowerSourceProperties(service, &acPlugged, &batteryPresent)) {
+        return;
     }
-    if (!--power->pending)
-        IOLockWakeup(power->lock, power, false);
+    NVScopedLock pmGuard(NVRMOpenRegistry::pmTransitionLock);
+    if (NVRMOpenRegistry::updatePowerSourceCache(acPlugged, batteryPresent) &&
+        _adapter &&
+        _adapter->rmAdapterInit &&
+        !NVRMOpenRegistry::anyAdapterSuspended()) {
+        rm_power_source_change_event(nullptr, !acPlugged);
+        NVNvkmsDeviceRef dev(_adapter);
+        if (dev.get()) {
+            NVRMOpenRegistry::finishNvkmsPreflight(dev.get());
+        }
+        if (!acPlugged) {
+            NVRMOpenRegistry::rmClearPerfBoostFloor(_adapter);
+        } else {
+            __atomic_store_n(&_adapter->lastPerfBoostNs, 0ULL, __ATOMIC_RELEASE);
+        }
+        if (batteryPresent || _adapter->tgpBootEnabled) {
+            NVRMOpenRegistry::syncNotebookTgp(_adapter, acPlugged, batteryPresent, false);
+        }
+    }
+}
+
+bool NVRMOpen::powerSourcePublished(void *target, void *refCon, IOService *newService, IONotifier *notifier) {
+    (void)refCon;
+    (void)notifier;
+    auto *self = static_cast<NVRMOpen *>(target);
+    if (self == nullptr || newService == nullptr) {
+        return true;
+    }
+    if (self->_powerSourceService == nullptr) {
+        newService->retain();
+        self->_powerSourceService = newService;
+        self->_powerSourceInterestNotifier =
+            newService->registerInterest(gIOGeneralInterest, &NVRMOpen::powerSourceInterest, self, nullptr);
+    }
+    self->refreshPowerSourceFromService(newService);
+    return true;
+}
+
+IOReturn NVRMOpen::powerSourceInterest(
+    void *target, void *refCon, UInt32 messageType, IOService *provider, void *messageArgument, vm_size_t argSize) {
+    (void)refCon;
+    (void)messageType;
+    (void)messageArgument;
+    (void)argSize;
+    auto *self = static_cast<NVRMOpen *>(target);
+    if (self != nullptr && provider != nullptr) {
+        self->refreshPowerSourceFromService(provider);
+    }
+    return kIOReturnSuccess;
 }
 
 void NVRMOpen::setupPowerSourceMonitoring() {
-    using namespace NVRMOpenRegistry;
-    auto *power = static_cast<NVRMPlatformPower *>(IOMallocZero(sizeof(NVRMPlatformPower)));
-    if (!power ||
-        !(power->lock = IOLockAlloc()) ||
-        !(power->call = thread_call_allocate_with_options(
-              platformPowerWorker, _adapter, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE))) {
-        if (power) {
-            if (power->lock)
-                IOLockFree(power->lock);
-            IOFree(power, sizeof(*power));
-        }
-        NVRM_LOG("Cannot allocate power notification worker");
-        return;
+    bool acPlugged = true, batteryPresent = false;
+    NVRMOpenRegistry::queryPowerSource(&acPlugged, &batteryPresent);
+
+    if (OSDictionary *matching = IOService::serviceMatching("IOPMPowerSource")) {
+        _powerSourceMatchNotifier = IOService::addMatchingNotification(
+            gIOPublishNotification, matching, &NVRMOpen::powerSourcePublished, this, nullptr, 0);
     }
-    NVScopedLock pmGuard(pmTransitionLock);
-    _adapter->platformPower = power;
-    if (auto *matching = IOService::serviceMatching("IOPMPowerSource")) {
-        power->published = IOService::addMatchingNotification(
-            gIOPublishNotification, matching, powerSourcePublished, power, nullptr, 0);
-        matching->release();
-    }
-    if (!power->published)
-        NVRM_LOG("Cannot monitor power source publication");
-    if (_adapter->mobileConfig && isNotebookChassis()) {
-        power->gpu = findPciAcpiDevice(_pciDevice);
-        if (power->gpu) {
-            power->gpuInterest = power->gpu->registerInterest(gIOGeneralInterest, acpiPowerInterest, power, nullptr);
-            if (power->gpuInterest)
-                rm_request_dnotifier_state(nullptr, &_adapter->nv);
-            else
-                NVRM_LOG("Cannot monitor GPU power notifications");
-        }
-#ifdef DEBUG
-        if (gDebugLogging) {
-            power->bus = findPlatformBus();
-            if (power->bus && power->bus->validateObject("NPCF._DSM") != kIOReturnSuccess)
-                OSSafeReleaseNULL(power->bus);
-            if (power->bus) {
-                power->busInterest =
-                    power->bus->registerInterest(gIOGeneralInterest, acpiPowerInterest, power, nullptr);
-                if (!power->busInterest)
-                    NVRM_DBG("Cannot monitor NVPCF status");
-                queuePowerEvent(power, PFM_REQ_HNDLR_EVENT_STATUS_CHANGE, true);
-            }
-        }
-#endif
-    }
-    queuePowerEvent(power);
 }
 
 void NVRMOpen::teardownPowerSourceMonitoring() {
-    if (!_adapter || !_adapter->platformPower)
-        return;
-    auto *power = _adapter->platformPower;
-    NVScopedLock guard(power->lock);
-    power->stopping = true;
-    guard.unlock();
-    if (power->published)
-        power->published->remove();
-    if (power->gpuInterest)
-        power->gpuInterest->remove();
-#ifdef DEBUG
-    if (power->busInterest)
-        power->busInterest->remove();
-#endif
-    guard.lock();
-    if (thread_call_cancel(power->call))
-        --power->pending;
-    while (power->pending)
-        IOLockSleep(power->lock, power, THREAD_UNINT);
-    guard.unlock();
-    NVRMOpenRegistry::removeSourceWatches(power, true);
-    OSSafeReleaseNULL(power->gpu);
-#ifdef DEBUG
-    OSSafeReleaseNULL(power->bus);
-#endif
-    {
-        NVScopedLock pmGuard(NVRMOpenRegistry::pmTransitionLock);
-        _adapter->platformPower = nullptr;
+    if (_powerSourceInterestNotifier != nullptr) {
+        _powerSourceInterestNotifier->remove();
+        _powerSourceInterestNotifier = nullptr;
     }
-    thread_call_free(power->call);
-    IOLockFree(power->lock);
-    IOFree(power, sizeof(*power));
+    if (_powerSourceMatchNotifier != nullptr) {
+        _powerSourceMatchNotifier->remove();
+        _powerSourceMatchNotifier = nullptr;
+    }
+    OSSafeReleaseNULL(_powerSourceService);
+}
+
+static uint32_t bar1FindExtCap(IOPCIDevice *pci, uint16_t id) {
+    uint32_t off = 0x100;
+    for (int hops = 0; off >= 0x100 && off < 0x1000 && hops < 64; ++hops) {
+        const uint32_t hdr = pci->extendedConfigRead32(off);
+        if (hdr == 0 || hdr == 0xFFFFFFFFU) {
+            return 0;
+        }
+        if ((hdr & 0xFFFFU) == id) {
+            return off;
+        }
+        off = (hdr >> 20) & 0xFFCU;
+    }
+    return 0;
 }
 
 // XNU bounds the rounded end page of a physical descriptor to UINT32_MAX.
 static constexpr uint64_t kBar1PhysicalLimit = static_cast<uint64_t>(UINT32_MAX) << PAGE_SHIFT;
 static constexpr uint64_t kBar1HtStart = 0xFD00000000ULL;
 static constexpr uint64_t kBar1HtEnd = 1ULL << 40;
-static constexpr uint32_t kPcieConfigBytes = 4096;
 
 struct Bar1HostWindow {
     uint64_t lo;
@@ -2122,9 +2240,6 @@ static Bar1State *bar1StateForLocked(IOPCIDevice *gpu, bool create) {
     return nullptr;
 }
 
-static constexpr uint32_t kBar1MaxSizeCode = 19U;
-static constexpr uint32_t kBar1AutoMaxSizeCode = 16U;
-
 static bool bar1ParseArg(uint32_t *mib, bool *useMax) {
     *mib = 0;
     *useMax = false;
@@ -2139,14 +2254,16 @@ static bool bar1ParseArg(uint32_t *mib, bool *useMax) {
     }
     uint64_t val = 0;
     memcpy(&val, buf, sizeof(val));
-    if (val && val <= (1ULL << kBar1MaxSizeCode) && !(val & (val - 1)))
+    if (val > 0 && val < 0x100000ULL) {
         *mib = static_cast<uint32_t>(val);
-    return true;
+        return true;
+    }
+    return false;
 }
 
 static Bar1HostWindow bar1Window(uint32_t range, uint32_t upperBase, uint32_t upperLimit) {
     return {(static_cast<uint64_t>(upperBase) << 32) | ((range & 0xFFF0U) << 16),
-            (static_cast<uint64_t>(upperLimit) << 32) | (range & ~kBar1MiBMask) | kBar1MiBMask};
+            (static_cast<uint64_t>(upperLimit) << 32) | (range & 0xFFF00000U) | 0xFFFFFU};
 }
 
 static bool bar1RangeBusy(const Bar1State &s, uint64_t lo, uint64_t hi, uint64_t *outConflictLo) {
@@ -2211,6 +2328,12 @@ static bool bar1RangeBusy(const Bar1State &s, uint64_t lo, uint64_t hi, uint64_t
         }
         if (busy) {
             *outConflictLo = conflictLo;
+            NVRM_DBG("BAR1: 0x%llx-0x%llx is used by %02x:%02x.%x",
+                     lo,
+                     hi,
+                     d->getBusNumber(),
+                     d->getDeviceNumber(),
+                     d->getFunctionNumber());
             break;
         }
     }
@@ -2352,12 +2475,8 @@ static bool bar1Rollback(Bar1State &s, bool handedOff, uint16_t *command, bool f
     return reacquireBootConsole(pe);
 }
 
-static Bar1Result bar1Reject(const char *reason, Bar1Result result = Bar1Result::Skipped) {
-    NVRM_LOG("nvrmbar1 rejected: %s", reason);
-    return result;
-}
-
 static Bar1Result bar1Commit(Bar1State &s, OSArray *replacement, bool ownsBootConsole) {
+    NVScopedLock consoleGuard(gConsoleAccessLock);
     IOPlatformExpert *pe = IOService::getPlatform();
     PE_Video con {};
     uint64_t phys = 0;
@@ -2374,28 +2493,27 @@ static Bar1Result bar1Commit(Bar1State &s, OSArray *replacement, bool ownsBootCo
                 !con.v_rowBytes ||
                 con.v_height > available / con.v_rowBytes ||
                 con.v_height > (UINT32_MAX - PAGE_MASK) / con.v_rowBytes) {
-                return bar1Reject("console ownership, hold or extent invalid");
+                return Bar1Result::Skipped;
             }
             s.oldConsolePhys = phys;
             s.newConsolePhys = m.newAddr + (phys - m.oldAddr);
             break;
         }
     } else if (ownsBootConsole) {
-        return bar1Reject("owned console no longer readable");
+        return Bar1Result::Skipped;
     }
 
     if (s.gpu->getDeviceMemory() != s.firmwareMemory || !bar1Matches(s, false)) {
-        return bar1Reject("PCI layout or descriptors changed");
+        return Bar1Result::Skipped;
     }
     if (s.oldConsolePhys) {
         // Release stops userspace progress updates while the old mapping is still valid.
         if (pe->setConsoleInfo(nullptr, kPEReleaseScreen) != kIOReturnSuccess) {
-            return bar1Reject("console release failed");
+            return Bar1Result::Skipped;
         }
         gBootConsoleHeld = true;
         if (pe->setConsoleInfo(nullptr, kPEDisableScreen) != kIOReturnSuccess) {
-            return reacquireBootConsole(pe) ? bar1Reject("console disable failed, reacquired")
-                                            : bar1Reject("console disable and reacquire failed", Bar1Result::Failed);
+            return reacquireBootConsole(pe) ? Bar1Result::Skipped : Bar1Result::Failed;
         }
         // Drain the last progress-meter writes before disabling PCI memory decode.
         __asm__ volatile("sfence" ::: "memory");
@@ -2415,102 +2533,60 @@ static Bar1Result bar1Commit(Bar1State &s, OSArray *replacement, bool ownsBootCo
         if (!restored && s.gpu->getDeviceMemory() != replacement && bar1Matches(s, true)) {
             s.gpu->setDeviceMemory(replacement);
         }
-        return restored ? bar1Reject("relocation failed, firmware rollback verified")
-                        : bar1Reject("relocation and firmware rollback failed", Bar1Result::Failed);
+        NVRM_LOG("BAR1: relocation failed, firmware restore %s", restored ? "verified" : "failed");
+        return restored ? Bar1Result::Skipped : Bar1Result::Failed;
     }
     return s.oldConsolePhys ? Bar1Result::ConsoleMoved : Bar1Result::Resized;
 }
 
-static constexpr uint32_t kRebarCapability = 0x15U;
-static constexpr uint32_t kRebarEntryBytes = 2U * sizeof(uint32_t);
-static constexpr uint32_t kRebarFirstControl = kRebarEntryBytes;
-static constexpr uint32_t kRebarCountShift = 5U;
-static constexpr uint32_t kRebarIndexMask = 7U;
-static constexpr uint32_t kBarTypeMask = NVRM_PCICFG_BAR_REQTYPE_MASK | NVRM_PCICFG_BAR_MEMTYPE_MASK;
-static constexpr uint32_t kBarPrefetchable = 1U << 3;
-static constexpr uint32_t kBar1MaxHostWindows = 8;
-static constexpr uint32_t kBar1MaxPlacementAttempts = 64;
-static constexpr uint32_t kRebarSizeShift = 8U;
-static constexpr uint32_t kRebarSizeMask = 0x3FU;
-static constexpr uint32_t kRebarSupportedShift = 4U;
-static constexpr uint32_t kPcieExtStart = 0x100;
-static constexpr uint32_t kPcieExtVersionMask = 0xF0000U;
-static constexpr uint32_t kPcieExtNextShift = 20U;
-
-enum class Bar1RebarStatus { Absent, Valid, Invalid };
-
-struct Bar1Rebar {
-    uint16_t offset;
-    uint32_t control;
-    uint32_t sizes;
-};
-
-static Bar1RebarStatus bar1DiscoverRebar(IOPCIDevice *gpu, uint64_t length, Bar1Rebar &bar) {
-    constexpr uint32_t kMinCapabilityBytes = 2U * sizeof(uint32_t);
-    constexpr uint32_t kMaxHops = (kPcieConfigBytes - kPcieExtStart) / kMinCapabilityBytes;
-    uint32_t rebar = 0;
-    uint32_t limit = kPcieConfigBytes;
-    uint32_t off = kPcieExtStart;
-    for (uint32_t hops = 0; off; ++hops) {
-        if (hops == kMaxHops || off < kPcieExtStart || off % sizeof(uint32_t))
-            return Bar1RebarStatus::Invalid;
-        const uint32_t header = gpu->extendedConfigRead32(off);
-        if (!header && !hops)
-            return Bar1RebarStatus::Absent;
-        const uint16_t id = static_cast<uint16_t>(header);
-        // VFIO can mask the first capability with a Null header that still links to the next one.
-        if (id == UINT16_MAX || (!(header & kPcieExtVersionMask) && (hops || id)))
-            return Bar1RebarStatus::Invalid;
-        if (id == kRebarCapability) {
-            if (rebar)
-                return Bar1RebarStatus::Invalid;
-            rebar = off;
-        }
-        off = header >> kPcieExtNextShift;
-        if (rebar && off > rebar && off < limit)
-            limit = off;
-    }
-    if (!rebar)
-        return Bar1RebarStatus::Absent;
-    uint32_t offset = rebar + kRebarFirstControl;
-    if (offset >= limit)
-        return Bar1RebarStatus::Invalid;
-    uint32_t control = gpu->extendedConfigRead32(offset);
-    const uint32_t count = (control >> kRebarCountShift) & kRebarIndexMask;
-    if (!count || count > NVRM_PCICFG_NUM_BARS || offset + (count - 1U) * kRebarEntryBytes >= limit)
-        return Bar1RebarStatus::Invalid;
-    uint32_t seen = 0;
-    for (uint32_t i = 0; i < count; ++i, offset += kRebarEntryBytes) {
-        if (i)
-            control = gpu->extendedConfigRead32(offset);
-        const uint32_t index = control & kRebarIndexMask;
-        const uint32_t cap = gpu->extendedConfigRead32(offset - sizeof(uint32_t));
-        const uint32_t sizes = cap >> kRebarSupportedShift;
-        const uint32_t code = (control >> kRebarSizeShift) & kRebarSizeMask;
-        if (index >= NVRM_PCICFG_NUM_BARS || (seen & (1U << index)) || cap == UINT32_MAX || !(sizes & (1ULL << code)))
-            return Bar1RebarStatus::Invalid;
-        seen |= 1U << index;
-        if (index == NV_GPU_BAR_INDEX_FB) {
-            if ((kBar1MiB << code) != length)
-                return Bar1RebarStatus::Invalid;
-            bar = Bar1Rebar {static_cast<uint16_t>(offset), control, sizes};
-        }
-    }
-    return bar.offset ? Bar1RebarStatus::Valid : Bar1RebarStatus::Absent;
-}
-
-static const char *bar1Plan(Bar1State &s, const Bar1Rebar &bar, uint32_t mib, bool useMax) {
+static bool bar1Plan(Bar1State &s, uint32_t mib, bool useMax) {
     auto *gpu = s.gpu;
-    s.ctlOff = bar.offset;
-    s.oldCtl = bar.control;
-    const uint32_t curK = (bar.control >> kRebarSizeShift) & kRebarSizeMask;
-    const uint32_t hiBit = useMax ? kBar1AutoMaxSizeCode : static_cast<uint32_t>(__builtin_ctz(mib));
-    const uint32_t loBit = useMax ? curK + 1U : hiBit;
-    const uint32_t sizes = bar.sizes & ((1U << (hiBit + 1U)) - 1U);
-    if (!(sizes >> loBit))
-        return useMax ? nullptr : "requested size unsupported by Resizable BAR capability";
-    if ((gpu->configRead32(kIOPCIConfigBaseAddress1) & kBarTypeMask) != NVRM_PCICFG_BAR_MEMTYPE_64BIT) {
-        return "BAR1 is not a 64-bit memory BAR";
+    const uint32_t rebar = bar1FindExtCap(gpu, 0x15);
+    uint32_t capReg = 0;
+    if (rebar) {
+        const uint32_t nbars = (gpu->extendedConfigRead32(rebar + 8) >> 5) & 7U;
+        for (uint32_t i = 0; i < nbars && i < 6; ++i) {
+            if ((gpu->extendedConfigRead32(rebar + 8 + 8 * i) & 7U) == 1) {
+                s.ctlOff = rebar + 8 + 8 * i;
+                capReg = gpu->extendedConfigRead32(rebar + 4 + 8 * i);
+            }
+        }
+    }
+    if (!s.ctlOff) {
+        NVRM_LOG("BAR1: no Resizable BAR entry for BAR1");
+        return false;
+    }
+    s.oldCtl = gpu->extendedConfigRead32(s.ctlOff);
+    const uint32_t curK = (s.oldCtl >> 8) & 0x3F;
+    const uint32_t sizes = (capReg >> 4) & 0xFFFFFU;
+    uint32_t hiBit = 0;
+    uint32_t loBit = 0;
+    if (useMax) {
+        hiBit = 16U;
+        loBit = curK + 1U;
+        bool hasAny = false;
+        for (uint32_t b = hiBit; b >= loBit; --b) {
+            if (sizes & (1U << b)) {
+                hasAny = true;
+                break;
+            }
+        }
+        if (curK >= hiBit || !hasAny) {
+            NVRM_DBG("BAR1: nothing to do (current %llu MiB, supported sizes 0x%x)", 1ULL << curK, sizes);
+            return false;
+        }
+    } else {
+        const uint32_t reqK = static_cast<uint32_t>(__builtin_ctz(mib));
+        if (reqK <= curK || reqK > 19 || !(sizes & (1U << reqK))) {
+            NVRM_DBG("BAR1: nothing to do (current %llu MiB, supported sizes 0x%x)", 1ULL << curK, sizes);
+            return false;
+        }
+        hiBit = reqK;
+        loBit = reqK;
+    }
+    if ((gpu->configRead32(kIOPCIConfigBaseAddress1) & 7U) != 4U) {
+        NVRM_LOG("BAR1: BAR1 is not a 64-bit memory BAR");
+        return false;
     }
 
     IORegistryEntry *bridge = gpu->getParentEntry(gIOServicePlane);
@@ -2520,161 +2596,167 @@ static const char *bar1Plan(Bar1State &s, const Bar1Rebar &bar, uint32_t mib, bo
         !s.port->findPCICapability(static_cast<UInt8>(kIOPCICapabilityIDPCIExpress), &pcie) ||
         !pcie ||
         ((s.port->configRead16(pcie + 2) >> 4) & 0xFU) != 4U) {
-        return "parent is not a PCIe root port";
+        NVRM_LOG("BAR1: parent is not a PCIe root port");
+        return false;
     }
     const uint32_t buses = s.port->configRead32(kPCI2PCIPrimaryBus);
     if (((buses >> 8) & 0xFFU) != gpu->getBusNumber() || ((buses >> 16) & 0xFFU) != gpu->getBusNumber()) {
-        return "root port buses are shared";
+        NVRM_LOG("BAR1: root port buses 0x%08x are shared", buses);
+        return false;
     }
     s.oldPf[0] = s.port->configRead32(kPCI2PCIPrefetchMemoryRange);
     s.oldPf[1] = s.port->configRead32(kPCI2PCIPrefetchUpperBase);
     s.oldPf[2] = s.port->configRead32(kPCI2PCIPrefetchUpperLimit);
     if ((s.oldPf[0] & kBar1PfTypeMask) != kBar1Pf64) {
-        return "root port prefetchable window is not 64-bit";
+        NVRM_LOG("BAR1: root port prefetchable window is not 64-bit");
+        return false;
     }
     const auto pf = bar1Window(s.oldPf[0], s.oldPf[1], s.oldPf[2]);
     const bool pfActive = pf.lo <= pf.hi;
     const auto window = pfActive ? pf : bar1Window(s.port->configRead32(kPCI2PCIMemoryRange), 0, 0);
 
-    Bar1HostWindow windows[kBar1MaxHostWindows] {};
-    const uint32_t winCount = bar1HostWindows(gpu, windows, kBar1MaxHostWindows);
+    Bar1HostWindow windows[8] {};
+    const uint32_t winCount = bar1HostWindows(gpu, windows, 8);
     if (winCount == 0) {
-        return "host bridge has no 64-bit window";
+        NVRM_LOG("BAR1: host bridge has no 64-bit window");
+        return false;
     }
 
-    const char *unsafeLayout = nullptr;
+    bool unsafeLayout = false;
     OSIterator *it = bridge->getChildIterator(gIOServicePlane);
-    if (!it)
-        return "cannot enumerate sibling functions";
-    while (OSObject *o = it->getNextObject()) {
-        IOPCIDevice *f = OSDynamicCast(IOPCIDevice, o);
-        if (!f) {
-            continue;
-        }
-        // When UEFI left the 64-bit prefetchable window disabled, relocate only GPU 64-bit prefetchable BARs.
-        if (!pfActive && f != gpu) {
-            continue;
-        }
-        // A published sibling range still owns forwarding even if its BAR is no longer readable.
-        for (uint32_t i = 0; i < f->getDeviceMemoryCount(); ++i) {
-            auto *mem = f->getDeviceMemoryWithIndex(i);
-            if (!mem || !mem->getLength()) {
-                unsafeLayout = "invalid PCI BAR descriptor";
-                break;
-            }
-            const uint64_t addr = mem->getPhysicalAddress(), end = addr + mem->getLength() - 1;
-            if (end < addr) {
-                unsafeLayout = "invalid PCI BAR extent";
-                break;
-            }
-            if (addr > window.hi || end < window.lo)
+    if (it) {
+        while (OSObject *o = it->getNextObject()) {
+            IOPCIDevice *f = OSDynamicCast(IOPCIDevice, o);
+            if (!f) {
                 continue;
-            if (f != gpu) {
-                unsafeLayout = "sibling function would lose forwarding";
-                break;
             }
-            const auto reg = static_cast<uint8_t>(mem->getTag());
-            if (!pfActive && reg == kBar1ExpansionROMTag)
+            // When UEFI left the 64-bit prefetchable window disabled, relocate only GPU 64-bit prefetchable BARs.
+            if (!pfActive && f != gpu) {
                 continue;
-            if (reg < kIOPCIConfigBaseAddress0 || reg > kIOPCIConfigBaseAddress5 || reg % sizeof(uint32_t)) {
-                unsafeLayout = "invalid BAR descriptor tag";
-                break;
             }
-        }
-        if (unsafeLayout)
-            break;
-        for (uint32_t reg = kIOPCIConfigBaseAddress0; reg <= kIOPCIConfigBaseAddress5; reg += sizeof(uint32_t)) {
-            const uint32_t lo = f->configRead32(reg);
-            if (lo == UINT32_MAX) {
-                unsafeLayout = "unreadable PCI BAR";
-                break;
-            }
-            if ((lo & kBarTypeMask) != NVRM_PCICFG_BAR_MEMTYPE_64BIT) {
-                // A 32-bit BAR would lose forwarding if we moved its bridge window above 4 GiB.
-                const uint32_t base32 = lo & NVRM_PCICFG_BAR_ADDR_MASK;
-                if (pfActive &&
-                    (lo & NVRM_PCICFG_BAR_REQTYPE_MASK) == NVRM_PCICFG_BAR_REQTYPE_MEMORY &&
-                    base32 &&
-                    base32 >= window.lo &&
-                    base32 <= window.hi) {
-                    unsafeLayout = "32-bit BAR would lose forwarding";
+            // A published sibling range still owns forwarding even if its BAR is no longer readable.
+            for (uint32_t i = 0; i < f->getDeviceMemoryCount(); ++i) {
+                auto *mem = f->getDeviceMemoryWithIndex(i);
+                if (!mem || !mem->getLength()) {
+                    unsafeLayout = true;
                     break;
                 }
-                continue;
-            }
-            if (reg == kIOPCIConfigBaseAddress5) {
-                unsafeLayout = "truncated 64-bit PCI BAR";
-                break;
-            }
-            const uint32_t hi = f->configRead32(reg + sizeof(uint32_t));
-            if (hi == UINT32_MAX) {
-                unsafeLayout = "unreadable PCI BAR upper word";
-                break;
-            }
-            const uint64_t addr = (static_cast<uint64_t>(hi) << 32) | (lo & NVRM_PCICFG_BAR_ADDR_MASK);
-            reg += sizeof(uint32_t);
-            if (addr < window.lo || addr > window.hi || (!pfActive && !(lo & kBarPrefetchable))) {
-                continue;
-            }
-            // Only our open GPU stays under driver ownership through firmware restore.
-            if (f != gpu) {
-                unsafeLayout = "sibling function would lose forwarding";
-                break;
-            }
-            if (s.count == sizeof(s.moves) / sizeof(s.moves[0])) {
-                unsafeLayout = "too many GPU BARs to relocate";
-                break;
-            }
-            Bar1Move &m = s.moves[s.count];
-            m.reg = static_cast<uint8_t>(reg - sizeof(uint32_t));
-            m.oldLo = lo;
-            m.oldHi = hi;
-            m.oldAddr = addr;
-            m.memIndex = UINT32_MAX;
-            for (uint32_t i = 0; i < f->getDeviceMemoryCount(); ++i) {
-                IODeviceMemory *mem = f->getDeviceMemoryWithIndex(i);
-                if (mem && static_cast<uint8_t>(mem->getTag()) == m.reg && mem->getPhysicalAddress() == addr) {
-                    if (m.memIndex != UINT32_MAX) {
-                        unsafeLayout = "duplicate BAR descriptor";
-                        break;
-                    }
-                    m.memIndex = i;
-                    m.oldSize = mem->getLength();
-                    m.newSize = m.oldSize;
+                const uint64_t addr = mem->getPhysicalAddress(), end = addr + mem->getLength() - 1;
+                if (end < addr) {
+                    unsafeLayout = true;
+                    break;
+                }
+                if (addr > window.hi || end < window.lo)
+                    continue;
+                if (f != gpu) {
+                    unsafeLayout = true;
+                    break;
+                }
+                const auto reg = static_cast<uint8_t>(mem->getTag());
+                if (!pfActive && reg == kBar1ExpansionROMTag)
+                    continue;
+                if (reg < kIOPCIConfigBaseAddress0 || reg > kIOPCIConfigBaseAddress5 || reg % sizeof(uint32_t)) {
+                    unsafeLayout = true;
+                    break;
                 }
             }
-            if (unsafeLayout)
-                break;
-            if (!m.oldSize ||
-                (m.oldSize & (m.oldSize - 1)) ||
-                m.oldSize - 1 > window.hi - addr ||
-                m.oldSize > kBar1PhysicalLimit ||
-                (addr & (m.oldSize - 1))) {
-                unsafeLayout = "invalid BAR memory descriptor or extent";
+            if (unsafeLayout) {
                 break;
             }
-            ++s.count;
+            for (uint32_t reg = kIOPCIConfigBaseAddress0; reg <= kIOPCIConfigBaseAddress5; reg += sizeof(uint32_t)) {
+                const uint32_t lo = f->configRead32(reg);
+                if (lo == UINT32_MAX) {
+                    unsafeLayout = true;
+                    break;
+                }
+                if ((lo & 7U) != 4U) {
+                    // A 32-bit BAR would lose forwarding if we moved its bridge window above 4 GiB.
+                    const uint32_t base32 = lo & NVRM_PCICFG_BAR_ADDR_MASK;
+                    if (pfActive && !(lo & 1U) && base32 && base32 >= window.lo && base32 <= window.hi) {
+                        unsafeLayout = true;
+                        break;
+                    }
+                    continue;
+                }
+                if (reg == kIOPCIConfigBaseAddress5) {
+                    unsafeLayout = true;
+                    break;
+                }
+                const uint32_t hi = f->configRead32(reg + sizeof(uint32_t));
+                if (hi == UINT32_MAX) {
+                    unsafeLayout = true;
+                    break;
+                }
+                const uint64_t addr = (static_cast<uint64_t>(hi) << 32) | (lo & NVRM_PCICFG_BAR_ADDR_MASK);
+                reg += sizeof(uint32_t);
+                if (addr < window.lo || addr > window.hi || (!pfActive && !(lo & 8U))) {
+                    continue;
+                }
+                // Only our open GPU stays under driver ownership through firmware restore.
+                if (f != gpu) {
+                    unsafeLayout = true;
+                    break;
+                }
+                if (s.count == sizeof(s.moves) / sizeof(s.moves[0])) {
+                    unsafeLayout = true;
+                    break;
+                }
+                Bar1Move &m = s.moves[s.count];
+                m.reg = static_cast<uint8_t>(reg - sizeof(uint32_t));
+                m.oldLo = lo;
+                m.oldHi = hi;
+                m.oldAddr = addr;
+                m.memIndex = UINT32_MAX;
+                for (uint32_t i = 0; i < f->getDeviceMemoryCount(); ++i) {
+                    IODeviceMemory *mem = f->getDeviceMemoryWithIndex(i);
+                    if (mem && static_cast<uint8_t>(mem->getTag()) == m.reg && mem->getPhysicalAddress() == addr) {
+                        if (m.memIndex != UINT32_MAX) {
+                            unsafeLayout = true;
+                            break;
+                        }
+                        m.memIndex = i;
+                        m.oldSize = mem->getLength();
+                        m.newSize = m.oldSize;
+                    }
+                }
+                if (unsafeLayout) {
+                    break;
+                }
+                if (!m.oldSize ||
+                    (m.oldSize & (m.oldSize - 1)) ||
+                    m.oldSize - 1 > window.hi - addr ||
+                    m.oldSize > kBar1PhysicalLimit ||
+                    (addr & (m.oldSize - 1))) {
+                    unsafeLayout = true;
+                    break;
+                }
+                ++s.count;
+            }
+            if (unsafeLayout) {
+                break;
+            }
         }
-        if (unsafeLayout) {
-            break;
-        }
+        unsafeLayout |= !it->isValid();
+        it->release();
     }
-    if (!it->isValid())
-        unsafeLayout = "sibling enumeration changed";
-    it->release();
-    if (unsafeLayout)
-        return unsafeLayout;
+    if (unsafeLayout) {
+        return false;
+    }
 
     bool haveBar1 = false;
     for (uint32_t i = 0; i < s.count; ++i) {
         if (s.moves[i].reg == kIOPCIConfigBaseAddress1) {
-            if (s.moves[i].oldSize != (kBar1MiB << curK))
-                return "BAR1 descriptor changed during planning";
+            if (s.moves[i].oldSize != (1ULL << (20U + curK))) {
+                NVRM_LOG("BAR1: BAR1 descriptor size disagrees with Resizable BAR control");
+                return false;
+            }
             haveBar1 = true;
         }
     }
-    if (!haveBar1)
-        return "BAR1 is outside the root port window";
+    if (!haveBar1) {
+        NVRM_LOG("BAR1: BAR1 is outside the root port window");
+        return false;
+    }
     uint32_t k = 0;
     uint64_t span = 0;
     uint64_t base = 0;
@@ -2683,7 +2765,7 @@ static const char *bar1Plan(Bar1State &s, const Bar1Rebar &bar, uint32_t mib, bo
         if (!(sizes & (1U << candK))) {
             continue;
         }
-        const uint64_t candSize = 1ULL << (kBar1MiBShift + candK);
+        const uint64_t candSize = 1ULL << (20 + candK);
         for (uint32_t i = 0; i < s.count; ++i) {
             if (s.moves[i].reg == kIOPCIConfigBaseAddress1) {
                 s.moves[i].newSize = candSize;
@@ -2702,8 +2784,8 @@ static const char *bar1Plan(Bar1State &s, const Bar1Rebar &bar, uint32_t mib, bo
             s.moves[i].newAddr = candSpan;
             candSpan += s.moves[i].newSize;
         }
-        candSpan = (candSpan + kBar1MiBMask) & ~kBar1MiBMask;
-        const uint64_t align = s.moves[0].newSize > kBar1MiB ? s.moves[0].newSize : kBar1MiB;
+        candSpan = (candSpan + 0xFFFFFULL) & ~0xFFFFFULL;
+        const uint64_t align = s.moves[0].newSize > 0x100000ULL ? s.moves[0].newSize : 0x100000ULL;
 
         for (uint32_t w = 0; w < winCount && !placed; ++w) {
             const uint64_t wMin = windows[w].lo;
@@ -2712,7 +2794,7 @@ static const char *bar1Plan(Bar1State &s, const Bar1Rebar &bar, uint32_t mib, bo
                 continue;
             }
             uint64_t candBase = ((wMax + 1 - candSpan) / align) * align;
-            for (uint32_t tries = 0; tries < kBar1MaxPlacementAttempts && candBase >= wMin; ++tries) {
+            for (int tries = 0; tries < 64 && candBase >= wMin; ++tries) {
                 uint64_t conflictLo = candBase;
                 if (!bar1RangeBusy(s, candBase, candBase + candSpan - 1, &conflictLo)) {
                     k = candK;
@@ -2724,7 +2806,15 @@ static const char *bar1Plan(Bar1State &s, const Bar1Rebar &bar, uint32_t mib, bo
                 if (conflictLo < candSpan) {
                     break;
                 }
-                candBase = ((conflictLo - candSpan) / align) * align;
+                const uint64_t nextBase = ((conflictLo - candSpan) / align) * align;
+                if (nextBase >= candBase) {
+                    if (candBase < align) {
+                        break;
+                    }
+                    candBase -= align;
+                } else {
+                    candBase = nextBase;
+                }
             }
         }
         if (placed) {
@@ -2732,82 +2822,57 @@ static const char *bar1Plan(Bar1State &s, const Bar1Rebar &bar, uint32_t mib, bo
         }
     }
     if (!placed) {
-        return "no free 64-bit host range fits requested BAR1 size";
+        NVRM_LOG("BAR1: no free 64-bit host range fits requested BAR1 size");
+        return false;
     }
 
-    s.newCtl = (s.oldCtl & ~(kRebarSizeMask << kRebarSizeShift)) | (k << kRebarSizeShift);
+    s.newCtl = (s.oldCtl & ~0x3F00U) | (k << 8);
     for (uint32_t i = 0; i < s.count; ++i) {
         Bar1Move &m = s.moves[i];
         m.newAddr += base;
-        m.newLo =
-            (static_cast<uint32_t>(m.newAddr) & NVRM_PCICFG_BAR_ADDR_MASK) | (m.oldLo & ~NVRM_PCICFG_BAR_ADDR_MASK);
+        m.newLo = static_cast<uint32_t>(m.newAddr & 0xFFFFFFF0U) | (m.oldLo & 0xFU);
         m.newHi = static_cast<uint32_t>(m.newAddr >> 32);
     }
     const uint64_t pfLimit = base + span - 1;
     s.newPf[0] =
-        static_cast<uint32_t>((base >> 16) & 0xFFF0U) | static_cast<uint32_t>(pfLimit & ~kBar1MiBMask) | kBar1Pf64;
+        static_cast<uint32_t>((base >> 16) & 0xFFF0U) | static_cast<uint32_t>(pfLimit & 0xFFF00000U) | kBar1Pf64;
     s.newPf[1] = static_cast<uint32_t>(base >> 32);
     s.newPf[2] = static_cast<uint32_t>(pfLimit >> 32);
 
-    return nullptr;
+    return true;
 }
 
 static Bar1Result bar1Resize(NVRMOpenAdapter *adapter) {
     uint32_t mib = 0;
     bool useMax = false;
+    if (!bar1ParseArg(&mib, &useMax) || (!useMax && (mib & (mib - 1))) || !gBar1Lock || !gConsoleAccessLock) {
+        return Bar1Result::Skipped;
+    }
     NVScopedLock bar1Guard(gBar1Lock);
     auto *gpu = adapter->pciDevice;
-    Bar1State *s = gBar1Lock ? bar1StateForLocked(gpu, true) : nullptr;
-    if (s && s->gpu)
-        return bar1Reject("previous firmware rollback incomplete", Bar1Result::Failed);
-    Bar1Rebar bar {};
-    const auto status = bar1DiscoverRebar(gpu, adapter->info.bar1Length, bar);
-    if (status == Bar1RebarStatus::Invalid) {
-        NVRM_LOG("BAR1 capability or control is invalid or disagrees with the PCI descriptor");
+    Bar1State *s = bar1StateForLocked(gpu, true);
+    if (!s) {
+        return Bar1Result::Skipped;
+    }
+    if (s->gpu) {
+        // A previous attach failed to restore this device.
         return Bar1Result::Failed;
     }
-    adapter->bar1RebarControl = bar.offset;
-    if (!bar1ParseArg(&mib, &useMax))
-        return Bar1Result::Skipped;
-    if (!useMax && !mib)
-        return bar1Reject("expected max or a power-of-two MiB value");
-    NVRM_DBG("BAR1 request max=%u MiB=%u original=%llu MiB", useMax, mib, adapter->info.bar1Length >> kBar1MiBShift);
-    if (!gBar1Lock || !gConsoleAccessLock)
-        return bar1Reject("relocation locks unavailable");
-    if (!s)
-        return bar1Reject("no free relocation state slot");
-    const uint64_t requested = static_cast<uint64_t>(mib) << kBar1MiBShift;
-    if (!useMax && adapter->info.bar1Length > requested)
-        return bar1Reject("shrinking an existing BAR1 window is unsupported");
-    if (!useMax && adapter->info.bar1Length == requested) {
-        NVRM_DBG("BAR1 request already satisfied");
-        return Bar1Result::Skipped;
-    }
-    if (status == Bar1RebarStatus::Absent)
-        return bar1Reject("no Resizable BAR entry for BAR1");
     s->gpu = gpu;
-    const char *reason = bar1Plan(*s, bar, mib, useMax);
-    if (!reason && !s->count) {
-        memset(s, 0, sizeof(*s));
-        NVRM_DBG("BAR1 already at maximum supported size");
-        return Bar1Result::Skipped;
-    }
-    if (!reason)
+    if (bar1Plan(*s, mib, useMax)) {
         s->firmwareMemory = gpu->getDeviceMemory();
+    }
     if (!s->firmwareMemory) {
         memset(s, 0, sizeof(*s));
-        return bar1Reject(reason ? reason : "missing firmware memory descriptors");
+        return Bar1Result::Skipped;
     }
     gpu->retain();
     s->port->retain();
     s->firmwareMemory->retain();
     Bar1Result result = Bar1Result::Skipped;
     if (OSArray *replacement = bar1PrepareMemory(*s)) {
-        NVScopedLock consoleGuard(gConsoleAccessLock);
-        result = bar1Commit(*s, replacement, NVRMOpenRegistry::classifyBootConsole(adapter).owned());
+        result = bar1Commit(*s, replacement, NVRMOpenRegistry::adapterOwnsBootConsole(adapter, nullptr));
         replacement->release();
-    } else {
-        result = bar1Reject("replacement descriptor allocation or validation failed");
     }
     if (result == Bar1Result::Skipped) {
         bar1ReleaseState(*s);
@@ -2815,33 +2880,12 @@ static Bar1Result bar1Resize(NVRMOpenAdapter *adapter) {
     return result;
 }
 
-bool NVRMOpen::prepareBar1(bool &consoleMoved) {
-    const auto resize = bar1Resize(_adapter);
-    if (resize == Bar1Result::Failed)
-        return false;
-    consoleMoved = resize == Bar1Result::ConsoleMoved;
-    if (resize == Bar1Result::Skipped)
-        return true;
-    _bar1Resized = true;
-    if (!probePciBars(nullptr, nullptr)) {
-        NVRM_LOG("Failed to refresh PCI BARs after BAR1 resize");
-        return false;
-    }
-    NVRM_DBG("BAR1 relocated PCI=%llu MiB consoleMoved=%u", _adapter->info.bar1Length >> kBar1MiBShift, consoleMoved);
-    return true;
-}
-
-static bool bar1NativeMatches(const NVRMOpenAdapter *adapter) {
-    Bar1Rebar bar {};
-    return bar1DiscoverRebar(adapter->pciDevice, adapter->info.bar1Length, bar) != Bar1RebarStatus::Invalid &&
-           bar.offset == adapter->bar1RebarControl;
-}
-
 static bool bar1Reapply(const NVRMOpenAdapter *adapter) {
     auto *gpu = adapter->pciDevice;
     if (!gpu) {
         return false;
     }
+    gpu->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
     // Wait for configuration space before serializing BAR changes across adapters.
     constexpr uint32_t kConfigTimeoutMs = kSecondScale / kMillisecondScale;
     const auto unready = [](uint16_t id) { return id == 0 || id == UINT16_MAX; };
@@ -2861,12 +2905,10 @@ static bool bar1Reapply(const NVRMOpenAdapter *adapter) {
         } else {
             IODelay(kMillisecondScale / kMicrosecondScale);
         }
+        gpu->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
     }
     NVScopedLock bar1Guard(gBar1Lock);
     const auto *state = bar1StateForLocked(gpu, false);
-    // PCI power management restores the BAR bases but not the Resizable BAR control.
-    if (!state && !bar1NativeMatches(adapter))
-        return false;
     if (state && !bar1Matches(*state, true)) {
         if (adapter->hibernating || !(adapter->nv.flags & NV_FLAG_SUSPENDED) || !bar1Program(*state, true, true))
             return false;
@@ -2913,6 +2955,7 @@ static bool bar1Reapply(const NVRMOpenAdapter *adapter) {
             return false;
         }
     }
+    gpu->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
     gpu->setMemoryEnable(true);
     gpu->setBusMasterEnable(true);
     const uint16_t command = gpu->configRead16(kIOPCIConfigCommand);
@@ -3141,13 +3184,6 @@ bool NVRMOpen::bringupGspRm() {
         NVRM_LOG("RMAPI kernel client initialization failed");
         return false;
     }
-    if (_adapter->tgpBootEnabled) {
-        bool acPlugged = true;
-        bool batteryPresent = false;
-        if (NVRMOpenRegistry::queryPowerSource(&acPlugged, &batteryPresent)) {
-            NVRMOpenRegistry::syncNotebookTgp(_adapter, acPlugged, batteryPresent, true);
-        }
-    }
     return true;
 }
 
@@ -3209,12 +3245,14 @@ void NVRMOpen::nvkmsEventCallback(const struct NvKmsKapiEvent *event) {
                 pending = rc == kIOReturnSuccess && head.hasPendingUpdates();
             }
         }
+        // Notify flip completion before tearing down displaced display surfaces so the next
+        // display transaction is not stalled behind synchronous NVKMS/RM surface destruction.
+        NVRMOpenRegistry::nvkmsNotifyHeadEvent(adapter, headIdx, NVRM_DISPLAY_EVENT_FLIP_OCCURRED, completed);
         for (auto *surf : retired) {
             if (surf != nullptr) {
                 NVRMOpenRegistry::nvkmsDisplaySurfaceDestroy(adapter, surf);
             }
         }
-        NVRMOpenRegistry::nvkmsNotifyHeadEvent(adapter, headIdx, NVRM_DISPLAY_EVENT_FLIP_OCCURRED, completed);
         if (pending) {
             NVScopedLock guard(adapter->displayFlipLock);
             if (adapter->flipEventsEnabled &&

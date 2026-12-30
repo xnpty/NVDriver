@@ -10,10 +10,8 @@
 
 #include "nvair2nir/nvair2nir.h"
 
-#include <atomic>
 #include <cstdint>
-#include <list>
-#include <mutex>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -21,7 +19,7 @@
 namespace nvair {
 
 static constexpr uint32_t kMaxSectionBytes = 64u * 1024u * 1024u;
-static constexpr uint32_t kInvalidId = UINT32_MAX;
+static constexpr uint32_t kInvalidId = 0xFFFFFFFFu;
 
 enum class TypeKind : uint8_t {
     Void = 0,
@@ -368,7 +366,7 @@ enum class ArgSemantic : uint8_t {
     PrimitiveId,
     PointCoord,
     BarycentricCoord,
-    Framebuffer,
+    ColorInput,
     Layer,
     ViewportIndex,
     BufferSize,
@@ -452,7 +450,6 @@ struct AirArgDesc {
     bool is_gl_uniform = false;
     bool is_gl_tf_buffer = false;
     bool is_interp_func = false;
-    bool has_structure = false;
     bool unused = false;
     std::string name;
     std::string attr_name;
@@ -486,7 +483,6 @@ struct AirEntryPoint {
     bool triangle_data = false;
     bool world_space_data = false;
     uint32_t max_mesh_workgroups = 0;
-    NVAirObjectStorage object_storage {};
     uint8_t patch_points = 0;
     bool patch_enabled = false;
     bool patch_quad = false;
@@ -516,12 +512,6 @@ struct MetallibSlice {
     size_t bitcode_size = 0;
 };
 
-uint64_t hash_visible_function(
-    const char *name, const uint8_t *bc, size_t bc_sz, const NVAirFunctionConstant *fconsts, uint32_t num_fconsts);
-bool valid_function_constants(const NVAirFunctionConstant *constants, uint32_t count);
-NVAirStatus select_library_function(
-    const uint8_t *&data, size_t &size, const char *name, NVAirStage &stage, std::string &err);
-
 NVAirStatus parse_metallib_container(const uint8_t *data,
                                      size_t size,
                                      std::vector<MetallibSlice> &out_slices,
@@ -530,7 +520,9 @@ NVAirStatus parse_metallib_container(const uint8_t *data,
 
 NVAirStatus parse_llvm_bitcode(const uint8_t *data, size_t size, AirModule &out_mod, std::string &out_err);
 
-NVAirStatus decode_air_entry_points(AirModule &mod, std::vector<AirEntryPoint> &out_entries, std::string &out_err);
+NVAirStatus decode_air_entry_points(AirModule &mod,
+                                    std::vector<AirEntryPoint> &out_entries,
+                                    std::string &out_err);
 
 NVAirStatus reflect_air_arg_buffer(const AirModule &mod,
                                    const char *entry_name,
@@ -575,43 +567,28 @@ struct CacheRecord {
     std::string asm_str;
 };
 
-class ShaderCache {
-    struct Entry {
-        uint8_t key[sizeof(NVAirShaderResult::cache_key)];
-        CacheRecord record;
-        size_t bytes;
-    };
-    std::mutex mutex;
-    std::list<Entry> entries;
-    size_t bytes = 0;
-
-public:
-    static constexpr size_t kByteBudget = 32u * 1024u * 1024u;
-#ifdef DEBUG
-    bool count_hits = false;
-    uint64_t memory_hits = 0;
-    std::atomic<uint64_t> bitcode_parses {0};
-#endif
-    bool load(const uint8_t *key, CacheRecord &out);
-    void store(const uint8_t *key, CacheRecord &&record);
-};
-
 void populate_cache_record(const NVAirShaderResult &res, CacheRecord &out_rec);
 
 void apply_cache_record(const CacheRecord &rec, NVAirShaderResult &out_res);
 
-__attribute__((visibility("hidden"))) void compute_compile_cache_key(uint8_t sm,
-                                                                     uint16_t chipset,
-                                                                     const uint8_t *bitcode,
-                                                                     size_t bitcode_size,
-                                                                     const NVAirCompileOptions *opts,
-                                                                     uint8_t out_key[32]);
+void compute_compile_cache_key(uint8_t sm,
+                               uint16_t chipset,
+                               const uint8_t *bitcode,
+                               size_t bitcode_size,
+                               const NVAirCompileOptions *opts,
+                               uint8_t out_key[32]);
 
 bool cache_load_record(const char *cache_dir, const uint8_t key[32], CacheRecord &out_rec);
 
 bool cache_store_record(const char *cache_dir, const uint8_t key[32], const CacheRecord &rec);
 
-void cache_store_record_async(const char *cache_dir, const uint8_t key[32], const CacheRecord &rec);
+void cache_store_record_async(const char *cache_dir,
+                              const uint8_t key[32],
+                              std::shared_ptr<const CacheRecord> rec);
+
+std::shared_ptr<const CacheRecord> cache_mem_lookup(const uint8_t key[32]);
+
+void cache_mem_insert(const uint8_t key[32], std::shared_ptr<const CacheRecord> rec);
 
 bool cache_serialize_record(const uint8_t key[32], const CacheRecord &rec, std::vector<uint8_t> &out_blob);
 

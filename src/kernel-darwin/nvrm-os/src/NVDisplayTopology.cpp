@@ -112,6 +112,39 @@ static bool connectorsIncompatible(const NVRMOpenAdapter *adapter, NvKmsKapiConn
     return false;
 }
 
+static bool nvrmDefaultEdid(const NvU8 *bytes, NvU32 size) {
+    // NVIDIA's NVD:0000 fallback is a single 128-byte EDID block.
+    return size == 128U && bytes[8] == 0x3a && bytes[9] == 0xc4 && !bytes[10] && !bytes[11];
+}
+
+static bool nvrmRestoreDisplayEdid(NvKmsKapiDisplay savedHandle,
+                                   const uint8_t *savedEdid,
+                                   uint32_t savedSize,
+                                   struct NvKmsKapiDynamicDisplayParams *current) {
+    static constexpr uint8_t kHeader[] = {0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00};
+    if (!current || !savedEdid || !current->connected || current->handle != savedHandle ||
+        !nvrmDefaultEdid(current->edid.buffer, current->edid.bufferSize) || savedSize < 128U ||
+        savedSize > NVKMS_KAPI_EDID_BUFFER_SIZE || savedSize > sizeof(current->edid.buffer) || (savedSize % 128U) ||
+        savedSize / 128U != 1U + savedEdid[126] || memcmp(savedEdid, kHeader, sizeof(kHeader)) != 0 ||
+        nvrmDefaultEdid(savedEdid, savedSize)) {
+        return false;
+    }
+    for (uint32_t block = 0; block < savedSize; block += 128U) {
+        uint8_t sum = 0;
+        for (uint32_t i = 0; i < 128U; ++i) {
+            sum = static_cast<uint8_t>(sum + savedEdid[block + i]);
+        }
+        if (sum != 0) {
+            return false;
+        }
+    }
+    memset(current->edid.buffer, 0, sizeof(current->edid.buffer));
+    memcpy(current->edid.buffer, savedEdid, savedSize);
+    current->edid.bufferSize = static_cast<NvU16>(savedSize);
+    current->overrideEdid = NV_TRUE;
+    return true;
+}
+
 bool NVDisplayTopologyController::init() {
     _refreshLock = IOLockAlloc();
     return _refreshLock != nullptr;
@@ -273,6 +306,21 @@ bool NVDisplayTopologyController::probe(NVRMOpenAdapter *adapter,
                 if (!scratch->dyn.connected) {
                     continue;
                 }
+                if (nvrmRestoreDisplayEdid(_displayHandle, _edidData, _edidLength, &scratch->dyn)) {
+                    const bool restored = kapi.getDynamicDisplayInfo(dev, &scratch->dyn) && scratch->dyn.connected;
+                    NVRM_LOG("head[%u]: display 0x%x restored %u-byte EDID after NVIDIA fallback -> %s",
+                             headIndex,
+                             static_cast<unsigned>(dpy),
+                             static_cast<unsigned>(scratch->dyn.edid.bufferSize),
+                             restored ? "ok" : "not ready");
+                    if (!restored) {
+                        if (scan == Scan::Retain && !binding.stream) {
+                            IOFree(scratch, sizeof(*scratch));
+                            return false;
+                        }
+                        continue;
+                    }
+                }
 
                 outSnap->internal = panel;
                 outSnap->connected = true;
@@ -343,6 +391,28 @@ void NVDisplayTopologyController::clearAssignment(NVRMOpenAdapter *adapter, uint
     }
     NVScopedLock topoGuard(adapter->displayTopologyLock);
     setAssignmentLocked(adapter, headIndex, nullptr);
+}
+
+void NVDisplayTopologyController::restoreAssignment(NVRMOpenAdapter *adapter,
+                                                    uint32_t headIndex,
+                                                    NvKmsKapiDisplay display,
+                                                    NvKmsKapiConnector connector,
+                                                    uint32_t portId,
+                                                    uint32_t stream,
+                                                    bool yuv420,
+                                                    bool internal) {
+    if (adapter == nullptr || headIndex >= adapter->numHwHeads || headIndex >= NVKMS_KAPI_MAX_HEADS || display == 0 ||
+        adapter->displayTopologyLock == nullptr) {
+        return;
+    }
+    NVScopedLock topoGuard(adapter->displayTopologyLock);
+    if (adapter->bindings[headIndex].display != 0) {
+        return;
+    }
+    adapter->bindings[headIndex] = NVRMDisplayBinding {display, connector, portId, stream, yuv420};
+    if (portId && portId <= adapter->physicalPortCount) {
+        adapter->physicalPorts[portId - 1U].internal = internal;
+    }
 }
 
 void NVDisplayTopologyController::setAssignmentLocked(NVRMOpenAdapter *adapter,

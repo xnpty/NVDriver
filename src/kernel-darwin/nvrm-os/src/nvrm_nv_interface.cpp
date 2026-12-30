@@ -16,6 +16,7 @@
 #include <IOKit/IODMACommand.h>
 #include <IOKit/IOMapper.h>
 #include <IOKit/IOMultiMemoryDescriptor.h>
+#include <IOKit/IOSubMemoryDescriptor.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOTimerEventSource.h>
@@ -34,15 +35,8 @@
 extern "C" {
 #include <os-interface.h>
 #include <nv-reg.h>
-#include <nvmisc.h>
 #include <nvlink_os.h>
 #include <nbci.h>
-#include <nvop.h>
-#include <jt.h>
-#include <pfmReqHndlr.h>
-#include <nvhybridacpi.h>
-#include <kernel/platform/nvpcf.h>
-#include <kernel/platform/platform_request_handler_utils.h>
 #include <../interface/acpidsmguids.h>
 }
 
@@ -92,10 +86,18 @@ struct NVRMDmaAllocation {
     IODMACommand *command;
     void *address;
     int32_t refs;
+    uint32_t pageCount;
+    uint32_t cacheType;
+    bool liveRegistered;
+    NVRMDmaAllocation *liveNext;
+    NVRMDmaAllocation *livePrev;
+
+    void unlinkLive();
 
     void release() {
         if (OSDecrementAtomic(&refs) > 1)
             return;
+        unlinkLive();
         if (command) {
             command->clearMemoryDescriptor();
             command->release();
@@ -161,6 +163,72 @@ struct NVRMDmaAllocation {
         return NV_OK;
     }
 };
+
+static IOLock *gLiveDmaAllocLock = nullptr;
+static NVRMDmaAllocation *gLiveDmaAllocHead = nullptr;
+
+static IOLock *ensureLiveDmaAllocLock() {
+    IOLock *cur = __atomic_load_n(&gLiveDmaAllocLock, __ATOMIC_ACQUIRE);
+    if (cur != nullptr) {
+        return cur;
+    }
+    IOLock *cand = IOLockAlloc();
+    if (cand == nullptr) {
+        return nullptr;
+    }
+    if (__atomic_compare_exchange_n(&gLiveDmaAllocLock, &cur, cand, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return cand;
+    }
+    IOLockFree(cand);
+    return cur;
+}
+
+static void registerLiveDmaAlloc(NVRMDmaAllocation *alloc) {
+    if (alloc == nullptr) {
+        return;
+    }
+    if (IOLock *lock = ensureLiveDmaAllocLock()) {
+        NVScopedLock guard(lock);
+        alloc->livePrev = nullptr;
+        alloc->liveNext = gLiveDmaAllocHead;
+        if (gLiveDmaAllocHead != nullptr) {
+            gLiveDmaAllocHead->livePrev = alloc;
+        }
+        gLiveDmaAllocHead = alloc;
+        alloc->liveRegistered = true;
+    }
+}
+
+void NVRMDmaAllocation::unlinkLive() {
+    if (!liveRegistered) {
+        return;
+    }
+    if (IOLock *lock = __atomic_load_n(&gLiveDmaAllocLock, __ATOMIC_ACQUIRE)) {
+        NVScopedLock guard(lock);
+        if (liveRegistered) {
+            if (livePrev != nullptr) {
+                livePrev->liveNext = liveNext;
+            } else if (gLiveDmaAllocHead == this) {
+                gLiveDmaAllocHead = liveNext;
+            }
+            if (liveNext != nullptr) {
+                liveNext->livePrev = livePrev;
+            }
+            livePrev = nullptr;
+            liveNext = nullptr;
+            liveRegistered = false;
+        }
+    }
+}
+
+static bool isLiveDmaAllocLocked(const void *ptr) {
+    for (NVRMDmaAllocation *cur = gLiveDmaAllocHead; cur != nullptr; cur = cur->liveNext) {
+        if (cur == ptr) {
+            return true;
+        }
+    }
+    return false;
+}
 
 static IOMemoryDescriptor *allocateCompoundPages(IOOptionBits options,
                                                  uint64_t bytes,
@@ -268,6 +336,9 @@ NV_STATUS NV_API_CALL nv_alloc_pages(nv_state_t *nv,
         alloc->release();
         return status;
     }
+    alloc->pageCount = page_count;
+    alloc->cacheType = cache_type;
+    registerLiveDmaAlloc(alloc);
     *priv_data = alloc;
     return NV_OK;
 }
@@ -318,14 +389,40 @@ NV_STATUS NV_API_CALL nv_alloc_user_mapping(nv_state_t *nv,
                                             NvU64 *pUserAddress,
                                             void **ppPrivate) {
     (void)nv;
-    (void)pAllocPrivate;
-    (void)pageIndex;
-    (void)pageOffset;
-    (void)size;
     (void)protect;
-    (void)pUserAddress;
-    (void)ppPrivate;
-    return NV_ERR_NOT_SUPPORTED;
+    if (pAllocPrivate == nullptr || pUserAddress == nullptr) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    IOMemoryDescriptor *md = nullptr;
+    uint32_t pageCount = 0;
+    if (IOLock *lock = __atomic_load_n(&gLiveDmaAllocLock, __ATOMIC_ACQUIRE)) {
+        NVScopedLock guard(lock);
+        if (isLiveDmaAllocLocked(pAllocPrivate)) {
+            auto *alloc = static_cast<NVRMDmaAllocation *>(pAllocPrivate);
+            if (alloc->memory != nullptr && pageIndex < alloc->pageCount) {
+                md = alloc->memory;
+                md->retain();
+                pageCount = alloc->pageCount;
+            }
+        }
+    }
+    if (md == nullptr || pageIndex >= pageCount) {
+        OSSafeReleaseNULL(md);
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    IOByteCount segLen = 0;
+    const addr64_t phys = md->getPhysicalSegment(pageIndex << os_page_shift, &segLen, kIOMemoryMapperNone);
+    md->release();
+    if (phys == 0) {
+        return NV_ERR_GENERIC;
+    }
+    *pUserAddress = static_cast<NvU64>(phys) + static_cast<NvU64>(pageOffset);
+    if (ppPrivate != nullptr) {
+        *ppPrivate = nullptr;
+    }
+    const uint64_t totalLen = size + static_cast<uint64_t>(pageOffset);
+    NVRMOpenRegistry::noteUserClientMapLength((totalLen >= size) ? totalLen : 0ULL);
+    return NV_OK;
 }
 
 void NV_API_CALL nv_free_user_mapping(nv_state_t *nv, void *pAllocPrivate, NvU64 userAddress, void *pPrivate) {
@@ -397,24 +494,34 @@ void NV_API_CALL nv_get_screen_info(nv_state_t *nv,
                                     NvU32 *pFbPitch,
                                     NvU64 *pFbSize) {
     const auto *adapter = (nv != nullptr) ? static_cast<const NVRMOpenAdapter *>(nv->os_state) : nullptr;
-    const auto *console = adapter ? &adapter->bootConsole : nullptr;
-    // NV_IS_CONSOLE_MAPPED accepts only the EFI BAR1 base and the legacy VBIOS window in BAR2.
-    if (console &&
-        console->kind != BootConsole::Kind::EfiBar1Base &&
-        console->kind != BootConsole::Kind::LegacyVbiosBar2)
-        console = nullptr;
+    PE_Video consoleInfo {};
+    if (adapter != nullptr && NVRMOpenRegistry::adapterOwnsBootConsole(adapter, &consoleInfo)) {
+        if (pPhysicalAddress)
+            *pPhysicalAddress = static_cast<NvU64>(consoleInfo.v_baseAddr);
+        if (pFbWidth)
+            *pFbWidth = static_cast<NvU32>(consoleInfo.v_width);
+        if (pFbHeight)
+            *pFbHeight = static_cast<NvU32>(consoleInfo.v_height);
+        if (pFbDepth)
+            *pFbDepth = static_cast<NvU32>(consoleInfo.v_depth);
+        if (pFbPitch)
+            *pFbPitch = static_cast<NvU32>(consoleInfo.v_rowBytes);
+        if (pFbSize)
+            *pFbSize = static_cast<NvU64>(consoleInfo.v_height) * static_cast<NvU64>(consoleInfo.v_rowBytes);
+        return;
+    }
     if (pPhysicalAddress)
-        *pPhysicalAddress = console ? console->video.v_baseAddr : 0;
+        *pPhysicalAddress = 0;
     if (pFbWidth)
-        *pFbWidth = console ? static_cast<NvU32>(console->video.v_width) : 0;
+        *pFbWidth = 0;
     if (pFbHeight)
-        *pFbHeight = console ? static_cast<NvU32>(console->video.v_height) : 0;
+        *pFbHeight = 0;
     if (pFbDepth)
-        *pFbDepth = console ? static_cast<NvU32>(console->video.v_depth) : 0;
+        *pFbDepth = 0;
     if (pFbPitch)
-        *pFbPitch = console ? static_cast<NvU32>(console->video.v_rowBytes) : 0;
+        *pFbPitch = 0;
     if (pFbSize)
-        *pFbSize = console ? console->bytes : 0;
+        *pFbSize = 0;
 }
 
 NV_STATUS NV_API_CALL nv_log_error(nv_state_t *nv, NvU32 error_number, const char *format, va_list ap) {
@@ -436,12 +543,14 @@ NV_STATUS NV_API_CALL nv_log_error(nv_state_t *nv, NvU32 error_number, const cha
 
 void NV_API_CALL
 nv_post_event(nv_event_t *event, NvHandle handle, NvU32 info32, NvU32 info16, NvU16 data, NvBool data_valid) {
-    (void)event;
     (void)handle;
     (void)info32;
     (void)info16;
     (void)data;
     (void)data_valid;
+    if (event != nullptr && event->nvfp != nullptr) {
+        NVRMOpenRegistry::postUserClientEvent(event->nvfp);
+    }
 }
 
 NvS32 NV_API_CALL nv_get_event(nv_file_private_t *nvfp, nv_event_t *event, NvU32 *more_events) {
@@ -502,6 +611,131 @@ void releaseKernelExportFd(NvS32 fd) {
     }
 }
 
+IOMemoryDescriptor *lookupDmaAllocMemory(void *allocPriv, uint64_t *outBytes, uint32_t *outCacheType) {
+    if (outBytes != nullptr) {
+        *outBytes = 0;
+    }
+    if (allocPriv == nullptr) {
+        return nullptr;
+    }
+    IOLock *lock = __atomic_load_n(&gLiveDmaAllocLock, __ATOMIC_ACQUIRE);
+    if (lock == nullptr) {
+        return nullptr;
+    }
+    NVScopedLock guard(lock);
+    if (!isLiveDmaAllocLocked(allocPriv)) {
+        return nullptr;
+    }
+    auto *alloc = static_cast<NVRMDmaAllocation *>(allocPriv);
+    if (alloc->memory == nullptr) {
+        return nullptr;
+    }
+    alloc->memory->retain();
+    if (outBytes != nullptr) {
+        *outBytes = static_cast<uint64_t>(alloc->pageCount) << os_page_shift;
+    }
+    if (outCacheType != nullptr) {
+        *outCacheType = alloc->cacheType;
+    }
+    return alloc->memory;
+}
+
+IOMemoryDescriptor *lookupDmaAllocSubMemoryByPhys(uint64_t physAddr, uint64_t length, uint32_t *outCacheType) {
+    if (physAddr == 0 || length == 0 || physAddr + length < physAddr) {
+        return nullptr;
+    }
+    IOLock *lock = __atomic_load_n(&gLiveDmaAllocLock, __ATOMIC_ACQUIRE);
+    if (lock == nullptr) {
+        return nullptr;
+    }
+    IOMemoryDescriptor *matchedMd = nullptr;
+    uint64_t matchedOffset = 0;
+    uint32_t matchedCache = 0;
+
+    {
+        NVScopedLock guard(lock);
+        for (NVRMDmaAllocation *alloc = gLiveDmaAllocHead; alloc != nullptr; alloc = alloc->liveNext) {
+            if (alloc->memory == nullptr || alloc->pageCount == 0) {
+                continue;
+            }
+            const uint64_t totalBytes = static_cast<uint64_t>(alloc->pageCount) << os_page_shift;
+            if (length > totalBytes) {
+                continue;
+            }
+            // Scan contiguous physical segments of this RM allocation.
+            uint64_t off = 0;
+            while (off < totalBytes) {
+                IOByteCount segLen = 0;
+                const addr64_t segPhys =
+                    alloc->memory->getPhysicalSegment(static_cast<IOByteCount>(off), &segLen, kIOMemoryMapperNone);
+                if (segPhys == 0 || segLen == 0) {
+                    break;
+                }
+                const uint64_t segStart = static_cast<uint64_t>(segPhys);
+                const uint64_t segEnd = segStart + static_cast<uint64_t>(segLen);
+                if (segEnd >= segStart && physAddr >= segStart && (physAddr + length) <= segEnd) {
+                    matchedMd = alloc->memory;
+                    matchedMd->retain();
+                    matchedOffset = off + (physAddr - segStart);
+                    matchedCache = alloc->cacheType;
+                    break;
+                }
+                off += static_cast<uint64_t>(segLen);
+            }
+            if (matchedMd != nullptr) {
+                break;
+            }
+        }
+    }
+
+    if (matchedMd == nullptr) {
+        return nullptr;
+    }
+    IOMemoryDescriptor *subMd =
+        IOSubMemoryDescriptor::withSubRange(matchedMd, matchedOffset, length, kIODirectionInOut);
+    matchedMd->release();
+    if (subMd != nullptr && outCacheType != nullptr) {
+        *outCacheType = matchedCache;
+    }
+    return subMd;
+}
+
+NV_STATUS matchDmaAllocMmapOffset(void *allocPriv, uint64_t offset, NvU64 *outPageIndex) {
+    if (allocPriv == nullptr || outPageIndex == nullptr) {
+        return NV_ERR_OBJECT_NOT_FOUND;
+    }
+    IOMemoryDescriptor *md = nullptr;
+    uint32_t pageCount = 0;
+    if (IOLock *lock = __atomic_load_n(&gLiveDmaAllocLock, __ATOMIC_ACQUIRE)) {
+        NVScopedLock guard(lock);
+        if (isLiveDmaAllocLocked(allocPriv)) {
+            auto *alloc = static_cast<NVRMDmaAllocation *>(allocPriv);
+            if (alloc->memory != nullptr) {
+                md = alloc->memory;
+                md->retain();
+                pageCount = alloc->pageCount;
+            }
+        }
+    }
+    if (md == nullptr || pageCount == 0) {
+        OSSafeReleaseNULL(md);
+        return NV_ERR_OBJECT_NOT_FOUND;
+    }
+    NV_STATUS status = NV_ERR_OBJECT_NOT_FOUND;
+    for (uint32_t i = 0; i < pageCount; ++i) {
+        IOByteCount segLen = 0;
+        const addr64_t phys =
+            md->getPhysicalSegment(static_cast<IOByteCount>(i) << os_page_shift, &segLen, kIOMemoryMapperNone);
+        if (static_cast<uint64_t>(phys) == offset) {
+            *outPageIndex = static_cast<NvU64>(i);
+            status = NV_OK;
+            break;
+        }
+    }
+    md->release();
+    return status;
+}
+
 }
 
 extern "C" {
@@ -514,6 +748,7 @@ nv_state_t *NV_API_CALL nv_get_state_ptr_from_nvfp(nv_file_private_t *nvfp) {
                 return NVRMOpenRegistry::getControlState();
             }
         }
+        return NVRMOpenRegistry::getUserClientStateFromNvfp(nvfp);
     }
     return nullptr;
 }
@@ -550,21 +785,121 @@ NV_STATUS NV_API_CALL nv_get_carveout_info(NvU64 *base, NvU64 *size) {
     (void)size;
     return NV_ERR_NOT_SUPPORTED;
 }
+struct NVRMUserPagesPin {
+    uint32_t magic; // 0x55504E31 ("UPN1")
+    uint32_t reserved;
+    IOMemoryDescriptor *memory;
+    uint64_t pageCount;
+};
+
+struct NVRMUserPagesReg {
+    uint32_t magic; // 0x55505231 ("UPR1")
+    uint32_t reserved;
+    NVRMUserPagesPin *pin;
+    void *importPriv;
+    IODMACommand *dmaCmd;
+};
+
+static constexpr uint32_t kNVRMUserPinMagic = 0x55504E31U;
+static constexpr uint32_t kNVRMUserRegMagic = 0x55505231U;
+
 NV_STATUS NV_API_CALL
 nv_register_user_pages(nv_state_t *nv, NvU64 page_cnt, NvU64 *phys, void *priv_in, void **priv_out, NvBool unenc) {
-    (void)nv;
-    (void)page_cnt;
-    (void)phys;
-    (void)priv_in;
-    (void)priv_out;
     (void)unenc;
-    return NV_ERR_NOT_SUPPORTED;
+    if (priv_out == nullptr || phys == nullptr || page_cnt == 0) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    auto *pin = static_cast<NVRMUserPagesPin *>(*priv_out);
+    if (pin == nullptr || pin->magic != kNVRMUserPinMagic || pin->memory == nullptr || page_cnt > pin->pageCount) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+
+    constexpr uint64_t defaultMask = (1ULL << 47) - 1ULL;
+    uint64_t mask = (nv != nullptr && nv->dma_mask != 0) ? nv->dma_mask : defaultMask;
+    if (nv != nullptr && nv->force_dma32_alloc) {
+        mask = UINT32_MAX;
+    }
+    uint8_t dmaBits = dmaAddressBitsFromMask(mask);
+
+    IOMapper *mapper = nullptr;
+    if (nv != nullptr && nv->os_state != nullptr) {
+        auto *adapter = static_cast<NVRMOpenAdapter *>(nv->os_state);
+        if (adapter->pciDevice != nullptr) {
+            mapper = IOMapper::copyMapperForDevice(adapter->pciDevice);
+        }
+    }
+
+    IODMACommand *dmaCmd = IODMACommand::withSpecification(kIODMACommandOutputHost64,
+                                                           dmaBits,
+                                                           os_page_size,
+                                                           IODMACommand::kMapped,
+                                                           0,
+                                                           1,
+                                                           mapper);
+    OSSafeReleaseNULL(mapper);
+    if (dmaCmd == nullptr) {
+        return NV_ERR_NO_MEMORY;
+    }
+
+    if (dmaCmd->setMemoryDescriptor(pin->memory) != kIOReturnSuccess) {
+        dmaCmd->release();
+        return NV_ERR_OPERATING_SYSTEM;
+    }
+
+    UInt64 offset = 0;
+    for (NvU64 i = 0; i < page_cnt; ++i) {
+        IODMACommand::Segment64 seg {};
+        UInt32 segCount = 1;
+        const IOReturn rc = dmaCmd->gen64IOVMSegments(&offset, &seg, &segCount);
+        if (rc != kIOReturnSuccess ||
+            segCount != 1 ||
+            seg.fLength != os_page_size ||
+            seg.fIOVMAddr == 0 ||
+            (seg.fIOVMAddr & (os_page_size - 1ULL)) != 0 ||
+            seg.fIOVMAddr > mask ||
+            (os_page_size - 1ULL) > (mask - seg.fIOVMAddr)) {
+            dmaCmd->clearMemoryDescriptor();
+            dmaCmd->release();
+            return NV_ERR_OPERATING_SYSTEM;
+        }
+        phys[i] = seg.fIOVMAddr;
+    }
+
+    auto *reg = static_cast<NVRMUserPagesReg *>(IOMallocZero(sizeof(NVRMUserPagesReg)));
+    if (reg == nullptr) {
+        dmaCmd->clearMemoryDescriptor();
+        dmaCmd->release();
+        return NV_ERR_NO_MEMORY;
+    }
+    reg->magic = kNVRMUserRegMagic;
+    reg->pin = pin;
+    reg->importPriv = priv_in;
+    reg->dmaCmd = dmaCmd;
+    *priv_out = reg;
+    return NV_OK;
 }
+
 void NV_API_CALL nv_unregister_user_pages(nv_state_t *nv, NvU64 page_cnt, void **priv_in, void **priv_out) {
     (void)nv;
     (void)page_cnt;
-    (void)priv_in;
-    (void)priv_out;
+    if (priv_out == nullptr || *priv_out == nullptr) {
+        return;
+    }
+    auto *reg = static_cast<NVRMUserPagesReg *>(*priv_out);
+    if (reg->magic != kNVRMUserRegMagic) {
+        return;
+    }
+    reg->magic = 0;
+    if (reg->dmaCmd != nullptr) {
+        reg->dmaCmd->clearMemoryDescriptor();
+        reg->dmaCmd->release();
+        reg->dmaCmd = nullptr;
+    }
+    if (priv_in != nullptr) {
+        *priv_in = reg->importPriv;
+    }
+    *priv_out = reg->pin;
+    IOFree(reg, sizeof(NVRMUserPagesReg));
 }
 NV_STATUS NV_API_CALL nv_register_peer_io_mem(nv_state_t *nv, NvU64 *phys, NvU64 page_cnt, void **priv) {
     (void)nv;
@@ -774,185 +1109,83 @@ static NV_STATUS nvrmExtractAcpiObject(
 }
 
 namespace NVRMOpenRegistry {
-IOACPIPlatformDevice *findPlatformBus() {
-    auto *entry = IORegistryEntry::fromPath("IOACPIPlane:/_SB");
-    if (entry && (!entry->metaCast("IOACPIPlatformDevice") || static_cast<IOACPIPlatformDevice *>(entry)->isInactive()))
-        OSSafeReleaseNULL(entry);
-    return static_cast<IOACPIPlatformDevice *>(entry);
+static void setPciAcpiDiagProp(IOPCIDevice *pci, const char *key, const char *val) {
+    if (pci != nullptr && key != nullptr && val != nullptr) {
+        pci->setProperty(key, val);
+    }
 }
 
 IOACPIPlatformDevice *findPciAcpiDevice(IOPCIDevice *pci) {
     if (!pci) {
         return nullptr;
     }
-    const auto takeDevice = [](OSObject *object) {
-        if (object && !object->metaCast("IOACPIPlatformDevice")) {
-            OSSafeReleaseNULL(object);
+    const IORegistryPlane *acpiPlane = IORegistryEntry::getPlane("IOACPIPlane");
+    if (OSObject *prop = pci->copyProperty("acpi-path")) {
+        IOACPIPlatformDevice *found = nullptr;
+        if (auto *str = OSDynamicCast(OSString, prop)) {
+            const char *path = str->getCStringNoCopy();
+            if (path && *path) {
+                char diag[256];
+                // 1. Try plane-qualified path with plane = nullptr first (required on A2XACPIPlatform / macOS 27).
+                if (IORegistryEntry *entry = IORegistryEntry::fromPath(path, nullptr)) {
+                    if (entry->metaCast("IOACPIPlatformDevice")) {
+                        found = static_cast<IOACPIPlatformDevice *>(entry);
+                        snprintf(diag, sizeof(diag), "qualified-hit %s", path);
+                        setPciAcpiDiagProp(pci, "NVAcpiLookup", diag);
+                    } else {
+                        entry->release();
+                    }
+                }
+                // 2. If path starts with "IOACPIPlane:", strip prefix and resolve on acpiPlane.
+                if (!found && acpiPlane && strncmp(path, "IOACPIPlane:", 12) == 0 && path[12] != '\0') {
+                    if (IORegistryEntry *entry = IORegistryEntry::fromPath(path + 12, acpiPlane)) {
+                        if (entry->metaCast("IOACPIPlatformDevice")) {
+                            found = static_cast<IOACPIPlatformDevice *>(entry);
+                            snprintf(diag, sizeof(diag), "plane-hit %s", path);
+                            setPciAcpiDiagProp(pci, "NVAcpiLookup", diag);
+                        } else {
+                            entry->release();
+                        }
+                    }
+                }
+                // 3. Original fallback: resolve path directly on acpiPlane.
+                if (!found && acpiPlane) {
+                    if (IORegistryEntry *entry = IORegistryEntry::fromPath(path, acpiPlane)) {
+                        if (entry->metaCast("IOACPIPlatformDevice")) {
+                            found = static_cast<IOACPIPlatformDevice *>(entry);
+                            snprintf(diag, sizeof(diag), "direct-hit %s", path);
+                            setPciAcpiDiagProp(pci, "NVAcpiLookup", diag);
+                        } else {
+                            entry->release();
+                        }
+                    }
+                }
+            }
         }
-        return static_cast<IOACPIPlatformDevice *>(object);
-    };
-    auto *device = takeDevice(pci->copyProperty("acpi-device"));
-    if (!device) {
-        OSObject *prop = pci->copyProperty("acpi-path");
-        const auto *str = OSDynamicCast(OSString, prop);
-        const char *path = str ? str->getCStringNoCopy() : nullptr;
-        // fromPath consumes the plane prefix only when no explicit plane is supplied.
-        if (path && strprefix(path, "IOACPIPlane:")) {
-            device = takeDevice(IORegistryEntry::fromPath(path));
+        prop->release();
+        if (found && found->isInactive()) {
+            OSSafeReleaseNULL(found);
         }
-        OSSafeReleaseNULL(prop);
+        if (found) {
+            return found;
+        }
     }
-    if (device && device->isInactive()) {
-        OSSafeReleaseNULL(device);
+    if (OSObject *prop = pci->copyProperty("acpi-device")) {
+        if (prop->metaCast("IOACPIPlatformDevice")) {
+            auto *dev = static_cast<IOACPIPlatformDevice *>(prop);
+            if (!dev->isInactive()) {
+                setPciAcpiDiagProp(pci, "NVAcpiLookup", "acpi-device-hit");
+                return dev;
+            }
+        }
+        prop->release();
     }
-    return device;
+    setPciAcpiDiagProp(pci, "NVAcpiLookup", "miss");
+    return nullptr;
 }
 }
 
 extern "C" {
-
-static bool postPowerCallback(const void *data, NvU16 size) {
-    // ACPI CALLBACKS_ARG contains the post-power notification bit and the auxiliary state in bits 7:4.
-    constexpr NvU32 postPower = 1U << 2;
-    constexpr NvU32 state = 0xFU << 4;
-    NvU32 value = 0;
-    if (size != sizeof(value))
-        return false;
-    memcpy(&value, data, sizeof(value));
-    return !value || (value & ~state) == postPower;
-}
-
-// Firmware can omit the trailing cTGP and PPMD words from RM's sensor buffer.
-static constexpr NvU16 kPshareBaseSize = 9U * sizeof(NvU32);
-static constexpr NvU16 kPshareCtgpSize = kPshareBaseSize + sizeof(NvU32);
-static constexpr NvU16 kPshareSize = kPshareCtgpSize + sizeof(NvU32);
-
-static bool prhRequest(NvU32 rev, NvU32 function, const void *data, NvU16 size, NvU16 &minimum) {
-    if (rev != PRH_2X_REVISION_ID && rev != PRH_REVISION_ID)
-        return false;
-    minimum = sizeof(NvU32);
-    switch (function) {
-    case PFM_REQ_HNDLR_FUNC_SUPPORT:
-        minimum = 1;
-        return size == sizeof(NvU32) || size == sizeof(NvU64);
-    case PFM_REQ_HNDLR_FUNC_REQUESTDXSTATE:
-        return rev == PRH_2X_REVISION_ID && size == sizeof(NvU32);
-    case PFM_REQ_HNDLR_FUNC_GETCALLBACKS:
-        return postPowerCallback(data, size);
-    case PFM_REQ_HNDLR_FUNC_PCONTROL:
-    case PFM_REQ_HNDLR_FUNC_PSHARESTATUS:
-    case PFM_REQ_HNDLR_FUNC_GETEDPPLIMIT:
-        return size == sizeof(NvU32);
-    case PFM_REQ_HNDLR_FUNC_PSHAREPARAMS:
-        minimum = kPshareBaseSize;
-        return size == kPshareSize;
-    case PFM_REQ_HNDLR_FUNC_SETEDPPLIMITINFO: {
-        NvU32 version = 0;
-        if (size != sizeof(NV0000_CTRL_PFM_REQ_HNDLR_EDPP_LIMIT_INFO_V1))
-            return false;
-        memcpy(&version, data, sizeof(version));
-        return version == NV0000_CTRL_PFM_REQ_HNDLR_EDPP_VERSION_V10;
-    }
-    default:
-        return false;
-    }
-}
-
-static bool nvpcfQuery(NvU32 rev, NvU32 function, const void *data, NvU16 size, NvU16 &minimum) {
-    const bool v1 = rev == NVPCF_ACPI_DSM_REVISION_ID;
-    const bool v2 = rev == NVPCF_2X_ACPI_DSM_REVISION_ID;
-    if (!v1 && !v2 && rev != NVPCF_3X_ACPI_DSM_REVISION_ID)
-        return false;
-    minimum = sizeof(NvU32);
-    if (function == NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_SUPPORTED)
-        return size == minimum || size == sizeof(NvU64);
-    if (!v1 && !v2)
-        return false;
-    switch (function) {
-    case NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_STATIC_CONFIG_TABLES:
-        return size == NVPCF0100_CTRL_CONFIG_2X_BUFF_SIZE_MAX;
-    case NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_DYNAMIC_PARAMS: {
-        if (v1) {
-            CONTROLLER_DYNAMIC_TABLE_1X_ACPI request {};
-            minimum = sizeof(request);
-            if (size != minimum)
-                return false;
-            memcpy(&request, data, size);
-            return request.header.version == NVPCF0100_CTRL_DYNAMIC_TABLE_1X_VERSION &&
-                   request.header.size == sizeof(request.header) &&
-                   request.header.entryCnt == 2 &&
-                   request.entries[0] == NVPCF0100_CTRL_DYNAMIC_TABLE_1X_INPUT_CMD_GET_TPP;
-        }
-        minimum = NVPCF_DYNAMIC_PARAMS_2X_HEADER_SIZE_05 + NVPCF_DYNAMIC_PARAMS_2X_COMMON_SIZE_10;
-        const auto *bytes = static_cast<const NvU8 *>(data);
-        return size == minimum + NVPCF_DYNAMIC_PARAMS_2X_ENTRY_MAX * NVPCF_DYNAMIC_PARAMS_2X_ENTRY_SIZE_1C &&
-               bytes[1] == NVPCF_DYNAMIC_PARAMS_2X_HEADER_SIZE_05 &&
-               bytes[2] == NVPCF_DYNAMIC_PARAMS_2X_COMMON_SIZE_10 &&
-               bytes[3] == NVPCF_DYNAMIC_PARAMS_2X_ENTRY_SIZE_1C &&
-               !bytes[4] &&
-               bytes[NVPCF_DYNAMIC_PARAMS_2X_HEADER_SIZE_05] == NVPCF_DYNAMIC_PARAMS_COMMON_2X_INPUT_PARAM0_CMD_GET;
-    }
-    case NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_DC_SYSTEM_POWER_LIMITS_TABLE:
-        minimum = NVPCF_DC_SYSTEM_POWER_LIMITS_TABLE_1X_HEADER_SIZE_04;
-        return v2 && size == minimum + NVPCF_DC_SYSTEM_POWER_LIMITS_TABLE_VERSION_10_MAX_ENTRIES *
-                                           NVPCF_DC_SYSTEM_POWER_LIMITS_TABLE_1X_ENTRY_SIZE_11;
-    default:
-        return false;
-    }
-}
-
-static bool validPowerReply(OSObject *result, NvU16 minimum, bool prh, bool pcf, NvU32 rev, NvU32 function) {
-    const auto *data = OSDynamicCast(OSData, result);
-    const auto *number = OSDynamicCast(OSNumber, result);
-    const auto *bytes = data ? static_cast<const NvU8 *>(data->getBytesNoCopy()) : nullptr;
-    const auto length = data ? data->getLength() : 0;
-    if (number) {
-        if (minimum > sizeof(NvU32) || (pcf && number->unsigned64BitValue() > UINT32_MAX))
-            return false;
-    } else if (!bytes || length < minimum) {
-        return false;
-    }
-    if (prh && function == PFM_REQ_HNDLR_FUNC_PSHAREPARAMS) {
-        constexpr NvU32 version1 = 0x00010000;
-        NvU32 status, version;
-        memcpy(&status, bytes, sizeof(status));
-        memcpy(&version, bytes + sizeof(status), sizeof(version));
-        if (status >= NVHG_ERROR_UNSPECIFIED && status <= NVHG_ERROR_PARM_INVALID)
-            return false;
-        if (length == kPshareSize)
-            return true;
-        if (version != version1 || FLD_TEST_DRF(0000_CTRL_PFM_REQ_HNDLR, _PSHARE_PARAMS, _STATUS_PPMD, _TRUE, status))
-            return false;
-        return length == kPshareCtgpSize ||
-               (length == kPshareBaseSize &&
-                !FLD_TEST_DRF(0000_CTRL_PFM_REQ_HNDLR, _PSHARE_PARAMS, _STATUS_CTGP, _TRUE, status));
-    }
-    if (number || length == sizeof(NvU32)) {
-        NvU32 value = 0;
-        if (number)
-            value = number->unsigned32BitValue();
-        else
-            memcpy(&value, bytes, sizeof(value));
-        if (value >= NVHG_ERROR_UNSPECIFIED && value <= NVHG_ERROR_PARM_INVALID)
-            return false;
-    }
-    if (!pcf)
-        return true;
-    switch (function) {
-    case NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_SUPPORTED:
-        return number || length == sizeof(NvU32);
-    case NVPCF0100_CTRL_CONFIG_DSM_1X_FUNC_GET_DYNAMIC_PARAMS:
-        // RM validates the 2.x header but reads the 1.x entries unconditionally.
-        return rev != NVPCF_ACPI_DSM_REVISION_ID || (bytes &&
-                                                     bytes[0] == NVPCF0100_CTRL_DYNAMIC_TABLE_1X_VERSION &&
-                                                     bytes[1] == sizeof(NVPCF0100_CTRL_DYNAMIC_TABLE_1X_HEADER) &&
-                                                     bytes[2] == NVPCF0100_CTRL_DYNAMIC_TABLE_1X_ENTRY_MAX);
-    case NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_DC_SYSTEM_POWER_LIMITS_TABLE:
-        return bytes && bytes[1] == minimum && bytes[3] && minimum + bytes[2] * bytes[3] <= length;
-    default:
-        return data != nullptr;
-    }
-}
 
 NV_STATUS NV_API_CALL nv_acpi_dsm_method(nv_state_t *nv,
                                          NvU8 *pAcpiDsmGuid,
@@ -967,93 +1200,51 @@ NV_STATUS NV_API_CALL nv_acpi_dsm_method(nv_state_t *nv,
     if (outStatus) {
         *outStatus = 0;
     }
-    if (!os_semaphore_may_sleep()) {
+    if (!os_semaphore_may_sleep() || acpiNvpcfDsmFunction) {
         return NV_ERR_NOT_SUPPORTED;
     }
     if (!nv || !pAcpiDsmGuid || !pInParams || inParamSize > 1024U || !pOutData || !pSize) {
         return NV_ERR_INVALID_ARGUMENT;
     }
-    const bool nbci = memcmp(pAcpiDsmGuid, &NBCI_DSM_GUID, sizeof(GUID)) == 0;
-    const bool optimus = memcmp(pAcpiDsmGuid, &NVOP_DSM_GUID, sizeof(GUID)) == 0;
-    const bool jt = memcmp(pAcpiDsmGuid, &JT_DSM_GUID, sizeof(GUID)) == 0;
-    const bool prh = memcmp(pAcpiDsmGuid, &PRH_DSM_GUID, sizeof(GUID)) == 0;
-    const bool pcf = memcmp(pAcpiDsmGuid, &NVPCF_ACPI_DSM_GUID, sizeof(GUID)) == 0;
-    if (pcf != bool(acpiNvpcfDsmFunction))
+    if (memcmp(pAcpiDsmGuid, &NBCI_DSM_GUID, sizeof(GUID)) != 0 &&
+        memcmp(pAcpiDsmGuid, &NVHG_DSM_GUID, sizeof(GUID)) != 0) {
         return NV_ERR_NOT_SUPPORTED;
-    NvU16 minimum = 0;
-    if (optimus || jt) {
-        if (!NVRMOpenRegistry::isNotebookChassis() ||
-            acpiDsmRev != (jt ? JT_REVISION_ID : NVOP_REVISION_ID) ||
-            inParamSize != sizeof(NvU32))
-            return NV_ERR_NOT_SUPPORTED;
-        // NVOP OPTIMUSCAPS also writes configuration ownership and power flags with nonzero inputs.
-        minimum = 1;
-        if (acpiDsmSubFunction != 0) {
-            NvU32 input = 0;
-            memcpy(&input, pInParams, sizeof(input));
-            if (input || acpiDsmSubFunction != (jt ? JT_FUNC_CAPS : NVOP_FUNC_OPTIMUSCAPS))
-                return NV_ERR_NOT_SUPPORTED;
-            minimum = sizeof(NvU32);
-        }
-    } else if (prh || pcf) {
-        if (!NVRMOpenRegistry::isNotebookChassis() ||
-            !(pcf ? nvpcfQuery(acpiDsmRev, acpiDsmSubFunction, pInParams, inParamSize, minimum)
-                  : prhRequest(acpiDsmRev, acpiDsmSubFunction, pInParams, inParamSize, minimum)))
-            return NV_ERR_NOT_SUPPORTED;
-    } else {
-        if (nbci ? acpiDsmRev != NBCI_REVISION_ID
-                 : (memcmp(pAcpiDsmGuid, &NVHG_DSM_GUID, sizeof(GUID)) != 0 || acpiDsmRev != NVHG_REVISION_ID))
-            return NV_ERR_NOT_SUPPORTED;
-        switch (acpiDsmSubFunction) {
-        case NV_NBCI_FUNC_SUPPORT:
-        case NV_NBCI_FUNC_PLATCAPS:
-        case NV_NBCI_FUNC_DISPLAYSTATUS:
-        case NV_NBCI_FUNC_MDTL:
-        case NV_NBCI_FUNC_GETOBJBYTYPE:
-        case NV_NBCI_FUNC_GETALLOBJS:
-        case NV_NBCI_FUNC_GETBACKLIGHT:
-            break;
-        case NV_NBCI_FUNC_CALLBACKS:
-            if (!NVRMOpenRegistry::isNotebookChassis() || !postPowerCallback(pInParams, inParamSize))
-                return NV_ERR_NOT_SUPPORTED;
-            minimum = sizeof(NvU32);
-            break;
-        default:
-            return NV_ERR_NOT_SUPPORTED;
-        }
     }
-#ifdef DEBUG
-    const bool trace =
-        NVRMOpenRegistry::gDebugLogging &&
-        (minimum || acpiDsmSubFunction == NV_NBCI_FUNC_SUPPORT || acpiDsmSubFunction == NV_NBCI_FUNC_GETBACKLIGHT);
-    const char *guid = pcf ? "NVPCF" : prh ? "PRH" : jt ? "JT" : optimus ? "NVOP" : nbci ? "NBCI" : "NVHG";
-#endif
-    auto *adapter = static_cast<NVRMOpenAdapter *>(nv->os_state);
-    if (!adapter || !adapter->pciDevice)
+    // NBCI and NVHG share these query IDs. Keep power and policy controls out of the display path.
+    switch (acpiDsmSubFunction) {
+    case NV_NBCI_FUNC_SUPPORT:
+    case NV_NBCI_FUNC_PLATCAPS:
+    case NV_NBCI_FUNC_DISPLAYSTATUS:
+    case NV_NBCI_FUNC_MDTL:
+    case NV_NBCI_FUNC_GETOBJBYTYPE:
+    case NV_NBCI_FUNC_GETALLOBJS:
+    case NV_NBCI_FUNC_GETBACKLIGHT:
+        break;
+    default:
         return NV_ERR_NOT_SUPPORTED;
-    auto *acpiDev = pcf ? NVRMOpenRegistry::findPlatformBus() : NVRMOpenRegistry::findPciAcpiDevice(adapter->pciDevice);
+    }
+    auto *adapter = static_cast<NVRMOpenAdapter *>(nv->os_state);
+    if (!adapter || !adapter->pciDevice) {
+        return NV_ERR_NOT_SUPPORTED;
+    }
+    const bool isNbci = memcmp(pAcpiDsmGuid, &NBCI_DSM_GUID, sizeof(GUID)) == 0;
+    const char *diagKey = nullptr;
+    if (isNbci && acpiDsmSubFunction == NV_NBCI_FUNC_SUPPORT) {
+        diagKey = "NVNbciSupportDsm";
+    } else if (isNbci && acpiDsmSubFunction == NV_NBCI_FUNC_GETBACKLIGHT) {
+        diagKey = "NVNbciBacklightDsm";
+    }
+    IOACPIPlatformDevice *acpiDev = NVRMOpenRegistry::findPciAcpiDevice(adapter->pciDevice);
     if (!acpiDev) {
-#ifdef DEBUG
-        if (trace) {
-            NVRM_DBG("_DSM %s rev=0x%x func=0x%x: %s",
-                     guid,
-                     acpiDsmRev,
-                     acpiDsmSubFunction,
-                     pcf ? "no platform ACPI device" : "no PCI ACPI device");
+        if (diagKey) {
+            adapter->pciDevice->setProperty(diagKey, "no-acpi-dev");
         }
-#endif
         return NV_ERR_NOT_SUPPORTED;
     }
     OSData *arg0 = OSData::withBytes(pAcpiDsmGuid, sizeof(GUID));
     OSNumber *arg1 = OSNumber::withNumber(static_cast<uint64_t>(acpiDsmRev), 32);
     OSNumber *arg2 = OSNumber::withNumber(static_cast<uint64_t>(acpiDsmSubFunction), 32);
-    // RM supplies uninitialized output storage for table reads. Never send its contents to AML.
-    const bool table =
-        pcf && (acpiDsmSubFunction == NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_SUPPORTED ||
-                acpiDsmSubFunction == NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_STATIC_CONFIG_TABLES ||
-                acpiDsmSubFunction == NVPCF0100_CTRL_CONFIG_DSM_2X_FUNC_GET_DC_SYSTEM_POWER_LIMITS_TABLE);
-    static const NvU8 emptyTable[NVPCF0100_CTRL_CONFIG_2X_BUFF_SIZE_MAX] {};
-    OSData *arg3 = OSData::withBytes(table ? emptyTable : pInParams, inParamSize);
+    OSData *arg3 = OSData::withBytes(pInParams, inParamSize);
     if (!arg0 || !arg1 || !arg2 || !arg3) {
         OSSafeReleaseNULL(arg0);
         OSSafeReleaseNULL(arg1);
@@ -1064,62 +1255,36 @@ NV_STATUS NV_API_CALL nv_acpi_dsm_method(nv_state_t *nv,
     }
     OSObject *params[4] {arg0, arg1, arg2, arg3};
     OSObject *result = nullptr;
-    const IOReturn rc = acpiDev->evaluateObject(pcf ? "NPCF._DSM" : "_DSM", &result, params, 4);
+    const IOReturn rc = acpiDev->evaluateObject("_DSM", &result, params, 4);
     arg0->release();
     arg1->release();
     arg2->release();
     arg3->release();
     acpiDev->release();
     if (rc != kIOReturnSuccess || !result) {
-#ifdef DEBUG
-        if (trace) {
-            NVRM_DBG("_DSM %s rev=0x%x func=0x%x: evaluate=0x%x result=%s",
-                     guid,
-                     acpiDsmRev,
-                     acpiDsmSubFunction,
-                     rc,
-                     result ? "discarded" : "null");
+        if (diagKey) {
+            char diag[96];
+            snprintf(diag, sizeof(diag), "rc=0x%x res=%d", static_cast<unsigned>(rc), result ? 1 : 0);
+            adapter->pciDevice->setProperty(diagKey, diag);
         }
-#endif
         OSSafeReleaseNULL(result);
         return NV_ERR_NOT_SUPPORTED;
     }
-    if (minimum && !validPowerReply(result, minimum, prh, pcf, acpiDsmRev, acpiDsmSubFunction)) {
-#ifdef DEBUG
-        if (trace) {
-            auto *data = OSDynamicCast(OSData, result);
-            auto *number = OSDynamicCast(OSNumber, result);
-            auto *array = OSDynamicCast(OSArray, result);
-            const char *type = data ? "buffer" : number ? "integer" : array ? "package" : "object";
-            NvU32 first = number ? number->unsigned32BitValue() : 0;
-            if (data && data->getLength() >= sizeof(first) && data->getBytesNoCopy())
-                memcpy(&first, data->getBytesNoCopy(), sizeof(first));
-            NVRM_DBG("_DSM %s rev=0x%x func=0x%x: invalid %s bytes=%u minimum=%u count=%u low32=0x%08x",
-                     guid,
-                     acpiDsmRev,
-                     acpiDsmSubFunction,
-                     type,
-                     data ? data->getLength() : 0U,
-                     minimum,
-                     array ? array->getCount() : 0U,
-                     first);
-        }
-#endif
-        if (acpiDsmSubFunction)
-            NVRM_LOG("Invalid power _DSM response, revision 0x%x function 0x%x", acpiDsmRev, acpiDsmSubFunction);
-        result->release();
-        *pSize = 0;
-        return NV_ERR_INVALID_DATA;
+    uint32_t diagOut0 = 0;
+    if (auto *data = OSDynamicCast(OSData, result); data && data->getLength() >= 4U) {
+        const auto *b = static_cast<const uint8_t *>(data->getBytesNoCopy());
+        diagOut0 = static_cast<uint32_t>(b[0]) |
+                   (static_cast<uint32_t>(b[1]) << 8) |
+                   (static_cast<uint32_t>(b[2]) << 16) |
+                   (static_cast<uint32_t>(b[3]) << 24);
+    } else if (auto *num = OSDynamicCast(OSNumber, result)) {
+        diagOut0 = num->unsigned32BitValue();
     }
     if (outStatus) {
         if (auto *data = OSDynamicCast(OSData, result); data && data->getLength() >= 4U) {
-            const auto *b = static_cast<const uint8_t *>(data->getBytesNoCopy());
-            *outStatus = static_cast<uint32_t>(b[0]) |
-                         (static_cast<uint32_t>(b[1]) << 8) |
-                         (static_cast<uint32_t>(b[2]) << 16) |
-                         (static_cast<uint32_t>(b[3]) << 24);
-        } else if (auto *num = OSDynamicCast(OSNumber, result)) {
-            *outStatus = num->unsigned32BitValue();
+            *outStatus = diagOut0;
+        } else if (OSDynamicCast(OSNumber, result)) {
+            *outStatus = diagOut0;
         }
     }
     // Measure first to return the required size and avoid partial writes on error.
@@ -1136,44 +1301,17 @@ NV_STATUS NV_API_CALL nv_acpi_dsm_method(nv_state_t *nv,
             status = nvrmExtractAcpiObject(result, static_cast<uint8_t *>(pOutData), extracted, written);
         }
     }
-    result->release();
-#ifdef DEBUG
-    if (trace) {
-        if (status != NV_OK && !*pSize) {
-            NVRM_DBG("_DSM %s rev=0x%x func=0x%x: rejected object extract=0x%x",
-                     guid,
-                     acpiDsmRev,
-                     acpiDsmSubFunction,
-                     status);
-        } else if (status == NV_OK && acpiDsmSubFunction == NV_NBCI_FUNC_SUPPORT) {
-            NvU32 mask[2] {};
-            memcpy(mask, pOutData, *pSize < sizeof(mask) ? *pSize : sizeof(mask));
-            NVRM_DBG("_DSM %s rev=0x%x func=0x0: bytes=%u low32=0x%08x high32=0x%08x",
-                     guid,
-                     acpiDsmRev,
-                     *pSize,
-                     mask[0],
-                     mask[1]);
-        } else if (status == NV_OK && prh && acpiDsmSubFunction == PFM_REQ_HNDLR_FUNC_PSHAREPARAMS) {
-            NvU32 header[2];
-            memcpy(header, pOutData, sizeof(header));
-            NVRM_DBG("_DSM PRH rev=0x%x func=0x%x: bytes=%u status=0x%08x version=0x%08x",
-                     acpiDsmRev,
-                     acpiDsmSubFunction,
-                     *pSize,
-                     header[0],
-                     header[1]);
-        } else {
-            NVRM_DBG("_DSM %s rev=0x%x func=0x%x: extract=0x%x bytes=%u required=%u",
-                     guid,
-                     acpiDsmRev,
-                     acpiDsmSubFunction,
-                     status,
-                     status == NV_OK ? *pSize : 0U,
-                     *pSize);
-        }
+    if (diagKey) {
+        char diag[128];
+        snprintf(diag,
+                 sizeof(diag),
+                 "rc=0 st=0x%x sz=%u out0=0x%x",
+                 static_cast<unsigned>(status),
+                 static_cast<unsigned>(extracted),
+                 diagOut0);
+        adapter->pciDevice->setProperty(diagKey, diag);
     }
-#endif
+    result->release();
     return status;
 }
 
@@ -1202,17 +1340,28 @@ NV_STATUS NV_API_CALL nv_acpi_dod_method(nv_state_t *nv, NvU32 *pOut, NvU32 *pLe
     }
     IOACPIPlatformDevice *acpiDev = NVRMOpenRegistry::findPciAcpiDevice(adapter->pciDevice);
     if (!acpiDev) {
+        adapter->pciDevice->setProperty("NVAcpiDod", "no-acpi-dev");
         return NV_ERR_NOT_SUPPORTED;
     }
     OSObject *result = nullptr;
     const IOReturn rc = acpiDev->evaluateObject("_DOD", &result);
     acpiDev->release();
     if (rc != kIOReturnSuccess || !result) {
+        char diag[96];
+        snprintf(diag, sizeof(diag), "rc=0x%x res=%d", static_cast<unsigned>(rc), result ? 1 : 0);
+        adapter->pciDevice->setProperty("NVAcpiDod", diag);
         OSSafeReleaseNULL(result);
         return NV_ERR_NOT_SUPPORTED;
     }
     const auto *entries = OSDynamicCast(OSArray, result);
     if (!entries || entries->getCount() > capacity) {
+        char diag[96];
+        snprintf(diag,
+                 sizeof(diag),
+                 "rc=0 bad-pkg cnt=%u cap=%u",
+                 entries ? entries->getCount() : 0U,
+                 static_cast<unsigned>(capacity));
+        adapter->pciDevice->setProperty("NVAcpiDod", diag);
         result->release();
         return NV_ERR_GENERIC;
     }
@@ -1220,6 +1369,7 @@ NV_STATUS NV_API_CALL nv_acpi_dod_method(nv_state_t *nv, NvU32 *pOut, NvU32 *pLe
     for (unsigned i = 0; i < count; ++i) {
         const auto *entry = OSDynamicCast(OSNumber, entries->getObject(i));
         if (!entry || entry->unsigned64BitValue() > UINT32_MAX) {
+            adapter->pciDevice->setProperty("NVAcpiDod", "rc=0 bad-elem");
             result->release();
             return NV_ERR_GENERIC;
         }
@@ -1228,6 +1378,11 @@ NV_STATUS NV_API_CALL nv_acpi_dod_method(nv_state_t *nv, NvU32 *pOut, NvU32 *pLe
         pOut[i] = static_cast<OSNumber *>(entries->getObject(i))->unsigned32BitValue();
     }
     *pLen = count * sizeof(NvU32);
+    {
+        char diag[96];
+        snprintf(diag, sizeof(diag), "rc=0 cnt=%u id0=0x%x", count, count > 0U ? pOut[0] : 0U);
+        adapter->pciDevice->setProperty("NVAcpiDod", diag);
+    }
     result->release();
     return NV_OK;
 }
@@ -1239,19 +1394,20 @@ NV_STATUS NV_API_CALL nv_acpi_rom_method(nv_state_t *nv, NvU32 *pOut, NvU32 *pLe
     return NV_ERR_NOT_SUPPORTED;
 }
 NV_STATUS NV_API_CALL nv_acpi_get_powersource(NvU32 *ac) {
-    if (!ac)
-        return NV_ERR_INVALID_ARGUMENT;
-    bool plugged = false;
-    if (!NVRMOpenRegistry::queryPowerSource(&plugged, nullptr))
-        return NV_ERR_NOT_SUPPORTED;
-    *ac = plugged ? 1U : 0U;
+    if (ac != nullptr) {
+        bool acPlugged = true;
+        bool batteryPresent = false;
+        NVRMOpenRegistry::queryPowerSource(&acPlugged, &batteryPresent);
+        *ac = acPlugged ? 1U : 0U;
+    }
     return NV_OK;
 }
 
 NvBool NV_API_CALL nv_acpi_is_battery_present(void) {
-    bool present = false;
-    NVRMOpenRegistry::queryPowerSource(nullptr, &present);
-    return present ? NV_TRUE : NV_FALSE;
+    bool acPlugged = true;
+    bool batteryPresent = false;
+    NVRMOpenRegistry::queryPowerSource(&acPlugged, &batteryPresent);
+    return batteryPresent ? NV_TRUE : NV_FALSE;
 }
 NV_STATUS NV_API_CALL nv_acpi_mux_method(nv_state_t *nv, NvU32 *a, NvU32 b, const char *c) {
     (void)nv;
@@ -1274,16 +1430,21 @@ nv_file_private_t *NV_API_CALL nv_get_file_private(NvS32 fd, void **os_priv) {
             return &slot.nvfp;
         }
     }
-    return nullptr;
+    return NVRMOpenRegistry::lookupUserClientFd(fd, os_priv);
 }
 void NV_API_CALL nv_put_file_private(void *os_priv) {
+    if (os_priv == nullptr) {
+        return;
+    }
     auto *slot = static_cast<NVRMKernelExportFdSlot *>(os_priv);
     if (slot >= &gKernelExportSlots[0] && slot < &gKernelExportSlots[kMaxKernelExportFds]) {
         if (OSDecrementAtomic(&slot->refs) == 1) {
             memset(&slot->nvfp, 0, sizeof(nv_file_private_t));
             __atomic_store_n(&slot->inUse, 0, __ATOMIC_RELEASE);
         }
+        return;
     }
+    NVRMOpenRegistry::releaseUserClientOsPriv(os_priv);
 }
 NV_STATUS NV_API_CALL
 nv_get_device_memory_config(nv_state_t *nv, NvU64 *a, NvU64 *b, NvU64 *c, NvU64 *d, NvU32 *e, NvS32 *f) {
@@ -1344,13 +1505,10 @@ void NV_API_CALL nv_set_safe_to_mmap_locked(nv_state_t *nv, NvBool safe) {
     }
 }
 nv_alloc_mapping_list_node_t **NV_API_CALL nv_acquire_file_va(nv_file_private_t *nvfp, NvBool w) {
-    (void)nvfp;
-    (void)w;
-    return nullptr;
+    return NVRMOpenRegistry::acquireUserClientFileVa(nvfp, w);
 }
 void NV_API_CALL nv_release_file_va(nv_file_private_t *nvfp, NvBool w) {
-    (void)nvfp;
-    (void)w;
+    NVRMOpenRegistry::releaseUserClientFileVa(nvfp, w);
 }
 NV_STATUS NV_API_CALL nv_indicate_idle(nv_state_t *nv) {
     (void)nv;
@@ -1451,7 +1609,22 @@ NV_STATUS NV_API_CALL nv_pci_read_gpu_pdi_from_dvsec(nv_state_t *nv, NvU64 *pdi)
     (void)pdi;
     return NV_ERR_NOT_SUPPORTED;
 }
-NvBool NV_API_CALL nv_is_chassis_notebook(void) { return NVRMOpenRegistry::isNotebookChassis() ? NV_TRUE : NV_FALSE; }
+NvBool NV_API_CALL nv_is_chassis_notebook(void) {
+    bool acPlugged = true;
+    bool batteryPresent = false;
+    NVRMOpenRegistry::queryPowerSource(&acPlugged, &batteryPresent);
+    if (batteryPresent) {
+        return NV_TRUE;
+    }
+    static volatile int32_t sTgpNotebook = -1;
+    int32_t cached = __atomic_load_n(&sTgpNotebook, __ATOMIC_ACQUIRE);
+    if (cached < 0) {
+        int val = 0;
+        cached = (PE_parse_boot_argn("nvrmtgp", &val, sizeof(val)) && val != 0) ? 1 : 0;
+        __atomic_store_n(&sTgpNotebook, cached, __ATOMIC_RELEASE);
+    }
+    return cached ? NV_TRUE : NV_FALSE;
+}
 void NV_API_CALL nv_allow_runtime_suspend(nv_state_t *nv) { (void)nv; }
 void NV_API_CALL nv_disallow_runtime_suspend(nv_state_t *nv) { (void)nv; }
 NV_STATUS NV_API_CALL nv_get_num_phys_pages(void *p, NvU32 *n) {

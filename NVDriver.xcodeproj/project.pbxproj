@@ -101,12 +101,11 @@
 				include/NVRMOpen/NVRMOpenKPI.h,
 				include/NVRMOpen/NVRMOpenService.hpp,
 				Info.plist,
-				patches/0001-rm-timer-clear-pOSTmrCBdata-after-destroying-OS-time.patch,
-				patches/0002-rm-fifo-free-RPC-allocation-on-kchangrpapiConstruct_.patch,
-				patches/0003-rm-disp-avoid-lockless-NotifShare-iteration-in-kdisp.patch,
-				patches/0004-nvkms-restore-RG-semaphore-vblank-interrupts-on-unch.patch,
-				patches/0005-nvkms-recompute-EVO-pushbuffer-free-space-immediatel.patch,
-				patches/0006-nvkms-keep-the-eDP-panel-powered-across-the-first-mo.patch,
+				"patches/0001-rm-timer-clear-pOSTmrCBdata-after-destroying-OS-time.patch",
+				"patches/0002-rm-fifo-free-RPC-allocation-on-kchangrpapiConstruct_.patch",
+				"patches/0003-rm-disp-avoid-lockless-NotifShare-iteration-in-kdisp.patch",
+				"patches/0004-nvkms-restore-RG-semaphore-vblank-interrupts-on-unch.patch",
+				"patches/0005-nvkms-recompute-EVO-pushbuffer-free-space-immediatel.patch",
 				patches/README.md,
 				src/nvrm_tgp_bridge.c,
 			);
@@ -123,8 +122,6 @@
 				include/NVGeForce/NVEventMachine.hpp,
 				include/NVGeForce/NVKernelDarwinABI.h,
 				include/NVGeForce/NVSharedUserClient.hpp,
-				include/NVGeForce/NVVideoAV1.hpp,
-				include/NVGeForce/NVVideoAV1Decode.hpp,
 				Info.plist,
 			);
 			target = CCF435E130C6459900B7FB76 /* NVGeForce */;
@@ -132,13 +129,13 @@
 		9B89C71530CE065700249415 /* PBXFileSystemSynchronizedBuildFileExceptionSet */ = {
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
-				patches/0001-nak-fix-inverted-pred-WAW-latency-fallback-and-SM120.patch,
-				patches/0002-nak-fix-postpass-pred-hazards-QMD-clamp-and-SM70-dst.patch,
-				patches/0003-nak-use-weak-global-memory-order-and-elide-shared-on.patch,
-				patches/0004-nak-tune-prepass-latency-estimate-and-add-dual-compi.patch,
-				patches/0005-nak-fold-no-op-zext-PRMT-and-hoist-immediate-copies.patch,
-				patches/0006-nak-skip-unused-LOOP_CONT-sync-and-pin-uniform-64-bi.patch,
-				patches/0007-nak-add-NIR-math-scratch-array-and-compute-lowering-.patch,
+				"patches/0001-nak-fix-inverted-pred-WAW-latency-fallback-and-SM120.patch",
+				"patches/0002-nak-fix-postpass-pred-hazards-QMD-clamp-and-SM70-dst.patch",
+				"patches/0003-nak-use-weak-global-memory-order-and-elide-shared-on.patch",
+				"patches/0004-nak-tune-prepass-latency-estimate-and-add-dual-compi.patch",
+				"patches/0005-nak-fold-no-op-zext-PRMT-and-hoist-immediate-copies.patch",
+				"patches/0006-nak-skip-unused-LOOP_CONT-sync-and-pin-uniform-64-bi.patch",
+				"patches/0007-nak-add-NIR-math-scratch-array-and-compute-lowering-.patch",
 				patches/README.md,
 				src/air_nir_bridge.hpp,
 				src/air_to_nir_internal.hpp,
@@ -506,7 +503,6 @@
 			inputFileListPaths = (
 			);
 			inputPaths = (
-				"$(ARCHIVE_INPUT)",
 			);
 			name = Archive;
 			outputFileListPaths = (
@@ -515,7 +511,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/bash;
-			shellScript = "set -euo pipefail\ncd \"${TARGET_BUILD_DIR}\"\n\narchive=\"${TARGET_NAME}-${MODULE_VERSION}-$(echo $CONFIGURATION | tr /a-z/ /A-Z/).zip\"\nout_dir=\"${PROJECT_DIR}/build/${CONFIGURATION}\"\nmkdir -p \"${out_dir}\"\nrm -f \"${out_dir}/${archive}\"\ndsym_dir=\"${DWARF_DSYM_FOLDER_PATH:-$TARGET_BUILD_DIR}\"\nif [ \"$CONFIGURATION\" == \"Release\" ]; then\n  test -s \"$dsym_dir/$DWARF_DSYM_FILE_NAME/Contents/Resources/DWARF/$EXECUTABLE_NAME\"\n  strip -x \"${EXECUTABLE_PATH}\"\nfi\nif [ -n \"${SIGNING_IDENTITY:-}\" ]; then\n  /usr/bin/codesign -f -s \"${SIGNING_IDENTITY}\" --timestamp=none \"${FULL_PRODUCT_NAME}\"\n  /usr/bin/codesign --verify --deep --strict --verbose=1 \"${FULL_PRODUCT_NAME}\"\nfi\nzip -qry \"${out_dir}/${archive}\" \"$FULL_PRODUCT_NAME\"\nif [ \"$CONFIGURATION\" == \"Release\" ]; then\n  cd \"$dsym_dir\"\n  zip -qry \"${out_dir}/${archive}\" \"$DWARF_DSYM_FILE_NAME\"\nfi\n";
+			shellScript = "set -euo pipefail\ncd \"${TARGET_BUILD_DIR}\"\n\ndist=(\"$FULL_PRODUCT_NAME\")\nif [ -d \"$DWARF_DSYM_FILE_NAME\" ]; then dist+=(\"$DWARF_DSYM_FILE_NAME\"); fi\n\narchive=\"${TARGET_NAME}-${MODULE_VERSION}-$(echo $CONFIGURATION | tr /a-z/ /A-Z/).zip\"\nout_dir=\"${PROJECT_DIR}/build/${CONFIGURATION}\"\nmkdir -p \"${out_dir}\"\nrm -f \"${out_dir}/${archive}\"\nif [ \"$CONFIGURATION\" == \"Release\" ]; then\n  strip -x \"${EXECUTABLE_PATH}\"\nfi\nif [ -n \"${SIGNING_IDENTITY:-}\" ]; then\n  /usr/bin/codesign -f -s \"${SIGNING_IDENTITY}\" --timestamp=none \"${FULL_PRODUCT_NAME}\"\n  /usr/bin/codesign --verify --deep --strict --verbose=1 \"${FULL_PRODUCT_NAME}\"\nfi\nzip -qry -FS \"${out_dir}/${archive}\" \"${dist[@]}\"\n";
 		};
 		CC6641DD30C67DF00031E87D /* Build Mesa NAK */ = {
 			isa = PBXShellScriptBuildPhase;
@@ -526,6 +522,13 @@
 				"$(MESA_ROOT)/src/nouveau/compiler/meson.build",
 				"$(MESA_ROOT)/src/compiler/nir/meson.build",
 				"$(PROJECT_DIR)/tools/build_mesa_nak.py",
+				"$(PROJECT_DIR)/src/userspace/nvair2nir/patches/0001-nak-fix-inverted-pred-WAW-latency-fallback-and-SM120.patch",
+				"$(PROJECT_DIR)/src/userspace/nvair2nir/patches/0002-nak-fix-postpass-pred-hazards-QMD-clamp-and-SM70-dst.patch",
+				"$(PROJECT_DIR)/src/userspace/nvair2nir/patches/0003-nak-use-weak-global-memory-order-and-elide-shared-on.patch",
+				"$(PROJECT_DIR)/src/userspace/nvair2nir/patches/0004-nak-tune-prepass-latency-estimate-and-add-dual-compi.patch",
+				"$(PROJECT_DIR)/src/userspace/nvair2nir/patches/0005-nak-fold-no-op-zext-PRMT-and-hoist-immediate-copies.patch",
+				"$(PROJECT_DIR)/src/userspace/nvair2nir/patches/0006-nak-skip-unused-LOOP_CONT-sync-and-pin-uniform-64-bi.patch",
+				"$(PROJECT_DIR)/src/userspace/nvair2nir/patches/0007-nak-add-NIR-math-scratch-array-and-compute-lowering-.patch",
 			);
 			name = "Build Mesa NAK";
 			outputPaths = (
@@ -548,14 +551,13 @@
 			files = (
 			);
 			inputPaths = (
-				"$(ARCHIVE_INPUT)",
 			);
 			name = Archive;
 			outputPaths = (
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/bash;
-			shellScript = "set -euo pipefail\ncd \"${TARGET_BUILD_DIR}\"\n\narchive=\"${TARGET_NAME}-${MODULE_VERSION}-$(echo $CONFIGURATION | tr /a-z/ /A-Z/).zip\"\nout_dir=\"${PROJECT_DIR}/build/${CONFIGURATION}\"\nmkdir -p \"${out_dir}\"\nrm -f \"${out_dir}/${archive}\"\ndsym_dir=\"${DWARF_DSYM_FOLDER_PATH:-$TARGET_BUILD_DIR}\"\nif [ \"$CONFIGURATION\" == \"Release\" ]; then\n  test -s \"$dsym_dir/$DWARF_DSYM_FILE_NAME/Contents/Resources/DWARF/$EXECUTABLE_NAME\"\n  strip -x \"${EXECUTABLE_PATH}\"\nfi\nif [ -n \"${SIGNING_IDENTITY:-}\" ]; then\n  /usr/bin/codesign -f -s \"${SIGNING_IDENTITY}\" --timestamp=none \"${FULL_PRODUCT_NAME}\"\n  /usr/bin/codesign --verify --strict --verbose=1 \"${FULL_PRODUCT_NAME}\"\nfi\nzip -qry \"${out_dir}/${archive}\" \"$FULL_PRODUCT_NAME\"\nif [ \"$CONFIGURATION\" == \"Release\" ]; then\n  cd \"$dsym_dir\"\n  zip -qry \"${out_dir}/${archive}\" \"$DWARF_DSYM_FILE_NAME\"\nfi\n";
+			shellScript = "set -euo pipefail\ncd \"${TARGET_BUILD_DIR}\"\n\ndist=(\"$FULL_PRODUCT_NAME\")\nif [ -d \"$DWARF_DSYM_FILE_NAME\" ]; then dist+=(\"$DWARF_DSYM_FILE_NAME\"); fi\n\narchive=\"${TARGET_NAME}-${MODULE_VERSION}-$(echo $CONFIGURATION | tr /a-z/ /A-Z/).zip\"\nout_dir=\"${PROJECT_DIR}/build/${CONFIGURATION}\"\nmkdir -p \"${out_dir}\"\nrm -f \"${out_dir}/${archive}\"\nif [ \"$CONFIGURATION\" == \"Release\" ]; then\n  strip -x \"${EXECUTABLE_PATH}\"\nfi\nif [ -n \"${SIGNING_IDENTITY:-}\" ]; then\n  /usr/bin/codesign -f -s \"${SIGNING_IDENTITY}\" --timestamp=none \"${FULL_PRODUCT_NAME}\"\n  /usr/bin/codesign --verify --strict --verbose=1 \"${FULL_PRODUCT_NAME}\"\nfi\nzip -qry -FS \"${out_dir}/${archive}\" \"${dist[@]}\"\n";
 		};
 		CC83081130C690A3002A95C0 /* Embed NVAir2Nak */ = {
 			isa = PBXShellScriptBuildPhase;
@@ -581,14 +583,13 @@
 			files = (
 			);
 			inputPaths = (
-				"$(ARCHIVE_INPUT)",
 			);
 			name = Archive;
 			outputPaths = (
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/bash;
-			shellScript = "set -euo pipefail\ncd \"${TARGET_BUILD_DIR}\"\n\narchive=\"${TARGET_NAME}-${MODULE_VERSION}-$(echo $CONFIGURATION | tr /a-z/ /A-Z/).zip\"\nout_dir=\"${PROJECT_DIR}/build/${CONFIGURATION}\"\nmkdir -p \"${out_dir}\"\nrm -f \"${out_dir}/${archive}\"\nEMBEDDED_DYLIB=\"${FULL_PRODUCT_NAME}/Contents/Frameworks/libnvair2nak.dylib\"\ndsym_dir=\"${DWARF_DSYM_FOLDER_PATH:-$TARGET_BUILD_DIR}\"\nif [ \"$CONFIGURATION\" == \"Release\" ]; then\n  test -s \"$dsym_dir/$DWARF_DSYM_FILE_NAME/Contents/Resources/DWARF/$EXECUTABLE_NAME\"\n  strip -x \"${EXECUTABLE_PATH}\"\n  if [ -f \"${EMBEDDED_DYLIB}\" ]; then strip -x \"${EMBEDDED_DYLIB}\"; fi\nfi\nif [ -n \"${SIGNING_IDENTITY:-}\" ]; then\n  if [ -f \"${EMBEDDED_DYLIB}\" ]; then\n    /usr/bin/codesign -f -s \"${SIGNING_IDENTITY}\" --timestamp=none \"${EMBEDDED_DYLIB}\"\n  fi\n  /usr/bin/codesign -f -s \"${SIGNING_IDENTITY}\" --timestamp=none \"${FULL_PRODUCT_NAME}\"\n  /usr/bin/codesign --verify --deep --strict --verbose=1 \"${FULL_PRODUCT_NAME}\"\nfi\nzip -qry \"${out_dir}/${archive}\" \"$FULL_PRODUCT_NAME\"\nif [ \"$CONFIGURATION\" == \"Release\" ]; then\n  cd \"$dsym_dir\"\n  zip -qry \"${out_dir}/${archive}\" \"$DWARF_DSYM_FILE_NAME\"\nfi\n";
+			shellScript = "set -euo pipefail\ncd \"${TARGET_BUILD_DIR}\"\n\ndist=(\"$FULL_PRODUCT_NAME\")\nif [ -d \"$DWARF_DSYM_FILE_NAME\" ]; then dist+=(\"$DWARF_DSYM_FILE_NAME\"); fi\n\narchive=\"${TARGET_NAME}-${MODULE_VERSION}-$(echo $CONFIGURATION | tr /a-z/ /A-Z/).zip\"\nout_dir=\"${PROJECT_DIR}/build/${CONFIGURATION}\"\nmkdir -p \"${out_dir}\"\nrm -f \"${out_dir}/${archive}\"\nEMBEDDED_DYLIB=\"${FULL_PRODUCT_NAME}/Contents/Frameworks/libnvair2nak.dylib\"\nif [ \"$CONFIGURATION\" == \"Release\" ]; then\n  strip -x \"${EXECUTABLE_PATH}\"\n  if [ -f \"${EMBEDDED_DYLIB}\" ]; then strip -x \"${EMBEDDED_DYLIB}\"; fi\nfi\nif [ -n \"${SIGNING_IDENTITY:-}\" ]; then\n  if [ -f \"${EMBEDDED_DYLIB}\" ]; then\n    /usr/bin/codesign -f -s \"${SIGNING_IDENTITY}\" --timestamp=none \"${EMBEDDED_DYLIB}\"\n  fi\n  /usr/bin/codesign -f -s \"${SIGNING_IDENTITY}\" --timestamp=none \"${FULL_PRODUCT_NAME}\"\n  /usr/bin/codesign --verify --deep --strict --verbose=1 \"${FULL_PRODUCT_NAME}\"\nfi\nzip -qry -FS \"${out_dir}/${archive}\" \"${dist[@]}\"\n";
 		};
 		CCF435D630C6459900B7FB76 /* Build OGKM Core */ = {
 			isa = PBXShellScriptBuildPhase;
@@ -597,6 +598,13 @@
 			);
 			inputPaths = (
 				"$(PROJECT_DIR)/tools/build_ogkm_core.py",
+				"$(PROJECT_DIR)/src/kernel-darwin/nvrm-os/src/nvrm_tgp_bridge.c",
+				"$(PROJECT_DIR)/src/kernel-darwin/nvrm-os/patches/0001-rm-timer-clear-pOSTmrCBdata-after-destroying-OS-time.patch",
+				"$(PROJECT_DIR)/src/kernel-darwin/nvrm-os/patches/0002-rm-fifo-free-RPC-allocation-on-kchangrpapiConstruct_.patch",
+				"$(PROJECT_DIR)/src/kernel-darwin/nvrm-os/patches/0003-rm-disp-avoid-lockless-NotifShare-iteration-in-kdisp.patch",
+				"$(PROJECT_DIR)/src/kernel-darwin/nvrm-os/patches/0004-nvkms-restore-RG-semaphore-vblank-interrupts-on-unch.patch",
+				"$(PROJECT_DIR)/src/kernel-darwin/nvrm-os/patches/0005-nvkms-recompute-EVO-pushbuffer-free-space-immediatel.patch",
+				"$(PROJECT_DIR)/src/kernel-darwin/nvrm-os/patches/0006-nvkms-keep-the-eDP-panel-powered-across-the-first-mo.patch",
 				"$(OGKM_ROOT)/version.mk",
 				"$(OGKM_ROOT)/src/nvidia/srcs.mk",
 				"$(OGKM_ROOT)/src/nvidia-modeset/srcs.mk",
@@ -635,14 +643,13 @@
 			files = (
 			);
 			inputPaths = (
-				"$(ARCHIVE_INPUT)",
 			);
 			name = Archive;
 			outputPaths = (
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/bash;
-			shellScript = "set -euo pipefail\ncd \"${TARGET_BUILD_DIR}\"\n\narchive=\"${TARGET_NAME}-${MODULE_VERSION}-$(echo $CONFIGURATION | tr /a-z/ /A-Z/).zip\"\nout_dir=\"${PROJECT_DIR}/build/${CONFIGURATION}\"\nmkdir -p \"${out_dir}\"\nrm -f \"${out_dir}/${archive}\"\ndsym_dir=\"${DWARF_DSYM_FOLDER_PATH:-$TARGET_BUILD_DIR}\"\nif [ \"$CONFIGURATION\" == \"Release\" ]; then\n  test -s \"$dsym_dir/$DWARF_DSYM_FILE_NAME/Contents/Resources/DWARF/$EXECUTABLE_NAME\"\n  strip -x -T \"${EXECUTABLE_PATH}\" &>/dev/null || strip -x \"${EXECUTABLE_PATH}\"\nfi\nif [ -n \"${SIGNING_IDENTITY:-}\" ]; then\n  /usr/bin/codesign -f -s \"${SIGNING_IDENTITY}\" --timestamp=none \"${FULL_PRODUCT_NAME}\"\n  /usr/bin/codesign --verify --deep --strict --verbose=1 \"${FULL_PRODUCT_NAME}\"\nfi\nzip -qry \"${out_dir}/${archive}\" \"$FULL_PRODUCT_NAME\"\nif [ \"$CONFIGURATION\" == \"Release\" ]; then\n  cd \"$dsym_dir\"\n  zip -qry \"${out_dir}/${archive}\" \"$DWARF_DSYM_FILE_NAME\"\nfi\n";
+			shellScript = "set -euo pipefail\ncd \"${TARGET_BUILD_DIR}\"\n\ndist=(\"$FULL_PRODUCT_NAME\")\nif [ -d \"$DWARF_DSYM_FILE_NAME\" ]; then dist+=(\"$DWARF_DSYM_FILE_NAME\"); fi\n\narchive=\"${TARGET_NAME}-${MODULE_VERSION}-$(echo $CONFIGURATION | tr /a-z/ /A-Z/).zip\"\nout_dir=\"${PROJECT_DIR}/build/${CONFIGURATION}\"\nmkdir -p \"${out_dir}\"\nrm -f \"${out_dir}/${archive}\"\nif [ \"$CONFIGURATION\" == \"Release\" ]; then\n  strip -x -T \"${EXECUTABLE_PATH}\" &>/dev/null || strip -x \"${EXECUTABLE_PATH}\"\nfi\nif [ -n \"${SIGNING_IDENTITY:-}\" ]; then\n  /usr/bin/codesign -f -s \"${SIGNING_IDENTITY}\" --timestamp=none \"${FULL_PRODUCT_NAME}\"\n  /usr/bin/codesign --verify --deep --strict --verbose=1 \"${FULL_PRODUCT_NAME}\"\nfi\nzip -qry -FS \"${out_dir}/${archive}\" \"${dist[@]}\"\n";
 		};
 		CCF435E930C6459900B7FB76 /* Archive */ = {
 			isa = PBXShellScriptBuildPhase;
@@ -651,14 +658,13 @@
 			files = (
 			);
 			inputPaths = (
-				"$(ARCHIVE_INPUT)",
 			);
 			name = Archive;
 			outputPaths = (
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/bash;
-			shellScript = "set -euo pipefail\ncd \"${TARGET_BUILD_DIR}\"\n\narchive=\"${TARGET_NAME}-${MODULE_VERSION}-$(echo $CONFIGURATION | tr /a-z/ /A-Z/).zip\"\nout_dir=\"${PROJECT_DIR}/build/${CONFIGURATION}\"\nmkdir -p \"${out_dir}\"\nrm -f \"${out_dir}/${archive}\"\ndsym_dir=\"${DWARF_DSYM_FOLDER_PATH:-$TARGET_BUILD_DIR}\"\nif [ \"$CONFIGURATION\" == \"Release\" ]; then\n  test -s \"$dsym_dir/$DWARF_DSYM_FILE_NAME/Contents/Resources/DWARF/$EXECUTABLE_NAME\"\n  strip -x -T \"${EXECUTABLE_PATH}\" &>/dev/null || strip -x \"${EXECUTABLE_PATH}\"\nfi\nif [ -n \"${SIGNING_IDENTITY:-}\" ]; then\n  /usr/bin/codesign -f -s \"${SIGNING_IDENTITY}\" --timestamp=none \"${FULL_PRODUCT_NAME}\"\n  /usr/bin/codesign --verify --deep --strict --verbose=1 \"${FULL_PRODUCT_NAME}\"\nfi\nzip -qry \"${out_dir}/${archive}\" \"$FULL_PRODUCT_NAME\"\nif [ \"$CONFIGURATION\" == \"Release\" ]; then\n  cd \"$dsym_dir\"\n  zip -qry \"${out_dir}/${archive}\" \"$DWARF_DSYM_FILE_NAME\"\nfi\n";
+			shellScript = "set -euo pipefail\ncd \"${TARGET_BUILD_DIR}\"\n\ndist=(\"$FULL_PRODUCT_NAME\")\nif [ -d \"$DWARF_DSYM_FILE_NAME\" ]; then dist+=(\"$DWARF_DSYM_FILE_NAME\"); fi\n\narchive=\"${TARGET_NAME}-${MODULE_VERSION}-$(echo $CONFIGURATION | tr /a-z/ /A-Z/).zip\"\nout_dir=\"${PROJECT_DIR}/build/${CONFIGURATION}\"\nmkdir -p \"${out_dir}\"\nrm -f \"${out_dir}/${archive}\"\nif [ \"$CONFIGURATION\" == \"Release\" ]; then\n  strip -x -T \"${EXECUTABLE_PATH}\" &>/dev/null || strip -x \"${EXECUTABLE_PATH}\"\nfi\nif [ -n \"${SIGNING_IDENTITY:-}\" ]; then\n  /usr/bin/codesign -f -s \"${SIGNING_IDENTITY}\" --timestamp=none \"${FULL_PRODUCT_NAME}\"\n  /usr/bin/codesign --verify --deep --strict --verbose=1 \"${FULL_PRODUCT_NAME}\"\nfi\nzip -qry -FS \"${out_dir}/${archive}\" \"${dist[@]}\"\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 
@@ -1355,7 +1361,6 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
-				ARCHIVE_INPUT = "$(TARGET_BUILD_DIR)/$(EXECUTABLE_PATH)";
 				ARCHS = x86_64;
 				CLANG_CXX_LANGUAGE_STANDARD = "gnu++17";
 				CLANG_CXX_LIBRARY = "libc++";
@@ -1411,7 +1416,6 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
-				ARCHIVE_INPUT = "$(DWARF_DSYM_FOLDER_PATH)/$(DWARF_DSYM_FILE_NAME)/Contents/Resources/DWARF/$(EXECUTABLE_NAME)";
 				ARCHS = x86_64;
 				CLANG_CXX_LANGUAGE_STANDARD = "gnu++17";
 				CLANG_CXX_LIBRARY = "libc++";

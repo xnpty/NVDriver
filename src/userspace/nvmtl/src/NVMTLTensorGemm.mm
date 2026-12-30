@@ -112,18 +112,6 @@ static bool envGemmLogEnabled() {
     return cached != 0;
 }
 
-static id _Nullable nvmtlUnwrapProxy(__unsafe_unretained id _Nullable obj) {
-    static SEL sBaseSel = sel_registerName("baseObject");
-    for (int depth = 0; obj && depth < 8 && [obj respondsToSelector:sBaseSel]; ++depth) {
-        __unsafe_unretained id inner = reinterpret_cast<id (*)(__unsafe_unretained id, SEL)>(objc_msgSend)(obj, sBaseSel);
-        if (!inner || inner == obj) {
-            break;
-        }
-        obj = inner;
-    }
-    return obj;
-}
-
 static BOOL deviceSupportsMma(NVMTLDevice *dev) {
     if (!dev) {
         return NO;

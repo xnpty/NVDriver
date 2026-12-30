@@ -99,7 +99,7 @@ NVAirStatus parse_metallib_container(const uint8_t *data,
     // FunctionListSize measures the entry table following the leading 4-byte entry count.
     const size_t fn_end = (fn_list_sz <= size - pos) ? (pos + static_cast<size_t>(fn_list_sz)) : size;
 
-    out_slices.reserve(expected_count < 4096u ? expected_count : 64u);
+    out_slices.reserve(expected_count < 65536u ? expected_count : 65536u);
 
     while (pos + 4 <= fn_end && out_slices.size() < expected_count) {
         const uint32_t group_sz = read_u32(data + pos);
@@ -183,7 +183,7 @@ NVAirStatus parse_metallib_container(const uint8_t *data,
         slice.entry.bitcode_size = bc_len;
         slice.bitcode_ptr = data + slice.entry.bitcode_offset;
         slice.bitcode_size = static_cast<size_t>(bc_len);
-        if (!has_hash && compute_hashes) {
+        if (compute_hashes && !has_hash) {
             nvair_sha256(slice.bitcode_ptr, slice.bitcode_size, slice.entry.sha256);
         }
         out_slices.push_back(slice);

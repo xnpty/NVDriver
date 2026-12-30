@@ -148,11 +148,10 @@ class NVAv1AvdSession final : public NVVideoSession {
         }
     }
 
-    // Destination surface mapping cache.
+    // Destination surface mapping cache (RM owns IODMACommand + prepared IOMemoryDescriptor via nvrm_kpi_import_dma_memory).
     struct SurfMap {
         OSObject *surf; // IOSurface, or the packed 10-bit staging buffer
         IOMemoryDescriptor *md;
-        IODMACommand *dma;
         NVRMMemoryHandle *mem;
         uint64_t va, bytes, use;
     };
@@ -171,17 +170,17 @@ class NVAv1AvdSession final : public NVVideoSession {
     IOSurface *unfinished[kUnfinishedWrites] {};
 
 public:
-    bool waitPend() {
+    bool waitPend(bool holdingGpuUse = false) {
         if (!pendValid)
             return true;
-        if (!waitCopy(pendCe)) {
+        if (!waitStamp(copy, pendCe, holdingGpuUse)) {
             failed = true;
             return false;
         }
         pendValid = false;
         return true;
     }
-    bool waitCopy(uint32_t stamp) { return waitStamp(copy, stamp); }
+    bool waitCopy(uint32_t stamp) { return waitStamp(copy, stamp, false); }
 
     // Ends the write of a surface. A copy that did not finish may still be writing: the surface then stays locked until
     // the channels have stopped, and the session is replaced on the next frame.
@@ -202,14 +201,15 @@ public:
 
     // Channels answer NotReady while the system goes to sleep. Quiescing let the submitted work finish, so the stamp
     // is there after wake: losing the session instead would stop playback until the next key frame.
-    bool waitStamp(NVChannel *channel, uint32_t stamp) {
+    // Never call waitForWake() while holding NVAccelerator::GpuUse (handlePreSuspend waits for _gpuUsers == 1).
+    bool waitStamp(NVChannel *channel, uint32_t stamp, bool holdingGpuUse = false) {
         if (!channel)
             return false;
         for (uint32_t tries = 0; tries < 50U; ++tries) {
             const IOReturn rc = channel->waitForStampValue(stamp);
             if (rc != kIOReturnNotReady)
                 return rc == kIOReturnSuccess;
-            if (!accel->waitForWake())
+            if (holdingGpuUse || !accel->waitForWake())
                 return false;
             IOSleep(10); // channels reopen one by one after the flag clears
         }
@@ -224,12 +224,6 @@ private:
             nvrm_kpi_unmap_gpu_va(rm, vas, m.mem, m.va);
         if (m.mem && rm)
             nvrm_kpi_free_memory(rm, m.mem);
-        if (m.dma) {
-            m.dma->clearMemoryDescriptor(true);
-            m.dma->release();
-        }
-        if (m.md)
-            m.md->complete(kIODirectionInOut);
         if (m.surf)
             m.surf->release();
         m = SurfMap {};
@@ -254,7 +248,7 @@ private:
         for (auto &m : surfMaps) {
             if (m.surf == surf) {
                 total -= m.bytes;
-                if (!waitPend())
+                if (!waitPend(true))
                     return nullptr;
                 dropSurf(m);
             }
@@ -274,18 +268,23 @@ private:
                 slot = freeSlot;
                 break;
             }
-            if (!lru || !waitPend())
+            if (!lru || !waitPend(true))
                 return nullptr;
             total -= lru->bytes;
             dropSurf(*lru);
         }
 
-        if (md->prepare(kIODirectionInOut) != kIOReturnSuccess)
+        // Retain and prepare md for ownership transfer into nvrm_kpi_import_dma_memory.
+        md->retain();
+        if (md->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+            md->release();
             return nullptr;
+        }
         IODMACommand *dmaCmd = accel->createIODMACommand();
         if (!dmaCmd || dmaCmd->setMemoryDescriptor(md, true) != kIOReturnSuccess) {
             OSSafeReleaseNULL(dmaCmd);
             md->complete(kIODirectionInOut);
+            md->release();
             return nullptr;
         }
         auto *pages = static_cast<uint64_t *>(IOMalloc(sizeof(uint64_t) * pageCount));
@@ -293,6 +292,7 @@ private:
             dmaCmd->clearMemoryDescriptor(true);
             dmaCmd->release();
             md->complete(kIODirectionInOut);
+            md->release();
             return nullptr;
         }
         uint64_t dmaOff = 0;
@@ -335,33 +335,39 @@ private:
         NVRMMemoryHandle *mem = nullptr;
         uint64_t va = 0;
         if (segOk) {
-            if (nvrm_kpi_import_phys_memory_owned(
-                    rm, pages, pageCount, NVRM_MEM_FLAG_SYSMEM | NVRM_MEM_FLAG_CACHED | NVRM_MEM_FLAG_GPU_CACHED, &mem) !=
+            if (nvrm_kpi_import_dma_memory(
+                    rm, dmaCmd, pages, pageCount, NVRM_MEM_FLAG_SYSMEM | NVRM_MEM_FLAG_CACHED | NVRM_MEM_FLAG_GPU_CACHED, &mem) !=
                     kIOReturnSuccess)
                 mem = nullptr;
-        } else {
-            IOFree(pages, sizeof(uint64_t) * pageCount);
         }
-        if (mem && (nvrm_kpi_map_gpu_va(rm, vas, mem, 0, 0, bytes, 0, &va) != kIOReturnSuccess || !va)) {
-            va = 0;
-        }
-        if (!mem || !va) {
-            if (mem)
-                nvrm_kpi_free_memory(rm, mem);
+        IOFree(pages, sizeof(uint64_t) * pageCount);
+        if (!mem) {
             dmaCmd->clearMemoryDescriptor(true);
             dmaCmd->release();
             md->complete(kIODirectionInOut);
+            md->release();
+            return nullptr;
+        }
+        if (nvrm_kpi_map_gpu_va(rm, vas, mem, 0, 0, bytes, 0, &va) != kIOReturnSuccess || !va) {
+            nvrm_kpi_free_memory(rm, mem);
             return nullptr;
         }
         surf->retain();
-        *slot = SurfMap {surf, md, dmaCmd, mem, va, bytes, ++surfUse};
+        *slot = SurfMap {surf, md, mem, va, bytes, ++surfUse};
         return slot;
     }
 
 public:
     NVAv1AvdSession() { tracker.reset(); }
 
-    bool open(NVAccelerator *owner) { return init(owner, NVRM_ENGINE_NVDEC, kNVVideoCodecAV1); }
+    bool open(NVAccelerator *owner) {
+        if (!owner || !owner->waitForWake())
+            return false;
+        NVAccelerator::GpuUse use(owner);
+        if (!use)
+            return false;
+        return init(owner, NVRM_ENGINE_NVDEC, kNVVideoCodecAV1);
+    }
     // NVVideoSession calls retireJobs only after both channels have stopped,
     // including deferred disposal after a timeout.
     void retireJobs() override {
@@ -380,7 +386,10 @@ public:
     bool commitShowExisting(task_t clientTask, uint64_t bitstreamVA, uint32_t bitstreamLen) {
         if (!dpb.address() || !bitstreamVA || !bitstreamLen || bitstreamLen > kNVAV1MaxStream)
             return true;
-        if (isStale())
+        if (!accel || isStale() || !accel->waitForWake())
+            return false;
+        NVAccelerator::GpuUse use(accel);
+        if (!use || isStale())
             return false;
 
         const uint32_t padded = ((bitstreamLen + 255U) & ~255U) + 64U;
@@ -434,6 +443,9 @@ public:
             return false;
         if (isStale() || !accel->waitForWake())
             return false;
+        NVAccelerator::GpuUse use(accel);
+        if (!use || isStale())
+            return false;
 
         const uint32_t padded = ((bitstreamLen + 255U) & ~255U) + 64U;
         const uint32_t allocSz = (static_cast<uint32_t>(sizeof(NVVideoAv1Upload)) + padded + 4095U) & ~4095U;
@@ -477,7 +489,7 @@ public:
 
         if (!dpb.address() || wantW != sessionW || wantH != sessionH || wantDepth != sessionDepth ||
             wantGrain != sessionGrain) {
-            if (!waitPend())
+            if (!waitPend(true))
                 return false;
             if (dpb.address()) {
                 dpb.reset();
@@ -486,12 +498,8 @@ public:
             dropAllSurfs();
             // Streams without film grain need no display slot; those that do not fit with two get one.
             if (!layout.derive(wantW, wantH, wantDepth, wantGrain ? kNVAV1MaxDisplaySlots : 0U) &&
-                !(wantGrain && layout.derive(wantW, wantH, wantDepth, 1U))) {
-                IOLog("AppleAVD: layout.derive failed %ux%u depth=%u grain=%u\n",
-                      static_cast<unsigned>(wantW), static_cast<unsigned>(wantH),
-                      static_cast<unsigned>(wantDepth), static_cast<unsigned>(wantGrain));
+                !(wantGrain && layout.derive(wantW, wantH, wantDepth, 1U)))
                 return false;
-            }
             sessionW = wantW;
             sessionH = wantH;
             sessionDepth = wantDepth;
@@ -512,10 +520,6 @@ public:
             sessionW, sessionH, sessionDepth, static_cast<uint8_t>(layout.displaySlots)};
         uint32_t tileBytes = 0;
         if (!nextTracker.admit(pic, stream, bitstreamLen, tracker, admitSession, frame, plan, tileBytes)) {
-            IOLog("AppleAVD: AV1 admit failed %ux%u depth=%u displaySlots=%u len=%u\n",
-                  static_cast<unsigned>(sessionW), static_cast<unsigned>(sessionH),
-                  static_cast<unsigned>(sessionDepth), static_cast<unsigned>(layout.displaySlots),
-                  bitstreamLen);
             return false;
         }
 
@@ -557,7 +561,7 @@ public:
             stOff[1] = stPitch[0] * copyH;
             const uint64_t need = (stOff[1] + stPitch[1] * ((copyH + 1U) >> 1) + 4095ULL) & ~4095ULL;
             if (!stage || stage->getLength() < need) {
-                if (!waitPend())
+                if (!waitPend(true))
                     return false;
                 for (auto &m : surfMaps)
                     if (stage && m.surf == stage)
@@ -579,7 +583,7 @@ public:
             const uint32_t elemBytes = layout.bps << i;
             const uint32_t pCopyW = (copyW + i) >> i;
             const uint32_t pCopyH = (copyH + i) >> i;
-            // 'p420'/'pf20': 3 samples per 32-bit word; a chroma element (Cb,Cr pair) block of 3 takes 8 bytes.
+            // 'p420': 3 samples per 32-bit word; a chroma element (Cb,Cr pair) block of 3 takes 8 bytes.
             const uint32_t pkWords = i ? 2U * ((pCopyW + 2U) / 3U) : (pCopyW + 2U) / 3U;
             const uint64_t needPitch = packed ? static_cast<uint64_t>(pkWords) * 4U
                                               : static_cast<uint64_t>(pCopyW) * elemBytes;
@@ -622,8 +626,8 @@ public:
         const uint64_t mapBytes = (copyEnd + 4095ULL) & ~4095ULL;
         const uint32_t pageCount = static_cast<uint32_t>(mapBytes >> 12);
         if (!pageCount || copyEnd > copyLen || pageCount > (64U * 1024U)) {
-            IOLog("AppleAVD: dst bounds fail copyEnd=%llu copyLen=%llu pages=%u\n",
-                  static_cast<unsigned long long>(copyEnd), static_cast<unsigned long long>(copyLen), pageCount);
+            IOLog("AppleAVD: dst bounds fail copyEnd=%llu mdLen=%llu pages=%u\n",
+                  static_cast<unsigned long long>(copyEnd), static_cast<unsigned long long>(mdLen), pageCount);
             return false;
         }
 
@@ -650,7 +654,7 @@ public:
             // NVDEC writes plan.slot (and a display slot when film grain applies): if the in-flight copy
             // reads either, let it finish first.
             if (pendValid && (pendSlot == plan.slot || (plan.applyGrain && pendSlot == plan.outputSlot))) {
-                if (!waitPend())
+                if (!waitPend(true))
                     return false;
             }
 
@@ -681,7 +685,7 @@ public:
             return true;
         };
         // A map or CE submission failure does not cancel an already submitted decode.
-        if (!plan.showExisting && !waitStamp(engine, nvdecStamp)) {
+        if (!plan.showExisting && !waitStamp(engine, nvdecStamp, true)) {
             failed = true;
             return false;
         }
@@ -714,7 +718,7 @@ public:
         } else {
             uint8_t *dst = nullptr;
             const uint8_t *src = nullptr;
-            const bool copied = waitPend();
+            const bool copied = waitPend(true);
             bool written = copied;
             if (written && packed) {
                 dst = kernelView(dstSurf, surfMd);

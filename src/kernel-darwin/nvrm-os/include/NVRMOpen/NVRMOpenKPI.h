@@ -425,6 +425,10 @@ NVRM_EXPORT void nvrm_kpi_channel_free(NVRMOpenAdapter *adapter, NVRMChannelHand
 NVRM_EXPORT IOReturn nvrm_kpi_channel_interlock(NVRMChannelHandle *channel, uint64_t *outGpuVa);
 
 NVRM_EXPORT void nvrm_kpi_channel_kick_doorbell(NVRMOpenAdapter *adapter, NVRMChannelHandle *channel, uint32_t gpPut);
+NVRM_EXPORT void nvrm_kpi_channel_kick_doorbell_ex(NVRMOpenAdapter *adapter,
+                                                   NVRMChannelHandle *channel,
+                                                   uint32_t gpPut,
+                                                   bool flushBar1);
 
 // Offline means synchronous preemption succeeded but the replacement is unavailable.
 // Any other failure leaves the previous channel's access unresolved.
@@ -453,10 +457,6 @@ NVRM_EXPORT IOReturn nvrm_kpi_read_ptimer(NVRMOpenAdapter *adapter, uint64_t *ou
 #define NVRM_TELEMETRY_VALID_POWER (1U << 3)
 #define NVRM_TELEMETRY_VALID_UTIL (1U << 4)
 #define NVRM_TELEMETRY_VALID_VRAM (1U << 5)
-#define NVRM_TELEMETRY_VALID_THROTTLE (1U << 6)
-#ifdef DEBUG
-#define NVRM_TELEMETRY_NOTEBOOK_DIAGNOSTICS (1U << 7)
-#endif
 
 typedef struct NVRMGpuTelemetry {
     uint32_t validMask;
@@ -465,21 +465,16 @@ typedef struct NVRMGpuTelemetry {
     uint32_t dramClkKHz;
     int32_t gpuTempMilliC;
     uint32_t avgPowerMilliW;
-    uint32_t instPowerMilliW;
-    uint32_t policyTgpMilliW;
-    uint32_t enforcedLimitMilliW;
-    uint32_t requestedLimitMilliW;
+    uint32_t powerLimitMilliW;
     uint32_t gpuUtilPct;
     uint32_t memUtilPct;
     uint64_t totalVramBytes;
     uint64_t freeVramBytes;
     uint32_t nvdecUtilPct;
     uint32_t nvencUtilPct;
-    uint32_t throttleReasons;
-    uint32_t reserved;
 } NVRMGpuTelemetry;
 
-NVRM_EXPORT bool nvrm_kpi_get_power_source(NVRMOpenAdapter *adapter, bool *outAcPlugged, bool *outBatteryPresent);
+NVRM_EXPORT void nvrm_kpi_get_power_source(NVRMOpenAdapter *adapter, bool *outAcPlugged, bool *outBatteryPresent);
 
 NVRM_EXPORT IOReturn nvrm_kpi_get_telemetry(NVRMOpenAdapter *adapter, NVRMGpuTelemetry *outTelemetry);
 

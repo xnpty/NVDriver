@@ -182,7 +182,8 @@ void NVDisplayPanelController::disable() {
 bool NVDisplayPanelController::probe(bool internal,
                                      NvKmsKapiDisplay display,
                                      NvKmsConnectorSignalFormat signal,
-                                     uint32_t &percent) {
+                                     uint32_t &percent,
+                                     bool preserveOnFailure) {
     // Reserve the backend until applyPanel publishes the matching sink under the gate.
     NVScopedLock guard(_gate);
     if (!internal && !_internalPanel) {
@@ -196,8 +197,12 @@ bool NVDisplayPanelController::probe(bool internal,
         return false;
     }
     NVNvkmsDeviceRef dev(_adapter);
-    return dev.get() && NVRMOpenRegistry::nvkmsProbeBacklight(
-                            _adapter, display, _headIndex, signal == NVKMS_CONNECTOR_SIGNAL_FORMAT_DP, &percent);
+    return dev.get() && NVRMOpenRegistry::nvkmsProbeBacklight(_adapter,
+                                                              display,
+                                                              _headIndex,
+                                                              signal == NVKMS_CONNECTOR_SIGNAL_FORMAT_DP,
+                                                              &percent,
+                                                              preserveOnFailure);
 }
 
 bool NVDisplayPanelController::applyPanel(

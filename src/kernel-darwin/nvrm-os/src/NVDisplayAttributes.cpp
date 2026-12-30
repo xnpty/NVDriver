@@ -5,8 +5,7 @@
 // Copyright © 2026 lzhoang2801. All rights reserved.
 //
 
-#include <IOKit/IOPlatformExpert.h>
-#include <pexpert/pexpert.h>
+#include <IOKit/IOLib.h>
 #include <IOKit/graphics/IOGraphicsInterfaceTypes.h>
 #include <IOKit/graphics/IODisplay.h>
 #include <IOKit/ndrvsupport/IOMacOSVideo.h>
@@ -144,12 +143,13 @@ NVDisplayOutput::Choice NVDisplayOutput::choose(NvKmsKapiDevice *dev,
 
 IOReturn NVDADisplayFramebuffer::changePower(bool off) {
     if (!off) {
-        const auto rc = replayHead();
-        // A rejected preserved scanout can be retried with fresh storage.
-        return rc == kIOReturnIOError ? replayHead() : rc;
+        return replayHead();
     }
     auto refresh = _topology.serializeRefresh();
-    return transition(refresh, [&](NVHeadTeardownHandles &td) { return _head.applyDpms(sink(), true, td); });
+    return transition([&](NVHeadTeardownHandles &td) {
+        refresh.unlock();
+        return _head.applyDpms(sink(), true, td);
+    });
 }
 
 IOReturn NVDADisplayFramebuffer::setSystemPowerState(unsigned long state) {
@@ -161,12 +161,7 @@ IOReturn NVDADisplayFramebuffer::setSystemPowerState(unsigned long state) {
         NVScopedLock guard(_fbLock);
         previous = _powerState;
         if (previous == state) {
-            NVScopedLock flip(_adapter->displayFlipLock);
-            if (state != On || !_adapter->heads[_headIndex].replayFailed)
-                return kIOReturnSuccess;
-            flip.unlock();
-            guard.unlock();
-            return changePower(false);
+            return kIOReturnSuccess;
         }
     }
 
@@ -190,6 +185,18 @@ IOReturn NVDADisplayFramebuffer::setSystemPowerState(unsigned long state) {
     IOReturn rc = kIOReturnSuccess;
     if (state == On || previous == On) {
         rc = changePower(state != On);
+        if (state == On && rc == kIOReturnNotReady) {
+            for (unsigned attempt = 1; attempt <= 2 && rc == kIOReturnNotReady; ++attempt) {
+                {
+                    NVScopedLock guard(_fbLock);
+                    if (_stopping) {
+                        break;
+                    }
+                }
+                IOSleep(250);
+                rc = changePower(false);
+            }
+        }
     }
     // DidPowerOn opens the display pipe for transactions. DarkWake only restores paging.
     if (poweringOff) {
@@ -215,9 +222,9 @@ IOReturn NVDADisplayFramebuffer::getAttribute(IOSelect attribute, uintptr_t *val
     case kIOVRAMSaveAttribute:
     case kIOFBDisplayState: {
         NVScopedLock fbGuard(_fbLock);
-        const bool active = _head.hasActiveScanout(_topology.displayHandle(), attribute == kIOVRAMSaveAttribute);
+        const bool active = _head.hasActiveScanout(_topology.displayHandle());
         *value = attribute == kIOVRAMSaveAttribute
-                     ? active && (!_bindingHandback || boundToAperture(_bindingHandback))
+                     ? active
                      : (active && !_head.dpmsOff() ? kIOFBDisplayState_AlreadyActive : 0U);
         return kIOReturnSuccess;
     }
@@ -227,7 +234,7 @@ IOReturn NVDADisplayFramebuffer::getAttribute(IOSelect attribute, uintptr_t *val
     }
     case kIOWindowServerActiveAttribute: {
         NVScopedLock fbGuard(_fbLock);
-        *value = _head.wsaaState();
+        *value = _wsaaState;
         return kIOReturnSuccess;
     }
     case kIOPowerStateAttribute:
@@ -241,263 +248,26 @@ IOReturn NVDADisplayFramebuffer::getAttribute(IOSelect attribute, uintptr_t *val
     }
 }
 
-// PE retains a bare KVA even if the last framebuffer stops without a successor.
-static IOBufferMemoryDescriptor *gWiredConsole;
-
-void NVDADisplayFramebuffer::protectConsoleAtStop() {
-    // IOFramebuffer::stop has already offered the console to the remaining framebuffers.
-    auto *system = getGraphicsSystemWorkLoop();
-    auto *platform = IOService::getPlatform();
-    PE_Video video {};
-    NVScopedLock access(NVRMOpenRegistry::getConsoleAccessLock());
-    if (!system ||
-        !platform ||
-        platform->getConsoleInfo(&video) != kIOReturnSuccess ||
-        !video.v_baseAddr ||
-        !video.v_rowBytes ||
-        !video.v_height)
-        return;
-    const auto &boot = _adapter->bootConsole;
-    auto *held = _adapter->platformConsoleMap;
-    uint64_t length = 0;
-    if (fVramMap && fVramMap->getVirtualAddress() == video.v_baseAddr)
-        length = fVramMap->getLength();
-    else if (held && held->getVirtualAddress() == video.v_baseAddr)
-        length = held->getLength();
-    else if (_head.ownsBootConsole() &&
-             boot.kind == BootConsole::Kind::EfiBar1Base &&
-             __atomic_load_n(&_adapter->consoleDisabled, __ATOMIC_ACQUIRE) &&
-             (video.v_baseAddr & ~3ULL) == boot.video.v_baseAddr)
-        length = boot.bytes;
-    if (video.v_height > length / video.v_rowBytes)
-        return;
-    access.unlock();
-    const uint64_t bytes = static_cast<uint64_t>(video.v_height) * video.v_rowBytes;
-    auto *buffer = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, bytes, PAGE_SIZE);
-    if (!buffer)
-        return;
-    system->runAction(
-        [](OSObject *, void *context, void *previous, void *, void *) -> IOReturn {
-            auto *pe = IOService::getPlatform();
-            auto *&backing = *static_cast<IOBufferMemoryDescriptor **>(context);
-            const auto address = reinterpret_cast<uintptr_t>(backing->getBytesNoCopy());
-            const auto base = static_cast<PE_Video *>(previous)->v_baseAddr;
-            NVScopedLock guard(NVRMOpenRegistry::getConsoleAccessLock());
-            PE_Video current {};
-            if (!address ||
-                pe->getConsoleInfo(&current) != kIOReturnSuccess ||
-                current.v_baseAddr != base ||
-                !current.v_rowBytes ||
-                !current.v_height ||
-                current.v_height > backing->getLength() / current.v_rowBytes ||
-                pe->setConsoleInfo(nullptr, kPEReleaseScreen) != kIOReturnSuccess)
-                return kIOReturnNotReady;
-            current.v_baseAddr = address;
-            const auto rc = pe->setConsoleInfo(&current, kPEBaseAddressChange);
-            if (pe->getConsoleInfo(&current) != kIOReturnSuccess || current.v_baseAddr == address) {
-                auto *old = gWiredConsole;
-                gWiredConsole = backing;
-                backing = old;
-            } else if (current.v_baseAddr == base && !NVRMOpenRegistry::bootConsoleHeldLocked()) {
-                pe->setConsoleInfo(nullptr, kPEEnableScreen);
-                pe->setConsoleInfo(nullptr, kPEAcquireScreen);
-            }
-            return rc;
-        },
-        nullptr,
-        &buffer,
-        &video);
-    OSSafeReleaseNULL(buffer);
-}
-
-IOReturn NVDADisplayFramebuffer::setupForCurrentConfig() {
-    // Close ignores a failed WSAA dispatch. A subsequent gated setup can finish the same handback.
-    if (_pendingHandback != kIOWSAA_DriverOpen)
-        return bindHandback(true);
-    auto *previous = fVramMap;
-    if (previous)
-        previous->retain();
-    const auto rc = super::setupForCurrentConfig();
-    retireApertureMap(previous);
-    return rc;
-}
-
-void NVDADisplayFramebuffer::retireApertureMap(IOMemoryMap *map) {
-    // findConsole publishes a virtual address without retaining its map and can keep it across a rejected setup.
-    IOMemoryMap *displaced = nullptr;
-    IOBufferMemoryDescriptor *wired = nullptr;
-    bool firmwareDisplaced = false;
-    {
-        NVScopedLock guard(NVRMOpenRegistry::getConsoleAccessLock());
-        PE_Video video {};
-        const bool known = getPlatform()->getConsoleInfo(&video) == kIOReturnSuccess && video.v_baseAddr;
-        firmwareDisplaced = known &&
-                            _adapter->bootConsole.kind == BootConsole::Kind::EfiBar1Base &&
-                            (video.v_baseAddr & ~3ULL) != _adapter->bootConsole.video.v_baseAddr;
-        if (known &&
-            gWiredConsole &&
-            reinterpret_cast<uintptr_t>(gWiredConsole->getBytesNoCopy()) != video.v_baseAddr) {
-            wired = gWiredConsole;
-            gWiredConsole = nullptr;
-        }
-        auto *&held = _adapter->platformConsoleMap;
-        if (known && held && held->getVirtualAddress() != video.v_baseAddr) {
-            displaced = held;
-            held = nullptr;
-        }
-        if (!held && map && (!known || map->getVirtualAddress() == video.v_baseAddr)) {
-            held = map;
-            map = nullptr;
-        }
-    }
-    OSSafeReleaseNULL(wired);
-    OSSafeReleaseNULL(displaced);
-    OSSafeReleaseNULL(map);
-    if (firmwareDisplaced && __atomic_load_n(&_adapter->consoleDisabled, __ATOMIC_ACQUIRE)) {
-        NVNvkmsDeviceRef dev(_adapter);
-        NVRMOpenRegistry::drainScanoutBackings(_adapter, dev.get());
-    }
-}
-
-bool NVDADisplayFramebuffer::boundToAperture(IODeviceMemory *range) const {
-    return fVramMap &&
-           fVramMap->getMemoryDescriptor() == range &&
-           fVramMap->getLength() >= range->getLength() &&
-           fFrameBuffer &&
-           reinterpret_cast<uintptr_t>(fFrameBuffer) == fVramMap->getVirtualAddress() &&
-           !fVramMapOffset &&
-           userAccessRanges &&
-           userAccessRanges->getObject(kIOFBSystemAperture) == range;
-}
-
-IOReturn NVDADisplayFramebuffer::bindHandback(bool willChangeSent) {
-    auto refresh = _topology.serializeRefresh();
-    NVScopedLock guard(_fbLock);
-    const auto display = _topology.displayHandle();
-    const auto state = _pendingHandback;
-    const bool active = !_stopping && _head.hasActiveScanout(display, false);
-    auto *range = active ? _head.copyVRAMRange(display) : nullptr;
-    IOReturn rc = _stopping ? kIOReturnNotReady : kIOReturnSuccess;
-    if (active && !range)
-        rc = kIOReturnNoResources;
-    IOMemoryMap *retiring = nullptr;
-    if (willChangeSent || (range && !boundToAperture(range))) {
-        guard.unlock();
-        // Pin a validated WC map before letting doSetup release its previous binding.
-        auto *map = range ? range->map(kIOMapWriteCombineCache) : nullptr;
-        const bool valid = map &&
-                           map->getMemoryDescriptor() == range &&
-                           map->getVirtualAddress() &&
-                           map->getLength() >= range->getLength() &&
-                           userAccessRanges;
-        // Keep the prior publication alive until the new binding survives Darwin setup.
-        auto *oldRange = userAccessRanges ? userAccessRanges->getObject(kIOFBSystemAperture) : nullptr;
-        auto *oldMap = fVramMap;
-        const auto oldBase = fFrameBuffer;
-        const auto oldOffset = fVramMapOffset;
-        if (oldRange)
-            oldRange->retain();
-        if (oldMap)
-            oldMap->retain();
-        guard.lock();
-        _bindingHandback = valid ? range : nullptr;
-        guard.unlock();
-        refresh.unlock();
-        if (valid || willChangeSent) {
-            if (!willChangeSent)
-                deliverFramebufferNotification(kIOFBNotifyDisplayModeWillChange);
-            const auto setup = super::setupForCurrentConfig();
-            if (setup != kIOReturnSuccess)
-                rc = setup;
-        }
-        OSSafeReleaseNULL(map);
-        refresh.lock();
-        guard.lock();
-        _bindingHandback = nullptr;
-        if (active && (!valid || !boundToAperture(range)))
-            rc = kIOReturnNoResources;
-        if (_stopping || display != _topology.displayHandle() || state != _pendingHandback)
-            rc = kIOReturnNotReady;
-        if (rc == kIOReturnSuccess && range) {
-            auto *current = _head.copyActiveAperture(display);
-            if (current != range)
-                rc = kIOReturnNotReady;
-            OSSafeReleaseNULL(current);
-        }
-        // A deferred setup selects the console after the server close has already skipped screen acquisition.
-        if (rc == kIOReturnSuccess && willChangeSent && range && !_head.current()->compositorBacked()) {
-            const auto base = reinterpret_cast<uintptr_t>(fFrameBuffer);
-            guard.unlock();
-            if (getPowerState()) {
-                static constexpr uint32_t kMaxConsoleDepth = 32U;
-                PE_Video video {};
-                auto *platform = getPlatform();
-                rc = platform->getConsoleInfo(&video);
-                if (rc == kIOReturnSuccess &&
-                    video.v_baseAddr == base &&
-                    video.v_depth &&
-                    video.v_depth <= kMaxConsoleDepth)
-                    rc = platform->setConsoleInfo(nullptr, kPEAcquireScreen);
-            }
-            guard.lock();
-        }
-        if (rc != kIOReturnSuccess && !_stopping && (valid || willChangeSent)) {
-            retiring = fVramMap;
-            fVramMap = oldMap;
-            fFrameBuffer = oldBase;
-            fVramMapOffset = oldOffset;
-            if (userAccessRanges) {
-                userAccessRanges->removeObject(kIOFBSystemAperture);
-                if (oldRange)
-                    userAccessRanges->setObject(kIOFBSystemAperture, oldRange);
-            }
-        } else {
-            retiring = oldMap;
-        }
-        OSSafeReleaseNULL(oldRange);
-    }
-    if (rc == kIOReturnSuccess) {
-        rc = _head.setWsaaState(display, state);
-        if (rc == kIOReturnSuccess)
-            _pendingHandback = kIOWSAA_DriverOpen;
-    }
-    OSSafeReleaseNULL(range);
-    guard.unlock();
-    refresh.unlock();
-    retireApertureMap(retiring);
-    return rc;
-}
-
 IOReturn NVDADisplayFramebuffer::setAttribute(IOSelect attribute, uintptr_t value) {
     switch (attribute) {
     case kIOWindowServerActiveAttribute: {
-        if ((value & kIOWSAA_StateMask) == kIOWSAA_Unaccelerated) {
-            _pendingHandback = static_cast<uint32_t>(value);
-            const auto rc = bindHandback(false);
-            if (rc != kIOReturnSuccess)
-                NVRM_LOG("Failed to bind the CPU framebuffer on server close (0x%x)", rc);
-            return rc;
+        const uint32_t state = static_cast<uint32_t>(value) & kIOWSAA_StateMask;
+        if (_adapter->displayOnly && (state == kIOWSAA_Accelerated || state == kIOWSAA_To_Accelerated)) {
+            return kIOReturnUnsupported;
         }
-        auto refresh = _topology.serializeRefresh();
-        NVScopedLock guard(_fbLock);
-        if (_stopping)
-            return kIOReturnNotReady;
-        const auto rc = _head.setWsaaState(_topology.displayHandle(), static_cast<uint32_t>(value));
-        if (rc == kIOReturnSuccess)
-            _pendingHandback = kIOWSAA_DriverOpen;
-        return rc;
+        NVScopedLock fbGuard(_fbLock);
+        _wsaaState = static_cast<uint32_t>(value);
+        return kIOReturnSuccess;
     }
 
     case kIOFBVariableRefreshRate: {
         NVScopedLock guard(_fbLock);
         return _stopping ? kIOReturnNotReady : _head.setVrrRequested(value != 0);
     }
-    case kIOFBHDRMetaDataAttribute: {
-        auto refresh = _topology.serializeRefresh();
-        return transition(refresh, [&](NVHeadTeardownHandles &td) {
+    case kIOFBHDRMetaDataAttribute:
+        return transition([&](NVHeadTeardownHandles &td) {
             return _head.applyHdr(sink(), reinterpret_cast<const IOFBHDRMetaData *>(value), td);
         });
-    }
     case kIOPowerAttribute:
         return setSystemPowerState(value);
     case kIOSystemPowerAttribute:
@@ -524,8 +294,8 @@ bool NVDADisplayFramebuffer::hasExternalDisplay(NVRMOpenAdapter *adapter) {
 bool NVDADisplayFramebuffer::connectionEnabled() {
     {
         NVScopedLock guard(_fbLock);
-        if (_head.usesFirmware() || !_topology.connected() || !_panel.internal())
-            return _head.online(_topology.connected());
+        if (!_topology.connected() || !_panel.internal())
+            return _topology.connected() || _head.usesFirmware();
     }
     // IOGraphics supplies the effective lid state after applying desktop-mode policy.
     uintptr_t closed = 0;
@@ -627,7 +397,6 @@ IOReturn NVDADisplayFramebuffer::setAttributeForConnection(IOIndex connectIndex,
     case kConnectionColorMode:
     case kConnectionColorDepthsSupported:
     case kConnectionControllerColorDepth: {
-        auto refresh = _topology.serializeRefresh();
         NVScopedLock guard(_fbLock);
         return _head.requestColor(attribute, value);
     }

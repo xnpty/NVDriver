@@ -84,6 +84,7 @@ public:
     virtual void free() APPLE_KEXT_OVERRIDE;
     virtual OSObject *copyCapabilities() APPLE_KEXT_OVERRIDE;
     virtual IOAccelMemory *initFramebufferResource(unsigned int bufferIndex, IOAccelResource2 *res) APPLE_KEXT_OVERRIDE;
+    virtual void destroyFramebufferResource(unsigned int bufferIndex, IOAccelResource2 *res) APPLE_KEXT_OVERRIDE;
     virtual void displayModeWillChange() APPLE_KEXT_OVERRIDE;
     virtual void displayModeDidChange() APPLE_KEXT_OVERRIDE;
     virtual void enableTransactionInterrupt() APPLE_KEXT_OVERRIDE;
@@ -346,6 +347,9 @@ bool nvClassifyIOSurfaceForVram(const IOSurface *surface,
                                 uint32_t *outHeight,
                                 uint32_t *outLinearPitch,
                                 uint64_t *outLinearOffset);
+// Bytes of a multi-planar surface that can live in video memory, or 0. Its planes keep the offsets and pitches that
+// IOSurface published: the family adds them to the storage address, wherever the storage is.
+uint64_t nvPlanarIOSurfaceBytes(const IOSurface *surface);
 
 class NVResource : public IOAccelResource2 {
     OSDeclareDefaultStructors(NVResource);
@@ -445,6 +449,7 @@ private:
     void clearDirtyTracking();
     void releaseSysPagingMappings();
     bool tryPromoteFallbackToVram();
+    bool describePlane(const NVResource &storage, IOAccelGetResourceInfoReturnData *out) const;
 
 public:
     static NVResource *withAccelerator(NVAccelerator *accel);
@@ -474,6 +479,8 @@ public:
     const NVTexLinearShadowInfo *getLinearShadowInfo() const { return _linearShadowInfo; }
     bool hasLinearShadow() const { return _linearShadowInfo != nullptr; }
     void markGpuVidWrite();
+    bool updateSystemCopy();
+    IOAccelMemory *systemMemory() const;
     void markFullPageonRequired();
     void gatherResourceEvents(IOAccelEvent *outEv) const;
     void recordPagingEventOnResource(const IOAccelEvent *ev);
@@ -611,8 +618,6 @@ private:
     int32_t _vramSlabIdx = -1;
     uint32_t _nvResFlags = 0;
     bool _subAllocZeroed = false;
-    bool _subAllocHasEv = false;
-    IOAccelEvent _subAllocZeroEv {};
     bool _freeing {false};
     uint32_t _displayPinCount = 0;
     bool _unwiring = false;
@@ -634,7 +639,6 @@ public:
     uint64_t getRmSubOffset() const { return _rmSubOffset; }
     uint64_t getLogicalSizeBytes() const { return _rmMemDesc.sizeBytes; }
     bool isSubAllocated() const { return (_vramSlabIdx >= 0); }
-    bool consumeSubAllocZeroEvent(bool *outHasEvent, IOAccelEvent *outEv);
     uint64_t getPagingTag() const { return _pagingTag; }
     bool acquirePagingGpuVa(NVRMMemoryHandle *expectedRm, uint64_t *outVa, uint32_t &slabSlot);
 
