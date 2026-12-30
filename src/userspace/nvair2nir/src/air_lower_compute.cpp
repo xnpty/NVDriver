@@ -1548,9 +1548,9 @@ bool AirToNirConverter::lower_opencl_vector(const AirInst &inst, const std::stri
         addr = nir_u2u32(&b, addr);
         if (scratch) {
             const auto mask = scratch_mask(ptr);
-            if (!std::has_single_bit(mask) || !scratch_layout)
+            size_t region = 0u;
+            if (!mask.single_index(region) || !scratch_layout)
                 return false;
-            const auto region = static_cast<size_t>(std::countr_zero(mask));
             if (region >= scratch_layout->regions.size())
                 return false;
             const auto &range = scratch_layout->regions[region];
@@ -1566,32 +1566,149 @@ bool AirToNirConverter::lower_opencl_vector(const AirInst &inst, const std::stri
         guard = nir_push_if(&b, valid);
     }
     nir_def *channels[NIR_MAX_VEC_COMPONENTS] {};
-    for (unsigned i = 0; i < lanes; ++i) {
-        auto *at = nir_iadd_imm(&b, addr, i * bytes);
-        if (load) {
-            auto *v = shared    ? emit_load_shared(&b, 1, memBits, at, bytes)
-                      : scratch ? emit_load_scratch(&b, 1, memBits, at, bytes)
-                                : emit_load_global(&b, 1, memBits, at, bytes, space == kAddrSpaceConstant);
-            channels[i] = loadHalf ? nir_f2f32(&b, v) : v;
-        } else {
-            auto *v = nir_channel(&b, value, i);
-            if (storeHalf) {
-                const auto mode = opencl_rounding(name);
-                v = nir_convert_alu_types(&b,
-                                          16,
-                                          v,
-                                          nir_type_float32,
-                                          nir_type_float16,
-                                          mode == nir_rounding_mode_undef ? nir_rounding_mode_rtne : mode,
-                                          false,
-                                          nir_fp_no_fast_math);
+    const bool is_ro_const = (space == kAddrSpaceConstant);
+    const unsigned max_align_b =
+        (!shared && !scratch && opts && opts->max_buffer_align > 0u && opts->max_buffer_align < 16u)
+            ? static_cast<unsigned>(opts->max_buffer_align)
+            : 16u;
+    if (loadHalf && aligned && !scratch &&
+        (lanes == 2u || lanes == 3u || lanes == 4u || lanes == 8u || lanes == 16u)) {
+        // OpenCL 1.2 §6.1.7 guarantees vloada_half{2,3,4,8,16} alignment to 2*stride bytes
+        // (stride = 4 for lanes == 3, i.e. 8B-aligned, so load 2+1 without over-fetching).
+        unsigned i = 0u;
+        while (i < lanes) {
+            const unsigned rem = lanes - i;
+            nir_def *at = i ? nir_iadd_imm(&b, addr, i * 2u) : addr;
+            if (rem >= 8u && max_align_b >= 16u && (i & 7u) == 0u) {
+                nir_def *wv = shared ? emit_load_shared(&b, 4u, 32u, at, 16u)
+                                     : emit_load_global(&b, 4u, 32u, at, 16u, is_ro_const);
+                for (unsigned c = 0u; c < 4u; ++c) {
+                    nir_def *w = nir_channel(&b, wv, c);
+                    channels[i + c * 2u] = nir_f2f32(&b, nir_unpack_32_2x16_split_x(&b, w));
+                    channels[i + c * 2u + 1u] = nir_f2f32(&b, nir_unpack_32_2x16_split_y(&b, w));
+                }
+                i += 8u;
+            } else if (rem >= 4u && max_align_b >= 8u && (i & 3u) == 0u) {
+                nir_def *hv = shared ? emit_load_shared(&b, 4u, 16u, at, 8u)
+                                     : emit_load_global(&b, 4u, 16u, at, 8u, is_ro_const);
+                for (unsigned c = 0u; c < 4u; ++c) {
+                    channels[i + c] = nir_f2f32(&b, nir_channel(&b, hv, c));
+                }
+                i += 4u;
+            } else if (rem >= 2u && max_align_b >= 4u && (i & 1u) == 0u) {
+                nir_def *hv = shared ? emit_load_shared(&b, 2u, 16u, at, 4u)
+                                     : emit_load_global(&b, 2u, 16u, at, 4u, is_ro_const);
+                channels[i] = nir_f2f32(&b, nir_channel(&b, hv, 0u));
+                channels[i + 1u] = nir_f2f32(&b, nir_channel(&b, hv, 1u));
+                i += 2u;
+            } else {
+                break;
             }
+        }
+        for (; i < lanes; ++i) {
+            nir_def *at = i ? nir_iadd_imm(&b, addr, i * 2u) : addr;
+            nir_def *h = shared ? emit_load_shared(&b, 1u, 16u, at, 2u)
+                                : emit_load_global(&b, 1u, 16u, at, 2u, is_ro_const);
+            channels[i] = nir_f2f32(&b, h);
+        }
+    } else if (storeHalf && aligned && !scratch &&
+               (lanes == 2u || lanes == 3u || lanes == 4u || lanes == 8u || lanes == 16u)) {
+        const nir_rounding_mode mode = opencl_rounding(name);
+        const nir_rounding_mode eff_mode = (mode == nir_rounding_mode_undef) ? nir_rounding_mode_rtne : mode;
+        auto cvt_half = [&](unsigned idx) -> nir_def * {
+            return nir_convert_alu_types(&b,
+                                         16u,
+                                         nir_channel(&b, value, idx),
+                                         nir_type_float32,
+                                         nir_type_float16,
+                                         eff_mode,
+                                         false,
+                                         nir_fp_no_fast_math);
+        };
+        unsigned i = 0u;
+        while (i < lanes) {
+            const unsigned rem = lanes - i;
+            nir_def *at = i ? nir_iadd_imm(&b, addr, i * 2u) : addr;
+            if (rem >= 8u && max_align_b >= 16u && (i & 7u) == 0u) {
+                nir_def *words[4];
+                for (unsigned c = 0u; c < 4u; ++c) {
+                    const unsigned lo_i = i + c * 2u;
+                    const unsigned hi_i = lo_i + 1u;
+                    if (eff_mode == nir_rounding_mode_rtne || eff_mode == nir_rounding_mode_rtz) {
+                        // Emit vec2 f2f16_{rtne,rtz} so NAK lowers to exact f2fp.pack_ab on SM86+
+                        // (avoiding pack_half_2x16_split, which nir_opt_algebraic rewrites to RTZ).
+                        nir_def *pair = nir_vec2(&b, nir_channel(&b, value, lo_i), nir_channel(&b, value, hi_i));
+                        const uint32_t saved_fp = b.fp_math_ctrl;
+                        b.fp_math_ctrl = nir_fp_no_fast_math;
+                        nir_def *h2 = (eff_mode == nir_rounding_mode_rtne) ? nir_f2f16_rtne(&b, pair)
+                                                                           : nir_f2f16_rtz(&b, pair);
+                        b.fp_math_ctrl = saved_fp;
+                        words[c] = nir_pack_32_2x16(&b, h2);
+                    } else {
+                        words[c] = nir_pack_32_2x16_split(&b, cvt_half(lo_i), cvt_half(hi_i));
+                    }
+                }
+                nir_def *wv = nir_vec(&b, words, 4u);
+                if (shared)
+                    emit_store_shared(&b, wv, at, 16u);
+                else
+                    emit_store_global(&b, wv, at, 16u);
+                i += 8u;
+            } else if (rem >= 4u && max_align_b >= 8u && (i & 3u) == 0u) {
+                nir_def *h4[4] {cvt_half(i), cvt_half(i + 1u), cvt_half(i + 2u), cvt_half(i + 3u)};
+                nir_def *hv = nir_vec(&b, h4, 4u);
+                if (shared)
+                    emit_store_shared(&b, hv, at, 8u);
+                else
+                    emit_store_global(&b, hv, at, 8u);
+                i += 4u;
+            } else if (rem >= 2u && max_align_b >= 4u && (i & 1u) == 0u) {
+                nir_def *hv = nir_vec2(&b, cvt_half(i), cvt_half(i + 1u));
+                if (shared)
+                    emit_store_shared(&b, hv, at, 4u);
+                else
+                    emit_store_global(&b, hv, at, 4u);
+                i += 2u;
+            } else {
+                break;
+            }
+        }
+        for (; i < lanes; ++i) {
+            nir_def *at = i ? nir_iadd_imm(&b, addr, i * 2u) : addr;
+            nir_def *h = cvt_half(i);
             if (shared)
-                emit_store_shared(&b, v, at, bytes);
-            else if (scratch)
-                emit_store_scratch(&b, v, at, bytes);
+                emit_store_shared(&b, h, at, 2u);
             else
-                emit_store_global(&b, v, at, bytes);
+                emit_store_global(&b, h, at, 2u);
+        }
+    } else {
+        for (unsigned i = 0; i < lanes; ++i) {
+            auto *at = nir_iadd_imm(&b, addr, i * bytes);
+            if (load) {
+                auto *v = shared    ? emit_load_shared(&b, 1, memBits, at, bytes)
+                          : scratch ? emit_load_scratch(&b, 1, memBits, at, bytes)
+                                    : emit_load_global(&b, 1, memBits, at, bytes, is_ro_const);
+                channels[i] = loadHalf ? nir_f2f32(&b, v) : v;
+            } else {
+                auto *v = nir_channel(&b, value, i);
+                if (storeHalf) {
+                    const auto mode = opencl_rounding(name);
+                    v = nir_convert_alu_types(&b,
+                                              16,
+                                              v,
+                                              nir_type_float32,
+                                              nir_type_float16,
+                                              mode == nir_rounding_mode_undef ? nir_rounding_mode_rtne : mode,
+                                              false,
+                                              nir_fp_no_fast_math);
+                }
+                if (shared)
+                    emit_store_shared(&b, v, at, bytes);
+                else if (scratch)
+                    emit_store_scratch(&b, v, at, bytes);
+                else
+                    emit_store_global(&b, v, at, bytes);
+            }
         }
     }
     if (load)
@@ -1686,17 +1803,49 @@ bool AirToNirConverter::lower_opencl_call(const AirInst &inst, const std::string
         value_num_components(mod, inst.type_id) != 1) {
         return invalid();
     }
-    nir_def *v = nullptr;
-    if (work_dim || offset || global) {
+    auto load_cl_dispatch_word = [&](unsigned word) -> nir_def * {
+        refl.uses_opencl_dispatch = true;
+        if (opts && opts->opencl_inline_dispatch) {
+            return emit_ldc(&b,
+                            1,
+                            32,
+                            NV_ROOT_CBUF_INDEX,
+                            nir_imm_int(&b, static_cast<int>(NV_ROOT_CBUF_CL_DISPATCH_OFFSET + 4u * word)),
+                            4);
+        }
         nir_def *base = opencl_buffer(&b, NVAIR_CL_DISPATCH_SLOT);
-        if (work_dim) {
-            bind_val(inst.result_val, emit_load_global(&b, 1, 32, nir_iadd_imm(&b, base, 12), 4, true));
+        return emit_load_global(&b, 1, 32, word ? nir_iadd_imm(&b, base, 4u * word) : base, 4, true);
+    };
+    if (work_dim) {
+        bind_val(inst.result_val, load_cl_dispatch_word(3u));
+        return true;
+    }
+    nir_def *dim = get_val(inst.operands[1]);
+    if (dim->bit_size != 32 || dim->num_components != 1) {
+        return invalid();
+    }
+    const AirValue *dim_val = get_value(mod, &fn, inst.operands[1]);
+    if (dim_val && (dim_val->kind == ValueKind::ConstInt || dim_val->kind == ValueKind::ConstNull)) {
+        const uint64_t const_dim = (dim_val->kind == ValueKind::ConstInt) ? dim_val->int_val : 0ull;
+        if (const_dim >= 3ull) {
+            bind_val(inst.result_val, nir_imm_int(&b, size || local_size || groups ? 1 : 0));
             return true;
         }
-        // Each word is independently aligned and eligible for fixed constant-buffer reads.
+        const unsigned d = static_cast<unsigned>(const_dim);
+        if (offset || global) {
+            nir_def *off_d = load_cl_dispatch_word(d);
+            if (global) {
+                off_d = nir_iadd(&b, off_d, nir_channel(&b, global_position(), d));
+            }
+            bind_val(inst.result_val, off_d);
+            return true;
+        }
+    }
+    nir_def *v = nullptr;
+    if (offset || global) {
         nir_def *offsets[3];
         for (unsigned i = 0; i < 3; ++i) {
-            offsets[i] = emit_load_global(&b, 1, 32, i ? nir_iadd_imm(&b, base, 4 * i) : base, 4, true);
+            offsets[i] = load_cl_dispatch_word(i);
         }
         v = nir_vec(&b, offsets, 3);
         if (global) {
@@ -1712,10 +1861,6 @@ bool AirToNirConverter::lower_opencl_call(const AirInst &inst, const std::string
         v = nir_load_local_invocation_id(&b);
     } else {
         v = group_position();
-    }
-    nir_def *dim = get_val(inst.operands[1]);
-    if (dim->bit_size != 32 || dim->num_components != 1) {
-        return invalid();
     }
     nir_def *value = nir_imm_int(&b, size || local_size || groups ? 1 : 0);
     for (unsigned i = 0; i < 3; ++i) {

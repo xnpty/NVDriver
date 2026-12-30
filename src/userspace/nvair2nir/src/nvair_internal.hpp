@@ -525,7 +525,8 @@ NVAirStatus select_library_function(
 NVAirStatus parse_metallib_container(const uint8_t *data,
                                      size_t size,
                                      std::vector<MetallibSlice> &out_slices,
-                                     std::string &out_err);
+                                     std::string &out_err,
+                                     bool compute_hashes = false);
 
 NVAirStatus parse_llvm_bitcode(const uint8_t *data, size_t size, AirModule &out_mod, std::string &out_err);
 

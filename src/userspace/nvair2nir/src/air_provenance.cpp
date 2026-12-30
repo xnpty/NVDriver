@@ -62,6 +62,21 @@ uint32_t AirToNirConverter::get_ptr_max_align(uint32_t vid, int depth) const {
             return align_for_byte_offset(get_ptr_max_align(base_vid, depth + 1), byte_off);
         }
     }
+    if (opts && opts->max_buffer_align > 0u && !hw_cbuf_ptrs.count(vid)) {
+        uint32_t as = kAddrSpaceDevice;
+        auto asit = ptr_addrspace.find(vid);
+        if (asit != ptr_addrspace.end()) {
+            as = asit->second;
+        } else if (v->type_id < mod.types.size()) {
+            const AirType &pt = mod.types[v->type_id];
+            if (pt.kind == TypeKind::Pointer || pt.kind == TypeKind::OpaquePointer) {
+                as = pt.addrspace;
+            }
+        }
+        if (as == kAddrSpaceDevice || as == kAddrSpaceConstant) {
+            return normalize_align_mul(opts->max_buffer_align, 8u);
+        }
+    }
     return 16u;
 }
 
@@ -2020,17 +2035,17 @@ const NVAirBinding *AirToNirConverter::direct_buffer_binding(uint32_t id) const 
     return nullptr;
 }
 
-uint64_t AirToNirConverter::scratch_mask(uint32_t vid) {
+AirToNirConverter::ScratchRegionMask AirToNirConverter::scratch_mask(uint32_t vid) {
     if (auto it = scratch_ptr_mask.find(vid); it != scratch_ptr_mask.end())
         return it->second;
 
     if (scratch_ptr_mask.empty() || !opencl_pointers || !opencl_pointers->values.count(vid))
-        return 0;
+        return {};
 
     // Walk back edges to the assigned regions. An unknown input invalidates the entire union.
     std::vector<uint32_t> pending {vid};
     std::unordered_set<uint32_t> seen;
-    uint64_t mask = 0;
+    ScratchRegionMask mask;
     while (!pending.empty()) {
         const auto id = pending.back();
         pending.pop_back();
@@ -2042,9 +2057,9 @@ uint64_t AirToNirConverter::scratch_mask(uint32_t vid) {
         }
         auto def = def_inst_map.find(id);
         if (def == def_inst_map.end() || !append_pointer_sources(*def->second, pending))
-            return 0;
+            return {};
     }
-    if (mask)
+    if (!mask.empty())
         scratch_ptr_mask[vid] = mask;
     return mask;
 }

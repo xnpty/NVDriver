@@ -494,8 +494,13 @@ void AirToNirConverter::populate_entry_args() {
             }
             ptr_addrspace[vid] = ad && ad->address_space ? ad->address_space : kAddrSpaceDevice;
             // A vector cast cannot strengthen the alignment of a Metal buffer binding with a byte offset.
+            uint32_t max_buf_align = 16u;
             if (ad && sem == ArgSemantic::Buffer && ptr_addrspace[vid] == kAddrSpaceDevice && ad->alignment)
-                ptr_max_align[vid] = normalize_align_mul(ad->alignment, CHAR_BIT);
+                max_buf_align = std::min(max_buf_align, normalize_align_mul(ad->alignment, CHAR_BIT));
+            if (opts && opts->max_buffer_align > 0u && !hw_cbuf_ptrs.count(vid))
+                max_buf_align = std::min(max_buf_align, normalize_align_mul(opts->max_buffer_align, CHAR_BIT));
+            if (max_buf_align < 16u)
+                ptr_max_align[vid] = max_buf_align;
             if (hw_cbuf_ptrs.count(vid)) {
                 ptr_known_align[vid] = 16u;
             }

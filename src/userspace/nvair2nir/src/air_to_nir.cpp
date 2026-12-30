@@ -139,9 +139,31 @@ uint32_t effective_access_align(unsigned comps, unsigned bit_size, uint32_t alig
     uint32_t a = normalize_align_mul(align, bit_size);
     const uint32_t elem_bytes = std::max<uint32_t>(1u, bit_size / 8u);
     const uint32_t total_bytes = comps * elem_bytes;
-    // Prevent NAK from widening non-power-of-two accesses (e.g. float3 -> 128-bit/64-bit) past bounds/alignment.
+    // Allow wider sub-chunks (e.g. 16B-aligned float3 -> 8B+4B, half3 -> 4B+2B) while capping
+    // alignment so nak_mem_access_size_align's next-pow2 read rounding can never over-fetch
+    // past total_bytes on any chunk (including sizes like 14B where 8+4+2 must cap at 4B).
     if (total_bytes > 0u && (total_bytes & (total_bytes - 1u)) != 0u && a > elem_bytes) {
-        a = elem_bytes;
+        auto overfetches = [&](uint32_t cand) -> bool {
+            uint32_t off = 0u;
+            while (off < total_bytes) {
+                const uint32_t rem = total_bytes - off;
+                const uint32_t mask = cand | off;
+                const uint32_t cur_align = mask & (~mask + 1u);
+                uint32_t next_p2 = 1u;
+                while (next_p2 < rem) {
+                    next_p2 <<= 1u;
+                }
+                const uint32_t chunk = std::min<uint32_t>(std::min<uint32_t>(next_p2, cur_align), 16u);
+                if (chunk > rem) {
+                    return true;
+                }
+                off += chunk;
+            }
+            return false;
+        };
+        while (a > elem_bytes && overfetches(a)) {
+            a >>= 1u;
+        }
     }
     return a ? a : 1u;
 }
@@ -376,7 +398,7 @@ nir_def *emit_load_global(nir_builder *b,
     nir_intrinsic_set_align_offset(intrin, 0);
     unsigned acc = 0u;
     if (use_const) {
-        acc |= ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE;
+        acc |= ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE | ACCESS_RESTRICT;
     } else {
         if (is_coherent || is_volatile || ordered) {
             acc |= ACCESS_COHERENT;
@@ -784,10 +806,7 @@ uint32_t AirToNirConverter::alloc_scratch(uint64_t element_size, uint64_t count,
         const size_t index = scratch_layout->regions.size();
         scratch_layout->regions.push_back({off, end, alloca_id == kInvalidId});
         if (alloca_id != kInvalidId) {
-            if (index < sizeof(uint64_t) * CHAR_BIT)
-                scratch_ptr_mask[alloca_id] = uint64_t {1} << index;
-            else
-                mark_scratch_untracked();
+            scratch_ptr_mask[alloca_id].set(index);
         }
     }
     return off;
@@ -2246,7 +2265,7 @@ nir_def *AirToNirConverter::lower_gep(const AirInst &inst) {
     const uint32_t base_vid = inst.operands[0];
     const uint32_t aspace = get_ptr_space(base_vid);
     auto smit = scratch_ptr_mask.find(base_vid);
-    const uint64_t smask = (smit != scratch_ptr_mask.end()) ? smit->second : 0ULL;
+    const ScratchRegionMask smask = (smit != scratch_ptr_mask.end()) ? smit->second : ScratchRegionMask {};
     bool gep_has_dynamic_idx = false;
     ConstGlobalPtr cg_info;
     const bool is_const_global = resolve_const_global_ptr(base_vid, cg_info);
@@ -2504,7 +2523,7 @@ nir_def *AirToNirConverter::lower_gep(const AirInst &inst) {
             }
         }
     }
-    if (smask != 0ULL) {
+    if (!smask.empty()) {
         scratch_ptr_mask[inst.result_val] = smask;
         if (gep_has_dynamic_idx) {
             mark_scratch_regions_dynamic(smask);
@@ -2772,7 +2791,7 @@ void AirToNirConverter::lower_instruction(const AirInst &inst) {
             auto sm1 = scratch_ptr_mask.find(inst.operands[1]);
             auto sm2 = scratch_ptr_mask.find(inst.operands[2]);
             if (sm1 != scratch_ptr_mask.end() && sm2 != scratch_ptr_mask.end()) {
-                const uint64_t combined = sm1->second | sm2->second;
+                const ScratchRegionMask combined = sm1->second | sm2->second;
                 scratch_ptr_mask[inst.result_val] = combined;
                 mark_scratch_regions_dynamic(combined);
             } else if (sm1 != scratch_ptr_mask.end() || sm2 != scratch_ptr_mask.end()) {
@@ -3839,7 +3858,9 @@ struct FixedReadState {
 // A constant pointer may escape. Keep its VA intact and promote only proven fixed-offset reads.
 static bool promote_constant_read(nir_builder *b, nir_intrinsic_instr *load, void *data) {
     if (load->intrinsic != nir_intrinsic_load_global_constant ||
-        nir_intrinsic_access(load) != (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)) {
+        (nir_intrinsic_access(load) &
+         (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_VOLATILE | ACCESS_COHERENT)) !=
+            (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)) {
         return false;
     }
 
@@ -3899,9 +3920,9 @@ static bool promote_constant_read(nir_builder *b, nir_intrinsic_instr *load, voi
     return true;
 }
 
-void FixedCbufReads::lower(nir_shader *nir, const NVAirReflection &refl) {
+bool FixedCbufReads::lower(nir_shader *nir, const NVAirReflection &refl) {
     if (refl.num_hw_cbufs >= NV_MAX_HW_CBUFS) {
-        return;
+        return false;
     }
     // After inlining, a coherent or volatile use may share a root with an ordinary fixed read.
     nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
@@ -3911,14 +3932,14 @@ void FixedCbufReads::lower(nir_shader *nir, const NVAirReflection &refl) {
             auto *op = nir_instr_as_intrinsic(ins);
             if (op->intrinsic == nir_intrinsic_load_global &&
                 (nir_intrinsic_access(op) & (ACCESS_COHERENT | ACCESS_VOLATILE)))
-                return;
+                return false;
         }
     }
     FixedReadState state {*this, refl.num_hw_cbufs, {}};
     bool seen[NV_ROOT_CBUF_MAX_BUFFERS] {};
     for (uint32_t i = 0; i < refl.num_hw_cbufs; ++i) {
         if (refl.hw_cbuf_slots[i] >= NV_ROOT_CBUF_MAX_BUFFERS) {
-            return;
+            return false;
         }
         seen[refl.hw_cbuf_slots[i]] = true;
     }
@@ -3928,7 +3949,7 @@ void FixedCbufReads::lower(nir_shader *nir, const NVAirReflection &refl) {
             continue;
         }
         if (arg.slot >= NV_ROOT_CBUF_MAX_BUFFERS || arg.array_size != 1u) {
-            return;
+            return false;
         }
         state.eligible[arg.slot] = !seen[arg.slot] &&
                                    arg.kind == NVAIR_BINDING_BUFFER &&
@@ -3937,8 +3958,9 @@ void FixedCbufReads::lower(nir_shader *nir, const NVAirReflection &refl) {
         seen[arg.slot] = true;
     }
     if (std::find(std::begin(state.eligible), std::end(state.eligible), true) != std::end(state.eligible)) {
-        nir_shader_intrinsics_pass(nir, promote_constant_read, nir_metadata_control_flow, &state);
+        return nir_shader_intrinsics_pass(nir, promote_constant_read, nir_metadata_control_flow, &state);
     }
+    return false;
 }
 
 void FixedCbufReads::apply(NVAirReflection &refl) const {
@@ -4138,6 +4160,41 @@ NVAirStatus translate_air_to_nir(const AirModule &mod,
     nir->info.api_subgroup_size = NAK_SUBGROUP_SIZE;
     nir->info.min_subgroup_size = NAK_SUBGROUP_SIZE;
     nir->info.max_subgroup_size = NAK_SUBGROUP_SIZE;
+    {
+        bool denorms_disable = (mod.named_metadata.find("air.compile.denorms_disable") != mod.named_metadata.end());
+        if (!denorms_disable) {
+            auto co_it = mod.named_metadata.find("air.compile_options");
+            if (co_it != mod.named_metadata.end()) {
+                for (uint32_t md_id : co_it->second) {
+                    if (md_id < mod.metadata.size()) {
+                        const AirMetadata &m = mod.metadata[md_id];
+                        if (m.kind == MdKind::String && m.str == "air.compile.denorms_disable") {
+                            denorms_disable = true;
+                            break;
+                        }
+                        if (m.kind == MdKind::Tuple) {
+                            for (uint32_t op : m.operands) {
+                                if (op > 0u && (op - 1u) < mod.metadata.size()) {
+                                    const AirMetadata &sub = mod.metadata[op - 1u];
+                                    if (sub.kind == MdKind::String && sub.str == "air.compile.denorms_disable") {
+                                        denorms_disable = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (denorms_disable) {
+                        break;
+                    }
+                }
+            }
+        }
+        if (denorms_disable) {
+            nir->info.float_controls_execution_mode |=
+                FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32 | FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP16;
+        }
+    }
 
     if (stage == MESA_SHADER_COMPUTE || stage == MESA_SHADER_MESH || stage == MESA_SHADER_TASK) {
         uint16_t wg[3] {32, 1, 1};
@@ -4198,7 +4255,9 @@ NVAirStatus translate_air_to_nir(const AirModule &mod,
         out_err = "Stencil output requires a fixed reference per face";
         return NVAIR_ERR_UNSUPPORTED_IR;
     }
+#ifndef NDEBUG
     nir_validate_shader(nir, "after air_to_nir");
+#endif
     *out_nir = nir;
     return NVAIR_OK;
 }

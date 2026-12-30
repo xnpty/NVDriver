@@ -21,9 +21,11 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include <CommonCrypto/CommonDigest.h>
+#include <dirent.h>
 #include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -34,7 +36,7 @@
 namespace nvair {
 
 static constexpr uint32_t kCacheMagic = 0x4E565343u;
-static constexpr uint32_t kCacheFormatVersion = 51u;
+static constexpr uint32_t kCacheFormatVersion = 52u;
 static constexpr uint8_t kEarlyFragmentTests = 1u << 1;
 static constexpr uint32_t kDiskCacheVersion = NVAIR_CODEGEN_REVISION;
 
@@ -225,6 +227,8 @@ static bool valid_cache_header(const DiskHeader &hdr, bool disk, size_t bytes, c
     }
     const uint32_t masks = r.disjoint_ro_buffer_mask | r.writable_buffer_mask;
     if (!validFlag(r.stencil_reference.enabled) ||
+        !validFlag(r.uses_opencl_dispatch) ||
+        !validFlag(r.uses_base_draw) ||
         (r.stencil_reference.enabled && (r.stage != NVAIR_STAGE_FRAGMENT || (hdr.flags & kEarlyFragmentTests))))
         return false;
     if (!validFlag(r.has_untracked_global_writes) ||
@@ -586,14 +590,187 @@ void compute_compile_cache_key(uint8_t sm,
         if (opts->gl_point_size_slot) {
             sha256_update(ctx, &opts->gl_point_size_slot, sizeof(opts->gl_point_size_slot));
         }
+        if (opts->max_buffer_align != 0u) {
+            static const uint8_t kMbaTag[4] {'M', 'B', 'A', 0u};
+            sha256_update(ctx, kMbaTag, sizeof(kMbaTag));
+            sha256_update(ctx, &opts->max_buffer_align, sizeof(opts->max_buffer_align));
+        }
+        if (opts->opencl_inline_dispatch) {
+            static const uint8_t kCidTag[4] {'C', 'I', 'D', 1u};
+            sha256_update(ctx, kCidTag, sizeof(kCidTag));
+        }
+        if (opts->opencl_write_fmt_bits != 0ull) {
+            static const uint8_t kCwfTag[4] {'C', 'W', 'F', 1u};
+            sha256_update(ctx, kCwfTag, sizeof(kCwfTag));
+            sha256_update(ctx, &opts->opencl_write_fmt_bits, sizeof(opts->opencl_write_fmt_bits));
+        }
+    }
+    if (const char *smem = std::getenv("NVMTL_MAX_SMEM_SCRATCH"); smem && *smem) {
+        static const uint8_t kSmemTag[4] {'S', 'M', 'S', 1u};
+        sha256_update(ctx, kSmemTag, sizeof(kSmemTag));
+        sha256_update(ctx, smem, std::strlen(smem));
+    }
+    if (const char *pie = std::getenv("NVMTL_POST_IF_ELSE"); pie && *pie) {
+        static const uint8_t kPieTag[4] {'P', 'I', 'E', 1u};
+        sha256_update(ctx, kPieTag, sizeof(kPieTag));
+        sha256_update(ctx, pie, std::strlen(pie));
+    }
+    static constexpr const char *kNakPatchEnvVars[] {
+        "NVK_STRONG_GLOBAL_LOADS",
+        "NVMTL_NAK_STRONG_STORES",
+        "NVMTL_NAK_NO_PREPASS",
+        "NVMTL_NAK_PREPASS_PICK",
+        "NVMTL_NAK_NOIMMCSE",
+        "NVMTL_NAK_NOIMMHOIST",
+        "NVMTL_NAK_LOOPCONT",
+        "NVMTL_NAK_NO_PIN_WHOLE",
+        "NVMTL_NAK_PIN_WHOLE_MIN",
+        "NAK_NO_PIN_ADDR",
+        "NVMTL_NAK_NO_PEEP",
+        "NVMTL_NAK_NO_U2FMAGIC",
+        "NAK_NO_OPT_FPOW",
+        "NVMTL_NAK_ARR_SCRATCH",
+        "NVMTL_NAK_NO_SINKINC",
+        "NVMTL_NAK_NO_LDSINK",
+        "NVMTL_NAK_NO_PUNROLL",
+        "NVMTL_NAK_NO_PUNROLL2",
+        "NVMTL_NAK_NO_PREDLOAD",
+        "NVMTL_NAK_PREDLOAD_MAX",
+        "NAK_NO_LICM",
+    };
+    for (const char *name : kNakPatchEnvVars) {
+        if (const char *val = std::getenv(name); val && *val) {
+            static const uint8_t kNakEnvTag[4] {'N', 'E', 'N', 'V'};
+            const uint32_t nlen = static_cast<uint32_t>(std::strlen(name));
+            const uint32_t vlen = static_cast<uint32_t>(std::strlen(val));
+            sha256_update(ctx, kNakEnvTag, sizeof(kNakEnvTag));
+            sha256_update(ctx, &nlen, sizeof(nlen));
+            sha256_update(ctx, name, nlen);
+            sha256_update(ctx, &vlen, sizeof(vlen));
+            sha256_update(ctx, val, vlen);
+        }
     }
     sha256_final(ctx, out_key);
+}
+
+static void maybe_prune_obsolete_cache_async(const char *cache_dir) {
+    if (!cache_dir || !cache_dir[0]) {
+        return;
+    }
+    static auto *s_mu = new std::mutex();
+    static auto *s_seen = new std::unordered_set<std::string>();
+    std::string dir(cache_dir);
+    {
+        std::lock_guard<std::mutex> lock(*s_mu);
+        if (!s_seen->insert(dir).second) {
+            return;
+        }
+    }
+    if (::access(dir.c_str(), R_OK | W_OK | X_OK) != 0) {
+        return;
+    }
+    const std::string marker = dir + "/.cache_version";
+    auto read_marker = [](const std::string &path) -> uint32_t {
+        const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) {
+            return 0u;
+        }
+        char buf[32] {};
+        const ssize_t n = ::read(fd, buf, sizeof(buf) - 1u);
+        ::close(fd);
+        if (n <= 0) {
+            return 0u;
+        }
+        char *end = nullptr;
+        const unsigned long v = std::strtoul(buf, &end, 10);
+        return (end != buf && v <= UINT32_MAX) ? static_cast<uint32_t>(v) : 0u;
+    };
+    if (read_marker(marker) >= kDiskCacheVersion) {
+        return;
+    }
+    try {
+        // Capture only value-owned directory strings; touch no globals so exit() cannot race destructors.
+        std::thread([dir, marker]() {
+            DIR *dp = ::opendir(dir.c_str());
+            if (!dp) {
+                return;
+            }
+            struct dirent *ent = nullptr;
+            while ((ent = ::readdir(dp)) != nullptr) {
+                const char *name = ent->d_name;
+                if (!name || name[0] == '.') {
+                    continue;
+                }
+                const size_t len = std::strlen(name);
+                if (len <= 7u || std::memcmp(name + len - 7u, ".nvsass", 7u) != 0) {
+                    continue;
+                }
+                const std::string full = dir + "/" + name;
+#if defined(DT_REG) && defined(DT_UNKNOWN)
+                if (ent->d_type != DT_REG) {
+                    if (ent->d_type != DT_UNKNOWN) {
+                        continue;
+                    }
+                    struct stat st {};
+                    if (::lstat(full.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+                        continue;
+                    }
+                }
+#else
+                struct stat st {};
+                if (::lstat(full.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+                    continue;
+                }
+#endif
+                const int fd = ::open(full.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+                if (fd < 0) {
+                    continue;
+                }
+                uint32_t hdr[2] {};
+                const ssize_t n = ::read(fd, hdr, sizeof(hdr));
+                ::close(fd);
+                // Strictly '<' so an older running driver never deletes a newer driver's cached shaders.
+                if (n == static_cast<ssize_t>(sizeof(hdr)) && hdr[0] == kCacheMagic && hdr[1] < kDiskCacheVersion) {
+                    ::unlink(full.c_str());
+                }
+            }
+            ::closedir(dp);
+
+            // Re-check marker so we never downgrade a marker written concurrently by a newer driver.
+            const int rfd = ::open(marker.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+            if (rfd >= 0) {
+                char buf[32] {};
+                const ssize_t n = ::read(rfd, buf, sizeof(buf) - 1u);
+                ::close(rfd);
+                if (n > 0) {
+                    char *end = nullptr;
+                    const unsigned long v = std::strtoul(buf, &end, 10);
+                    if (end != buf && v >= kDiskCacheVersion) {
+                        return;
+                    }
+                }
+            }
+            const std::string tmp = marker + ".tmp." + std::to_string(static_cast<long>(::getpid()));
+            const int wfd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+            if (wfd >= 0) {
+                char out[32] {};
+                const int olen = std::snprintf(out, sizeof(out), "%u\n", kDiskCacheVersion);
+                const bool ok = (olen > 0 && ::write(wfd, out, static_cast<size_t>(olen)) == olen);
+                ::close(wfd);
+                if (!ok || ::rename(tmp.c_str(), marker.c_str()) != 0) {
+                    ::unlink(tmp.c_str());
+                }
+            }
+        }).detach();
+    } catch (...) {
+    }
 }
 
 bool cache_load_record(const char *cache_dir, const uint8_t key[32], CacheRecord &out_rec) {
     if (!cache_dir || !cache_dir[0]) {
         return false;
     }
+    maybe_prune_obsolete_cache_async(cache_dir);
     const std::string path = std::string(cache_dir) + "/" + hex_key(key) + ".nvsass";
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
@@ -663,6 +840,7 @@ bool cache_store_record(const char *cache_dir, const uint8_t key[32], const Cach
         return false;
     }
     mkdir(cache_dir, 0755);
+    maybe_prune_obsolete_cache_async(cache_dir);
 
     const std::string base = std::string(cache_dir) + "/" + hex_key(key);
     const std::string final_path = base + ".nvsass";
