@@ -1076,6 +1076,7 @@ bool isNotebookChassis();
 NV_STATUS rmSyncPowerSource(NVRMOpenAdapter *adapter, bool ac);
 void rmClearPerfBoostFloor(NVRMOpenAdapter *adapter);
 void rmQuiescePerfBoost(NVRMOpenAdapter *adapter, bool freeCalls);
+void rmResumePerfBoost(NVRMOpenAdapter *adapter);
 void syncNotebookTgp(NVRMOpenAdapter *adapter, bool acPlugged, bool batteryPresent, bool force);
 #ifdef DEBUG
 void rmProbeNvpcf(NVRMOpenAdapter *adapter);

@@ -251,6 +251,7 @@ private:
     int _stampIndex = -1;
     uint32_t _gpPut = 0;
     uint32_t _retiredGpGet = 0;
+    uint32_t _cachedGpGet = 0;
     uint32_t _lastStampGpPut = 0;
     uint32_t _progressTarget = 0;
     uint64_t _pbPutTotal = 0;
@@ -425,6 +426,7 @@ private:
     NVChannel *_computeChannel = nullptr;
     NVChannel *_copyChannel = nullptr;
     NVChannel *_activeChannel = nullptr;
+    NVSegmentResourceList *_activeSegmentResList = nullptr;
     bool _channelIsShared = false;
     bool _computeChannelTried = false;
     bool _copyChannelTried = false;

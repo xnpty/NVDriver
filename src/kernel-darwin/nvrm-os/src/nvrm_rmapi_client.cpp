@@ -466,6 +466,22 @@ void rmQuiescePerfBoost(NVRMOpenAdapter *adapter, bool freeCalls) {
     }
 }
 
+void rmResumePerfBoost(NVRMOpenAdapter *adapter) {
+    if (adapter == nullptr) {
+        return;
+    }
+    __atomic_store_n(&adapter->perfBoostUnsupported, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&adapter->ratedTdpUnsupported, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&adapter->ratedTdpWakeImmediate, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&adapter->lastPerfBoostNs, 0ULL, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&adapter->perfBoostEnabled, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&adapter->rmClientReady, __ATOMIC_ACQUIRE) &&
+        adapter->perfBoostCall != nullptr &&
+        adapter->perfBoostIdleCall != nullptr) {
+        __atomic_fetch_and(&adapter->perfBoostEnterState, ~kPerfBoostStopped, __ATOMIC_ACQ_REL);
+    }
+}
+
 static void rmPerfBoostIdleCallback(thread_call_param_t param0, thread_call_param_t param1) {
     (void)param1;
     auto *adapter = static_cast<NVRMOpenAdapter *>(param0);
@@ -3177,6 +3193,8 @@ IOReturn rmMemoryMapGpuVa(NVRMOpenAdapter *adapter,
         dmaFlags |= DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _HUGE);
     } else if (allowBigMap) {
         dmaFlags |= DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _BIG);
+    } else if ((memory->flags & NVRM_MEM_FLAG_COMPRESSED) != 0) {
+        return kIOReturnBadArgument;
     } else {
         dmaFlags |= DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _4KB);
     }
@@ -3228,7 +3246,7 @@ IOReturn rmMemoryMapGpuVa(NVRMOpenAdapter *adapter,
         st = rmMapMemDma(
             adapter->rmClient, adapter->rmDevice, hDma, memory->hMemory, offsetBytes, mapLen, bigFlags, &gpuVa);
     }
-    if (st != NV_OK && allowBigMap) {
+    if (st != NV_OK && (tryHugeMap || allowBigMap) && (memory->flags & NVRM_MEM_FLAG_COMPRESSED) == 0) {
         // Fall back to 4 KiB PTEs when remapping at a fixed VA whose PDE block constrains page size.
         NvU32 smallFlags =
             (dmaFlags & ~DRF_SHIFTMASK(NVOS46_FLAGS_PAGE_SIZE)) | DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _4KB);
@@ -3984,7 +4002,8 @@ void rmChannelKickDoorbell(NVRMOpenAdapter *adapter, NVRMChannelHandle *ch, uint
         }
         *ch->doorbellCpuAddr = token;
     }
-    if (__atomic_load_n(&adapter->perfBoostEnabled, __ATOMIC_RELAXED) &&
+    if (ch->vaspace != nullptr &&
+        __atomic_load_n(&adapter->perfBoostEnabled, __ATOMIC_RELAXED) &&
         (!__atomic_load_n(&adapter->perfBoostUnsupported, __ATOMIC_RELAXED) ||
          !__atomic_load_n(&adapter->ratedTdpUnsupported, __ATOMIC_RELAXED)) &&
         !__atomic_load_n(&adapter->suspended, __ATOMIC_RELAXED) &&

@@ -37,6 +37,8 @@ struct NVPagingTexBlitDesc;
 
 static constexpr uint32_t kNVStatusPageMagic = 0x4E565350U;
 static constexpr uint32_t kNVStatusPageVersion = 1U;
+static constexpr uint32_t kNVStatusPageFlagHasFallbackInfo = (1U << 0);
+static constexpr uint32_t kNVStatusPageFlagFallbackChannelActive = (1U << 1);
 
 class NVScopedLock {
 public:
@@ -80,8 +82,10 @@ struct NVSharedStatusPage {
     uint32_t pmResumeGen;
     uint64_t ptimerCalibHostNs;
     uint64_t ptimerCalibGpuNs;
+    uint32_t flags;
+    uint32_t vramPressureTier;
 };
-static_assert(sizeof(NVSharedStatusPage) == 40U, "NVSharedStatusPage must be 40 bytes");
+static_assert(sizeof(NVSharedStatusPage) == 48U, "NVSharedStatusPage must be 48 bytes");
 
 class NVStatistics : public IOAccelStatistics2 {
     OSDeclareDefaultStructors(NVStatistics);
@@ -157,22 +161,81 @@ private:
     static constexpr uint32_t kPagingRetireRingSize = 64U;
     static constexpr uint32_t kPagingRetireBatch = 4U;
     static constexpr uint32_t kPagingMaxStagedOps = 32U;
-    static constexpr uint32_t kPagingStageRingBytes = 4U << 20;
-    static constexpr uint32_t kPagingStageMaxOpBytes = 512U << 10;
+    static constexpr uint32_t kPagingStageRingBytes = 32U << 20;
+    static constexpr uint32_t kPagingStageMaxOpBytes = 10U << 20;
     static constexpr uint32_t kPagingStageAlign = 256U;
     static constexpr uint64_t kSysPagingMaxEntryBytes = 256ULL << 20;
     static constexpr uint32_t kSysPagingMaxEntries = 128U;
     static constexpr uint64_t kSysPagingMaxTotalBytes = 512ULL << 20;
     static constexpr uint32_t kSysPagingEvictBatch = 4U;
     static constexpr uint32_t kMaxVramSlabs = 128;
-    static constexpr uint64_t kVramSlabBytes = 2ULL << 20;
+    static constexpr uint64_t kVramSlabBytes = 4ULL << 20;
     static constexpr uint64_t kVramPageBytes = 4ULL << 10;
     static constexpr uint64_t kVramBigPageBytes = 64ULL << 10;
     static constexpr uint32_t kVramSlabPages = kVramSlabBytes / kVramPageBytes;
     static constexpr uint64_t kMaxCachedVramBytes = 64ULL << 20;
-    static constexpr uint32_t kWarmEmptyVramSlabs = 8;
+    static constexpr uint32_t kWarmEmptyVramSlabs = 4;
     static constexpr uint64_t kWarmEmptyVramBytes = 64ULL << 20;
     static constexpr uint32_t kScrubRanges = 16;
+    static constexpr uint32_t kMaxParkedVram = 64U;
+    static constexpr uint32_t kMaxDeferredVramFrees = 96U;
+    static constexpr uint64_t kMaxDeferredVramBytes = 384ULL << 20;
+public:
+    static constexpr uint32_t kParkedVramKindMask = NVRM_MEM_FLAG_COMPRESSED | NVRM_MEM_FLAG_DEPTH_MASK;
+    uint64_t parkedVramMaxEntryBytes() const {
+        if (_gpuInfo.vramSizeBytes >= (8ULL << 30)) {
+            return 72ULL << 20;
+        }
+        return (_gpuInfo.vramSizeBytes >= (4ULL << 30)) ? (36ULL << 20) : (16ULL << 20);
+    }
+    uint64_t parkedVramMaxTotalBytes() const {
+        const uint64_t scaled = _gpuInfo.vramSizeBytes >> 4;
+        if (scaled < (64ULL << 20)) {
+            return 64ULL << 20;
+        }
+        return (scaled > (512ULL << 20)) ? (512ULL << 20) : scaled;
+    }
+    static uint64_t bucketParkedVramSize(uint64_t bytes, uint64_t maxEntryBytes) {
+        if (bytes == 0 || bytes >= maxEntryBytes) {
+            return bytes;
+        }
+        uint64_t bucket = bytes;
+        if (bytes <= (256ULL << 10)) {
+            bucket = 256ULL << 10;
+        } else if (bytes <= (512ULL << 10)) {
+            bucket = 512ULL << 10;
+        } else if (bytes <= (1ULL << 20)) {
+            bucket = 1ULL << 20;
+        } else if (bytes <= (2ULL << 20)) {
+            bucket = 2ULL << 20;
+        } else {
+            static constexpr uint64_t kStep = 2ULL << 20;
+            bucket = (bytes + kStep - 1ULL) & ~(kStep - 1ULL);
+        }
+        return (bucket > maxEntryBytes) ? maxEntryBytes : bucket;
+    }
+private:
+    struct NVParkedVramEntry {
+        NVRMMemoryHandle *rmMem;
+        NVRMMemoryDesc rmDesc;
+        uint64_t pagingGpuVa;
+        uint32_t scrubStamp;
+        uint32_t ageSeq;
+        uint32_t kindFlags;
+        bool active;
+        bool blockLinear;
+        bool scanout;
+        bool scrubInFlight;
+        bool scrubFailed;
+        IOAccelEvent scrubEvent;
+    };
+    struct NVDeferredVramFree {
+        NVRMMemoryHandle *rmMem;
+        uint64_t pagingGpuVa;
+        uint64_t sizeBytes;
+        bool isSlab;
+        NVRMDisplaySurfaceHandle *displaySurf;
+    };
     struct VramAllocation {
         NVRMMemoryHandle *rm;
         NVRMMemoryDesc desc;
@@ -257,8 +320,11 @@ private:
 #endif
     bool _sysPagingCacheEnabled = false;
     volatile uint64_t _vramAllocatedBytes = 0;
+    volatile uint64_t _reclaimableVramBytes = 0;
+    volatile uint64_t _inFlightFreeVramBytes = 0;
     uint64_t _channelWaitEpoch = 0;
     uint32_t _totalChannelWaiters = 0;
+    uint32_t _fallbackChannelCount = 0;
     IOLock *_pmLock = nullptr;
     bool _pmQuiesced = false;
     uint32_t _pmResumeGen = 0;
@@ -272,6 +338,18 @@ private:
     // Accelerator and paging locks precede this leaf lock. Never enter RM or IOAccel while holding it.
     IOLock *_vramSlabLock = nullptr;
     NVVramSlab *_vramSlabs = nullptr;
+    NVParkedVramEntry _parkedVram[kMaxParkedVram] {};
+    uint64_t _parkedVramBytes = 0;
+    uint32_t _parkedVramSeq = 0;
+    thread_call_t _vramReaperCall = nullptr;
+    NVDeferredVramFree _deferredVramFrees[kMaxDeferredVramFrees] {};
+    uint32_t _deferredVramHead = 0;
+    uint32_t _deferredVramCount = 0;
+    uint64_t _deferredVramBytes = 0;
+    bool _vramReaperScheduled = false;
+    bool _vramReaperRunning = false;
+    bool _vramReaperStopping = false;
+    uint32_t _vramReaperWaiters = 0;
 
     static constexpr uint32_t kMaxWarmVasPool = 4U;
     struct NVWarmVaspaceEntry {
@@ -310,6 +388,18 @@ private:
                                                 uint64_t &gpuVa);
     void destroyStampMemory();
     void destroyTsPoolMemory();
+    void publishReclaimableVramLocked();
+    void sweepParkedVramLocked();
+    bool submitParkedVramZero(NVRMMemoryHandle *rmMem,
+                              uint64_t pagingGpuVa,
+                              uint64_t sizeBytes,
+                              uint32_t *outStamp,
+                              IOAccelEvent *outEv);
+    void releaseDeferredVramFree(const NVDeferredVramFree &entry, bool trackedInFlight = false);
+    bool enqueueDeferredVramFreeLocked(const NVDeferredVramFree &entry, bool publish = true);
+    void drainDeferredVramFrees(bool stopReaper, bool waitInFlight = false);
+    void runVramReaper();
+    static void vramReaperTrampoline(thread_call_param_t p0, thread_call_param_t p1);
     bool submitVramScrub(NVVramSlab &slab, const NVPagingZeroRange *ranges, uint32_t count, bool waitForSpace);
     enum class VramResult : uint8_t { Bypass, Ready, Failed };
     VramResult allocVram(uint64_t bytes, VramAllocation &out);
@@ -413,6 +503,9 @@ public:
     uint64_t getTsPoolBaseGpuVa() const { return _tsPoolGpuVa; }
     uint8_t *getTsPoolCpuPtr() const;
     IOMemoryDescriptor *getStatusPageMem() const { return _statusPageMem; }
+    bool isPmQuiesced() const { return __atomic_load_n(&_pmQuiesced, __ATOMIC_ACQUIRE); }
+    void markFallbackChannelActive();
+    void releaseFallbackChannelActive();
     uint32_t getStampOffset(int stampIndex) const;
     void *getStampCpuPtr() const;
     uint64_t getStampGpuVa(int stampIndex) const;
@@ -433,12 +526,35 @@ public:
     void recordChannelReset(int stampIndex);
     void notifyChannelReset();
     void writeTelemetryStats(OSDictionary *dict);
+    void recordDisplayStat(uint32_t kind);
     void scheduleRcRecovery();
     bool gpuPtimerRangeToHostTicks(uint64_t startNs, uint64_t endNs, uint64_t &startTicks, uint64_t &endTicks);
     IOAccelFenceMachine *getFenceMachine() const;
     bool canAdmitVramAllocation(uint64_t bytes);
     void accountVramAlloc(uint64_t bytes);
     void accountVramFree(uint64_t bytes);
+    void updateVramPressure();
+    bool acquireParkedVramHandle(uint64_t sizeBytes,
+                                 bool wantBlockLinear,
+                                 bool wantScanout,
+                                 uint32_t wantKindFlags,
+                                 bool requireCompleted,
+                                 NVRMMemoryHandle **outRmMem,
+                                 NVRMMemoryDesc *outDesc,
+                                 uint64_t *outPagingVa,
+                                 bool *outHasZeroEv,
+                                 IOAccelEvent *outZeroEv);
+    bool parkVramHandle(NVRMMemoryHandle *rmMem,
+                        const NVRMMemoryDesc &rmDesc,
+                        uint64_t pagingGpuVa,
+                        bool blockLinear,
+                        bool scanout);
+    bool deferFreeVramHandle(NVRMMemoryHandle *rmMem,
+                             uint64_t pagingGpuVa,
+                             uint64_t sizeBytes,
+                             NVRMDisplaySurfaceHandle *displaySurf = nullptr);
+    bool deferDestroyDisplaySurface(NVRMDisplaySurfaceHandle *displaySurf);
+    uint64_t evictParkedVram(uint64_t targetBytes);
 
     bool submitPagingZero(NVVidMemory *vidMem,
                           NVRMMemoryHandle *vidRm,
@@ -516,6 +632,7 @@ public:
     virtual IOAccelTask *createKernelGPUTask() APPLE_KEXT_OVERRIDE;
     virtual void systemWillSleep() APPLE_KEXT_OVERRIDE;
     virtual void systemDidWake() APPLE_KEXT_OVERRIDE;
+    virtual void systemWillShutdown(IOOptionBits specifier) APPLE_KEXT_OVERRIDE;
     virtual IOAccelDisplayMachine *newDisplayMachine() APPLE_KEXT_OVERRIDE;
     virtual IOAccelGLContext2 *newGLContext() APPLE_KEXT_OVERRIDE;
     virtual IOAccelCLContext2 *newCLContext() APPLE_KEXT_OVERRIDE;

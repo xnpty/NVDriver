@@ -1095,6 +1095,8 @@ static void quiesceAdapter(NVRMOpenAdapter *adapter) {
             adapter->preSuspendHook(adapter->pmHookContext);
         }
     }
+    rmQuiescePerfBoost(adapter, false);
+    rmClearPerfBoostFloor(adapter);
     suspendClientReleases(adapter);
     {
         NVScopedLock bus(adapter->displayI2cLock);
@@ -1163,6 +1165,9 @@ static IOReturn resumeRm(NVRMOpenAdapter *adapter, NVScopedLock &pmGuard) {
         disableInterrupts(adapter);
         return kIOReturnIOError;
     }
+    adapter->tgpAppliedState = -1;
+    adapter->tgpFailCount = 0;
+    rmResumePerfBoost(adapter);
     if (adapter->nv.rc_timer_enabled && adapter->rcTimer) {
         adapter->rcTimer->setTimeout(1, kSecondScale);
     }
@@ -1863,6 +1868,7 @@ static void platformPowerWorker(thread_call_param_t context, thread_call_param_t
                 }
                 if (!(bits & SourceAC)) {
                     rmClearPerfBoostFloor(adapter);
+                } else {
                     __atomic_store_n(&adapter->lastPerfBoostNs, 0ULL, __ATOMIC_RELEASE);
                 }
                 syncNotebookTgp(adapter, (bits & SourceAC) != 0, (bits & BatteryPresent) != 0, false);

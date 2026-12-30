@@ -837,7 +837,16 @@ void NV_API_CALL nv_destroy_nano_timer(nv_state_t *nv, nv_nano_timer_t *timer) {
         return;
     }
     nv_cancel_nano_timer(nv, timer);
-    thread_call_free(timer->call);
+    boolean_t freed = thread_call_free(timer->call);
+    if (!freed && nvrmCanSleep()) {
+        for (uint32_t i = 0; i < 100U && !freed; ++i) {
+            IOSleep(1);
+            freed = thread_call_free(timer->call);
+        }
+    }
+    if (!freed) {
+        NVRM_LOG("nv_nano_timer: thread_call_free busy; leaving call intact");
+    }
     IOLockFree(timer->lock);
     IOFree(timer, sizeof(*timer));
 }
