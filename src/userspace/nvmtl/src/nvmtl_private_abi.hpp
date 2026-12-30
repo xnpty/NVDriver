@@ -71,9 +71,12 @@ static constexpr uint32_t kNVResFlagDepthZ32F = (1u << 5);
 static constexpr uint32_t kNVResFlagDepthZ32FS8 = (1u << 6);
 static constexpr uint32_t kNVResFlagStencilS8 = (1u << 7);
 static constexpr uint32_t kNVResFlagStatusPage = (1u << 8);
+static constexpr uint32_t kNVResFlagManagedConstants = (1u << 13);
 
 static constexpr uint32_t kNVStatusPageMagic = 0x4E565350u;
 static constexpr uint32_t kNVStatusPageVersion = 1u;
+static constexpr uint32_t kNVStatusPageFlagHasFallbackInfo = (1u << 0);
+static constexpr uint32_t kNVStatusPageFlagFallbackChannelActive = (1u << 1);
 
 typedef struct NVSharedStatusPage {
     uint32_t magic;
@@ -81,11 +84,13 @@ typedef struct NVSharedStatusPage {
     uint32_t channelResetGen;
     uint32_t reservedDisplayMask;
     uint32_t ptimerSeq;
-    uint32_t reserved;
+    uint32_t vramPressureTier;
     uint64_t ptimerCalibHostNs;
     uint64_t ptimerCalibGpuNs;
+    uint32_t flags;
+    uint32_t pmResumeGen;
 } NVSharedStatusPage;
-static_assert(sizeof(NVSharedStatusPage) == 40u, "NVSharedStatusPage must be 40 bytes");
+static_assert(sizeof(NVSharedStatusPage) == 48u, "NVSharedStatusPage must be 48 bytes");
 
 typedef struct NVAccelNewResourceArgs {
     IOAccelNewResourceArgs base;
@@ -138,6 +143,7 @@ static constexpr uint32_t kNVResInfoFlagCompressed = (1u << 1);
 static constexpr uint32_t kNVResInfoFlagVram = (1u << 2);
 static constexpr uint32_t kNVResInfoFlagBlockLinear = (1u << 3);
 static constexpr uint32_t kNVResInfoFlagStatusMapped = (1u << 4);
+static constexpr uint32_t kNVResInfoFlagPitchLinear = (1u << 6);
 
 static constexpr uint32_t kNVDirtyVendorTexRectBase = 0x10000000u;
 
@@ -360,7 +366,11 @@ static inline const NVMTLDynamicABI *nvmtl_get_abi(void) {
 }
 
 @interface MTLIOAccelDevice : NSObject
+@property(readonly) BOOL requiresRaytracingEmulation;
+@property(readonly) BOOL supportsRaytracing;
 - (nullable instancetype)initWithAcceleratorPort:(io_service_t)acceleratorPort;
+- (BOOL)isHeadless;
+- (BOOL)isRemovable;
 - (IOAccelDeviceRef)deviceRef;
 - (IOAccelSharedRef)sharedRef;
 - (uint64_t)registryID;
@@ -398,6 +408,10 @@ static inline const NVMTLDynamicABI *nvmtl_get_abi(void) {
 - (nullable instancetype)initWithDevice:(MTLIOAccelDevice *)device
                              descriptor:(MTLCommandQueueDescriptor *)descriptor API_AVAILABLE(macos(15.0));
 - (void)submitCommandBuffers:(const id<MTLCommandBuffer> _Nonnull *_Nonnull)commandBuffers count:(NSUInteger)count;
+- (void)commandBufferDidComplete:(id)cb
+                       startTime:(unsigned long long)start
+                  completionTime:(unsigned long long)end
+                           error:(nullable NSError *)error;
 @property(readonly) id device;
 @property(nullable, copy) NSString *label;
 @end
@@ -406,18 +420,39 @@ static inline const NVMTLDynamicABI *nvmtl_get_abi(void) {
 - (nullable instancetype)initWithQueue:(MTLIOAccelCommandQueue *)queue
                     retainedReferences:(BOOL)retainedReferences
                   synchronousDebugMode:(BOOL)synchronousDebugMode;
+- (void)enqueue;
 - (void)commit;
 - (void)commitAndReset;
+- (void)commitWithDeadline:(uint64_t)deadline;
+- (BOOL)commitAndWaitUntilSubmitted;
+- (BOOL)commitAndWaitUntilSubmittedWithDeadline:(uint64_t)deadline;
 - (void)commitEncoder;
 - (void)presentDrawable:(id<MTLDrawable>)drawable;
+- (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)presentationTime;
+- (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)duration;
+- (void)presentDrawable:(id<MTLDrawable>)drawable options:(id)options;
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value;
 - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value;
 - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value timeout:(unsigned int)timeout;
 - (void)encodeConditionalAbortEvent:(id<MTLEvent>)event;
+- (void)setProtectionOptions:(uint64_t)protectionOptions;
+- (void)encodeSubmitSleepMS:(unsigned int)ms;
+- (void)setSegmentListLockedPeerIndex:(unsigned int)peerIndex;
+- (void)_debugBytes:(nullable const char *)bytes length:(NSUInteger)length output_type:(unsigned int)outputType;
+- (void)addPurgedResource:(id)resource;
+- (void)addPurgedHeap:(id)heap;
+- (void)_encodePurgedResources;
+- (void)kernelCommandCollectTimeStamp;
+- (nullable id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoder;
+- (nullable id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoderWithDescriptor:
+    (MTLAccelerationStructurePassDescriptor *)descriptor;
 - (void)waitUntilScheduled;
 - (void)waitUntilCompleted;
 - (void)addScheduledHandler:(MTLCommandBufferHandler)block;
 - (void)addCompletedHandler:(MTLCommandBufferHandler)block;
+- (void)didScheduleWithStartTime:(unsigned long long)startTime
+                         endTime:(unsigned long long)endTime
+                           error:(nullable NSError *)error;
 - (void)didCompleteWithStartTime:(unsigned long long)startTime
                          endTime:(unsigned long long)endTime
                            error:(nullable NSError *)error;
@@ -461,6 +496,9 @@ static inline const NVMTLDynamicABI *nvmtl_get_abi(void) {
 - (nullable IOSurfaceRef)iosurface;
 - (BOOL)isWriteComplete;
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state;
+- (nullable id<MTLHeap>)heap;
+- (BOOL)isAliasable;
+- (void)makeAliasable;
 @property(readonly) id device;
 @property(nullable, copy) NSString *label;
 @property(readonly) MTLStorageMode storageMode;
@@ -590,6 +628,20 @@ static inline const NVMTLDynamicABI *nvmtl_get_abi(void) {
 @property(nullable, readonly) NSString *label;
 @end
 
+@protocol NVMTLAttachmentArray
+- (nullable id)_descriptorAtIndex:(NSUInteger)index;
+@end
+
+// Subscripting an attachment array creates every descriptor the client left unset. This reads the existing one or nil.
+template <class Array>
+static inline auto nvmtl_existing_attachment(Array *array, NSUInteger index) -> decltype(array[index]) {
+    if (!array)
+        return nil;
+    if ([array respondsToSelector:@selector(_descriptorAtIndex:)])
+        return [(id<NVMTLAttachmentArray>)array _descriptorAtIndex:index];
+    return array[index];
+}
+
 @interface _MTLDepthStencilState : NSObject
 - (nullable instancetype)initWithDevice:(id)device depthStencilDescriptor:(MTLDepthStencilDescriptor *)descriptor;
 @property(readonly) id device;
@@ -714,6 +766,15 @@ typedef struct {
 @property(readonly) uint64_t gpuAddress;
 @property(readonly) uint64_t gpuHandle;
 @property(readonly) MTLResourceID gpuResourceID;
+@end
+
+@interface MTLIOAccelIntersectionFunctionTable : MTLIOAccelResource
+- (nullable instancetype)initWithVisibleFunctionTable:(MTLIOAccelVisibleFunctionTable *)table;
+@property(readonly) MTLIOAccelVisibleFunctionTable *visibleFunctionTable;
+@end
+
+@interface MTLIOAccelAccelerationStructure : MTLIOAccelResource
+@property(readonly) MTLIOAccelBuffer *buffer;
 @end
 
 @interface _MTLDynamicLibrary : NSObject

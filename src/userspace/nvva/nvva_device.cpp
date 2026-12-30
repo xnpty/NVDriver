@@ -255,12 +255,16 @@ bool NVVADevice::decodeSurface(NVVAH264 &parser,
                                uint64_t &ticket) {
     if (!context || !data || !length || length > kNVVideoMaxStream)
         return false;
-    const auto &format = parser.format();
+    const size_t width = surface ? IOSurfaceGetWidth(surface) : 0;
+    const size_t height = surface ? IOSurfaceGetHeight(surface) : 0;
     if (!surface ||
         (IOSurfaceGetPixelFormat(surface) != '420v' && IOSurfaceGetPixelFormat(surface) != '420f') ||
         IOSurfaceGetPlaneCount(surface) != 2 ||
-        IOSurfaceGetWidth(surface) != format.width ||
-        IOSurfaceGetHeight(surface) != format.height)
+        width < 16 ||
+        height < 16 ||
+        width > 4096 ||
+        height > 4096 ||
+        ((width | height) & 1U))
         return false;
     const size_t size = (sizeof(NVH264Picture) + length + 4095U) & ~size_t(4095);
     if (!stage(size))
@@ -365,7 +369,8 @@ bool NVVADevice::decodePicture(uint32_t codec,
                                IOSurfaceRef surface,
                                uint64_t &ticket) {
     const bool vp9 = codec == kNVVideoCodecVP9;
-    const uint32_t maxDimension = vp9 ? kNVVP9MaxDimension : kNVHEVCMaxDimension;
+    const bool av1 = codec == kNVVideoCodecAV1;
+    const uint32_t maxDimension = vp9 ? kNVVP9MaxDimension : av1 ? kNVAV1MaxDimension : kNVHEVCMaxDimension;
     if (!context ||
         !data ||
         !length ||
@@ -380,7 +385,7 @@ bool NVVADevice::decodePicture(uint32_t codec,
         height < 16 ||
         width > maxDimension ||
         height > maxDimension ||
-        (!vp9 && ((width | height) & 1U)))
+        (!vp9 && !av1 && ((width | height) & 1U)))
         return false;
 
     // VP9 needs the preceding frame's entropy counts before staging another frame.
@@ -403,6 +408,11 @@ bool NVVADevice::decodeHevc(
 bool NVVADevice::decodeVp9(
     const NVVP9Picture &picture, const uint8_t *frame, size_t length, IOSurfaceRef surface, uint64_t &ticket) {
     return length == picture.frameBytes && decodePicture(kNVVideoCodecVP9, picture, frame, length, surface, ticket);
+}
+
+bool NVVADevice::decodeAv1(
+    const NVAV1Picture &picture, const uint8_t *frame, size_t length, IOSurfaceRef surface, uint64_t &ticket) {
+    return length == picture.streamBytes && decodePicture(kNVVideoCodecAV1, picture, frame, length, surface, ticket);
 }
 
 bool NVVADevice::drain() {

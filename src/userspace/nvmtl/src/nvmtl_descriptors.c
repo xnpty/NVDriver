@@ -7,6 +7,7 @@
 
 #include "nvmtl/nvmtl_hw.h"
 
+#include <math.h>
 #include <stddef.h>
 #include <string.h>
 
@@ -19,12 +20,15 @@
 #include "util/bitpack_helpers.h"
 #include "util/format/u_format.h"
 #include "util/format_srgb.h"
+#include "util/u_math.h"
 
 _Static_assert(sizeof(struct nv_device_info) <= sizeof(((NVMTLDeviceInfo *)0)->nv_dev_raw),
                "nv_dev_raw buffer too small for nv_device_info");
 _Static_assert(sizeof(struct nil_image) <= sizeof(((NVMTLTextureLayout *)0)->nil_image_raw),
                "nil_image_raw buffer too small for nil_image");
 
+_Static_assert(offsetof(NVMTLRootCbuf, stage_region_va) == NV_ROOT_CBUF_STAGE_REGION_VA_OFFSET, "stage region pointer");
+_Static_assert(offsetof(NVMTLRootCbuf, stage_region) == NV_ROOT_CBUF_STAGE_REGION_OFFSET, "stage region bounds");
 _Static_assert(offsetof(NVMTLRootCbuf, buffers) == NV_ROOT_CBUF_BUFFERS_OFFSET, "root cbuf buffers offset mismatch");
 _Static_assert(offsetof(NVMTLRootCbuf, buffer_sizes) == NV_ROOT_CBUF_BUFFER_SIZES_OFFSET,
                "root cbuf buffer_sizes offset mismatch");
@@ -48,6 +52,8 @@ _Static_assert(offsetof(NVMTLRootCbuf, printf_buf) == NV_ROOT_CBUF_PRINTF_BUF_OF
                "root cbuf printf_buf offset mismatch");
 _Static_assert(offsetof(NVMTLRootCbuf, rodata_va) == NV_ROOT_CBUF_RODATA_VA_OFFSET,
                "root cbuf rodata_va offset mismatch");
+_Static_assert(offsetof(NVMTLRootCbuf, sample_count) == NV_ROOT_CBUF_SAMPLE_COUNT_OFFSET,
+               "root cbuf sample_count offset mismatch");
 _Static_assert(offsetof(NVMTLRootCbuf, inline_samplers) == NV_ROOT_CBUF_INLINE_SAMPLERS_OFFSET,
                "root cbuf inline_samplers offset mismatch");
 _Static_assert(sizeof(NVMTLRootCbuf) == NV_ROOT_CBUF_TOTAL_SIZE, "root cbuf total size mismatch");
@@ -275,7 +281,12 @@ static bool nvmtl_validate_nil_image_info(const struct nv_device_info *dev, cons
             return false;
         }
         if (info->explicit_row_stride_B != 0u) {
-            uint64_t min_row = (uint64_t)w * (uint64_t)util_format_get_blocksize(info->format.p_format);
+            uint64_t bw = (uint64_t)util_format_get_blockwidth(info->format.p_format);
+            if (bw == 0u) {
+                bw = 1u;
+            }
+            uint64_t min_row =
+                (((uint64_t)w + bw - 1ull) / bw) * (uint64_t)util_format_get_blocksize(info->format.p_format);
             if ((uint64_t)info->explicit_row_stride_B < min_row || (info->explicit_row_stride_B & 0x1fu) != 0u) {
                 return false;
             }
@@ -337,7 +348,10 @@ static bool nvmtl_validate_nil_view(const struct nv_device_info *dev,
     case NIL_VIEW_TYPE_CUBE:
     case NIL_VIEW_TYPE_CUBE_ARRAY:
         if (img->dim != NIL_IMAGE_DIM_2D ||
-            (view->array_len % 6u) != 0u ||
+            img->sample_layout != NIL_SAMPLE_LAYOUT_1X1 ||
+            u_minify(img->extent_px.width, view->base_level) != u_minify(img->extent_px.height, view->base_level) ||
+            (view->view_type == NIL_VIEW_TYPE_CUBE && view->array_len != NVMTL_CUBE_FACES) ||
+            (view->array_len % NVMTL_CUBE_FACES) != 0u ||
             view->base_array_layer >= img->extent_px.array_len ||
             view->array_len > img->extent_px.array_len - view->base_array_layer) {
             return false;
@@ -556,6 +570,29 @@ static inline const struct nil_image *get_nil_stencil_image(const NVMTLTextureLa
     return (const struct nil_image *)(const void *)layout->stencil_nil_image_raw;
 }
 
+bool nvmtl_texture_view_compatible(const NVMTLTextureLayout *layout, const NVMTLFormatInfo *view) {
+    if (!layout || !view || layout->pipe_format == PIPE_FORMAT_NONE || layout->pipe_format >= PIPE_FORMAT_COUNT) {
+        return false;
+    }
+
+    enum pipe_format backing = (enum pipe_format)layout->pipe_format;
+    if (view->pipe_format == PIPE_FORMAT_X32_S8X24_UINT) {
+        return backing == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT || backing == PIPE_FORMAT_X32_S8X24_UINT;
+    }
+    if (view->pipe_format == PIPE_FORMAT_X24S8_UINT) {
+        return backing == PIPE_FORMAT_Z24_UNORM_S8_UINT || backing == PIPE_FORMAT_X24S8_UINT;
+    }
+    if (layout->has_separate_stencil) {
+        if (view->is_stencil) {
+            return view->is_depth ? view->pipe_format == backing : view->pipe_format == PIPE_FORMAT_S8_UINT;
+        }
+        backing = get_nil_image(layout)->format.p_format;
+    }
+    return view->block_bytes == util_format_get_blocksize(backing) &&
+           view->block_width == util_format_get_blockwidth(backing) &&
+           view->block_height == util_format_get_blockheight(backing);
+}
+
 bool nvmtl_texture_pack_tic(const NVMTLDeviceInfo *dev,
                             const NVMTLTextureLayout *layout,
                             const NVMTLTextureViewDesc *view,
@@ -567,7 +604,7 @@ bool nvmtl_texture_pack_tic(const NVMTLDeviceInfo *dev,
 
     uint64_t view_mtl_fmt = view->mtl_pixel_format ? view->mtl_pixel_format : layout->mtl_pixel_format;
     NVMTLFormatInfo fi;
-    if (!nvmtl_format_lookup_for_device(dev, view_mtl_fmt, &fi)) {
+    if (!nvmtl_format_lookup_for_device(dev, view_mtl_fmt, &fi) || !nvmtl_texture_view_compatible(layout, &fi)) {
         return false;
     }
 
@@ -577,7 +614,7 @@ bool nvmtl_texture_pack_tic(const NVMTLDeviceInfo *dev,
     enum pipe_format pf = (enum pipe_format)fi.pipe_format;
 
     if (layout->has_separate_stencil) {
-        if (view_mtl_fmt == 253u || view_mtl_fmt == 261u || view_mtl_fmt == 262u) {
+        if (fi.is_stencil && !fi.is_depth) {
             img = get_nil_stencil_image(layout);
             eff_va = gpu_va + layout->stencil_offset_bytes;
             pf = PIPE_FORMAT_S8_UINT;
@@ -591,7 +628,7 @@ bool nvmtl_texture_pack_tic(const NVMTLDeviceInfo *dev,
     if (!format_supported_by_nil(nvdev, pf)) {
         return false;
     }
-    if (util_format_get_blocksize(img->format.p_format) != util_format_get_blocksize(pf)) {
+    if ((uint32_t)view->view_type > NVMTL_VIEW_CUBE_ARRAY || view->base_level >= layout->mip_levels) {
         return false;
     }
 
@@ -600,53 +637,30 @@ bool nvmtl_texture_pack_tic(const NVMTLDeviceInfo *dev,
         eff_vt = NVMTL_VIEW_3D_SLICED;
     }
 
-    uint32_t base_level = view->base_level < layout->mip_levels ? view->base_level : 0u;
+    const uint32_t base_level = view->base_level;
     uint32_t num_levels = view->num_levels ? view->num_levels : (layout->mip_levels - base_level);
-    if (base_level + num_levels > layout->mip_levels) {
-        num_levels = layout->mip_levels - base_level;
-    }
     uint32_t base_layer = view->base_array_layer;
     uint32_t array_len = view->array_len ? view->array_len : 1u;
 
+    if ((view->view_type == NVMTL_VIEW_1D || view->view_type == NVMTL_VIEW_2D) && array_len != 1u) {
+        return false;
+    }
     if (eff_vt == NVMTL_VIEW_3D_SLICED) {
-        num_levels = 1u;
-        uint32_t lvl_depth = layout->depth >> base_level;
-        if (lvl_depth == 0u)
-            lvl_depth = 1u;
-        if (base_layer >= lvl_depth) {
-            return false;
-        }
-        if (base_layer + array_len > lvl_depth) {
-            array_len = lvl_depth - base_layer;
+        if (view->num_levels == 0u) {
+            num_levels = 1u;
         }
     } else if (eff_vt == NVMTL_VIEW_3D) {
-        base_layer = 0u;
-        array_len = 1u;
-    } else {
-        if (base_layer >= layout->array_len) {
+        if (base_layer != 0u || array_len != 1u) {
             return false;
         }
-        if (base_layer + array_len > layout->array_len) {
-            array_len = layout->array_len - base_layer;
-        }
-        if ((eff_vt == NVMTL_VIEW_CUBE || eff_vt == NVMTL_VIEW_CUBE_ARRAY) && (array_len % 6u) != 0u) {
-            return false;
-        }
+    }
+    if (layout->is_linear && eff_vt != NVMTL_VIEW_2D && eff_vt != NVMTL_VIEW_2D_ARRAY) {
+        return false;
     }
 
     bool storage_access = view->storage_access;
-    if (storage_access && layout->sample_count > 1u) {
-        if (layout->dim != NVMTL_TEX_DIM_2D) {
-            storage_access = false;
-        } else {
-            base_level = 0u;
-            num_levels = 1u;
-        }
-    }
-    if (layout->is_linear) {
-        if ((eff_vt != NVMTL_VIEW_2D && eff_vt != NVMTL_VIEW_2D_ARRAY) || base_level != 0u || num_levels != 1u) {
-            return false;
-        }
+    if (storage_access && layout->sample_count > 1u && layout->dim != NVMTL_TEX_DIM_2D) {
+        storage_access = false;
     }
 
     struct nil_view nv;
@@ -668,6 +682,14 @@ bool nvmtl_texture_pack_tic(const NVMTLDeviceInfo *dev,
         for (unsigned i = 0; i < 4; ++i) {
             if (nv.swizzle[i] <= PIPE_SWIZZLE_W) {
                 nv.swizzle[i] = argb[nv.swizzle[i]];
+            }
+        }
+    } else if (view_mtl_fmt == 31u) {
+        // RG8Unorm_sRGB is promoted to R8G8B8A8_SRGB storage; enforce RG01 channel semantics.
+        static const enum pipe_swizzle rg01[] = {PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y, PIPE_SWIZZLE_0, PIPE_SWIZZLE_1};
+        for (unsigned i = 0; i < 4; ++i) {
+            if (nv.swizzle[i] <= PIPE_SWIZZLE_W) {
+                nv.swizzle[i] = rg01[nv.swizzle[i]];
             }
         }
     }
@@ -926,6 +948,8 @@ static uint32_t to_hw_addr_mode(NVMTLAddressMode m) {
     case NVMTL_ADDR_CLAMP_TO_ZERO:
     case NVMTL_ADDR_CLAMP_TO_BORDER:
         return NV9097_TEXSAMP0_ADDRESS_U_BORDER;
+    case NVMTL_ADDR_CLAMP_TO_HALF_BORDER:
+        return NV9097_TEXSAMP0_ADDRESS_U_CLAMP_OGL;
     case NVMTL_ADDR_CLAMP_TO_EDGE:
     default:
         return NV9097_TEXSAMP0_ADDRESS_U_CLAMP_TO_EDGE;
@@ -1022,7 +1046,8 @@ void nvmtl_sampler_pack_tsc(const NVMTLDeviceInfo *dev, const NVMTLSamplerDesc *
     default:
         TSC_E(out, NV9097, 1, MIP_FILTER, MIP_NONE);
         min_lod = 0.0f;
-        max_lod = 0.0f;
+        // Allow LOD > 0 when min_filter != mag_filter so HW can still select minification on mip 0.
+        max_lod = (desc->min_filter == desc->mag_filter) ? 0.0f : 0.25f;
         break;
     }
 
@@ -1031,8 +1056,19 @@ void nvmtl_sampler_pack_tsc(const NVMTLDeviceInfo *dev, const NVMTLSamplerDesc *
     } else {
         TSC_E(out, NVA097, 1, CUBEMAP_INTERFACE_FILTERING, AUTO_SPAN_SEAM);
     }
-    TSC_E(out, NVB197, 1, REDUCTION_FILTER, RED_NONE);
-    TSC_SF(out, NV9097, 1, MIP_LOD_BIAS, 0.0f);
+    switch (desc->reduction) {
+    case NVMTL_REDUCTION_MINIMUM:
+        TSC_E(out, NVB197, 1, REDUCTION_FILTER, RED_MINIMUM);
+        break;
+    case NVMTL_REDUCTION_MAXIMUM:
+        TSC_E(out, NVB197, 1, REDUCTION_FILTER, RED_MAXIMUM);
+        break;
+    default:
+        TSC_E(out, NVB197, 1, REDUCTION_FILTER, RED_NONE);
+        break;
+    }
+    // The hardware range is signed with five integer bits.
+    TSC_SF(out, NV9097, 1, MIP_LOD_BIAS, fmaxf(-16.0f, fminf(desc->lod_bias, 15.996f)));
 
     if (desc->normalized_coords) {
         TSC_E(out, NVA097, 1, FLOAT_COORD_NORMALIZATION, USE_HEADER_SETTING);
@@ -1052,22 +1088,29 @@ void nvmtl_sampler_pack_tsc(const NVMTLDeviceInfo *dev, const NVMTLSamplerDesc *
     TSC_UF(out, NV9097, 2, MAX_LOD_CLAMP, max_lod);
 
     float border_f[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    uint32_t border_u32[4] = {0u, 0u, 0u, 0u};
     bool clamp_zero = (desc->addr_u == NVMTL_ADDR_CLAMP_TO_ZERO ||
                        desc->addr_v == NVMTL_ADDR_CLAMP_TO_ZERO ||
                        desc->addr_w == NVMTL_ADDR_CLAMP_TO_ZERO);
     if (!clamp_zero) {
-        if (desc->border_color == NVMTL_BORDER_OPAQUE_BLACK) {
-            border_f[3] = 1.0f;
-        } else if (desc->border_color == NVMTL_BORDER_OPAQUE_WHITE) {
-            border_f[0] = 1.0f;
-            border_f[1] = 1.0f;
-            border_f[2] = 1.0f;
-            border_f[3] = 1.0f;
+        if (desc->border_color == NVMTL_BORDER_CUSTOM) {
+            // Integer lanes may hold arbitrary bit patterns. Only float borders have an sRGB representation.
+            memcpy(border_u32, desc->custom_border_u32, sizeof(border_u32));
+            if (!desc->integer_border) {
+                memcpy(border_f, desc->custom_border_u32, sizeof(border_f));
+            }
+        } else {
+            if (desc->border_color == NVMTL_BORDER_OPAQUE_BLACK) {
+                border_f[3] = 1.0f;
+            } else if (desc->border_color == NVMTL_BORDER_OPAQUE_WHITE) {
+                border_f[0] = 1.0f;
+                border_f[1] = 1.0f;
+                border_f[2] = 1.0f;
+                border_f[3] = 1.0f;
+            }
+            memcpy(border_u32, border_f, sizeof(border_u32));
         }
     }
-
-    uint32_t border_u32[4];
-    memcpy(border_u32, border_f, sizeof(border_u32));
 
     uint8_t srgb_r = util_format_linear_float_to_srgb_8unorm(border_f[0]);
     uint8_t srgb_g = util_format_linear_float_to_srgb_8unorm(border_f[1]);

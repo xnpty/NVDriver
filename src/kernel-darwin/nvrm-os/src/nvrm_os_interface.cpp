@@ -12,12 +12,14 @@
 #include <libkern/libkern.h>
 #include <libkern/OSAtomic.h>
 #include <libkern/OSDebug.h>
+#include <libkern/c++/OSBoolean.h>
 #include <libkern/copyio.h>
 #include <libkern/version.h>
 #include <libkern/locks.h>
 #include <libkern/sysctl.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOUserClient.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOPlatformExpert.h>
@@ -86,20 +88,101 @@ struct os_wait_queue {
     int32_t waiters;
 };
 
+struct nv_nano_timer {
+    nv_state_t *nv;
+    void *pTmrEvent;
+    thread_call_t call;
+    IOLock *lock;
+    uintptr_t generation;
+    SInt32 refs;
+};
+
 static constexpr uint32_t kWorkQueueCapacity = 256U;
 
 struct os_work_queue {
     IOSimpleLock *lock;
     thread_call_t drainCall;
     void *ring[kWorkQueueCapacity];
+    uint32_t activeTimers;
     uint32_t head;
     uint32_t tail;
     uint32_t count;
     bool draining;
-    volatile SInt32 flushing;
+    SInt32 unloadFlushes;
+    bool closing;
 };
 
 static inline bool nvrmCanSleep() { return (!ml_at_interrupt_context() && ml_get_interrupts_enabled()); }
+
+static constexpr size_t kNiceOverrideSlots = 8U;
+static thread_t sNiceOverrideThreads[kNiceOverrideSlots] {};
+
+namespace NVRMOpenRegistry {
+
+bool nvrmTaskHasHighInterleaveEntitlement() {
+    if (!nvrmCanSleep()) {
+        return false;
+    }
+    task_t task = current_task();
+    if (task == TASK_NULL) {
+        return false;
+    }
+    static constexpr const char *kKeys[] = {
+        "com.apple.private.allow-explicit-graphics-priority",
+        "com.apple.private.windowmanager",
+    };
+    for (const char *key : kKeys) {
+        OSObject *obj = IOUserClient::copyClientEntitlement(task, key);
+        const bool granted = (obj == kOSBooleanTrue);
+        OSSafeReleaseNULL(obj);
+        if (granted) {
+            return true;
+        }
+    }
+    return false;
+}
+
+int nvrmPushNiceAccessOverride() {
+    thread_t self = current_thread();
+    for (size_t i = 0; i < kNiceOverrideSlots; ++i) {
+        thread_t expected = nullptr;
+        if (__atomic_compare_exchange_n(
+                &sNiceOverrideThreads[i], &expected, self, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+void nvrmPopNiceAccessOverride(int slot) {
+    if (slot >= 0 && static_cast<size_t>(slot) < kNiceOverrideSlots) {
+        __atomic_store_n(&sNiceOverrideThreads[slot], nullptr, __ATOMIC_RELEASE);
+    }
+}
+
+} // namespace NVRMOpenRegistry
+
+static void nvrmNanoTimerTrampoline(thread_call_param_t p0, thread_call_param_t p1) {
+    auto *timer = static_cast<nv_nano_timer *>(p0);
+    NVScopedLock guard(timer->lock);
+    if (timer->generation == reinterpret_cast<uintptr_t>(p1) && timer->nv->queue) {
+        auto *queue = timer->nv->queue;
+        // RM reads adapter state before enqueueing. Keep it alive across that gap.
+        auto state = IOSimpleLockLockDisableInterrupt(queue->lock);
+        const bool admitted = !queue->closing;
+        if (admitted)
+            ++queue->activeTimers;
+        IOSimpleLockUnlockEnableInterrupt(queue->lock, state);
+        if (admitted) {
+            rm_run_nano_timer_callback(nullptr, timer->nv, timer->pTmrEvent);
+            state = IOSimpleLockLockDisableInterrupt(queue->lock);
+            --queue->activeTimers;
+            IOSimpleLockUnlockEnableInterrupt(queue->lock, state);
+        }
+    }
+    if (--timer->refs == 1)
+        IOLockWakeup(timer->lock, &timer->refs, true);
+}
 
 static void nvrmWorkQueueDrain(thread_call_param_t p0, thread_call_param_t p1) {
     (void)p1;
@@ -109,11 +192,10 @@ static void nvrmWorkQueueDrain(thread_call_param_t p0, thread_call_param_t p1) {
     }
 
     for (;;) {
-        void *rmData = nullptr;
+        void *data;
         const IOInterruptState state = IOSimpleLockLockDisableInterrupt(queue->lock);
         if (queue->count > 0) {
-            rmData = queue->ring[queue->head];
-            queue->ring[queue->head] = nullptr;
+            data = queue->ring[queue->head];
             queue->head = (queue->head + 1U) % kWorkQueueCapacity;
             queue->count--;
         } else {
@@ -123,9 +205,7 @@ static void nvrmWorkQueueDrain(thread_call_param_t p0, thread_call_param_t p1) {
         }
         IOSimpleLockUnlockEnableInterrupt(queue->lock, state);
 
-        if (rmData != nullptr) {
-            rm_execute_work_item(nullptr, rmData);
-        }
+        rm_execute_work_item(nullptr, data);
     }
 }
 
@@ -151,11 +231,20 @@ os_work_queue *allocWorkQueue() {
     return q;
 }
 
-void freeWorkQueue(os_work_queue *queue) {
+void closeWorkQueue(os_work_queue *queue) {
     if (queue == nullptr) {
         return;
     }
+    const IOInterruptState state = IOSimpleLockLockDisableInterrupt(queue->lock);
+    queue->closing = true;
+    IOSimpleLockUnlockEnableInterrupt(queue->lock, state);
     os_flush_work_queue(queue, NV_TRUE);
+}
+
+void freeWorkQueue(os_work_queue *queue) {
+    if (!queue) {
+        return;
+    }
     if (queue->drainCall != nullptr) {
         thread_call_cancel(queue->drainCall);
         thread_call_free(queue->drainCall);
@@ -170,6 +259,16 @@ void freeWorkQueue(os_work_queue *queue) {
 
 static NVRMKernelMapping *gKernelMapHead = nullptr;
 static uint32_t gDbgLevel = NV_DBG_ERRORS;
+
+// RM closes the file synchronously during restore. pmTransitionLock serializes restores across GPUs.
+static bool gFbsrReadbackComplete;
+
+NV_STATUS NVRMOpenRegistry::restorePower(NVRMOpenAdapter *adapter) {
+    gFbsrReadbackComplete = false;
+    const auto status = rm_power_management(nullptr, &adapter->nv, NV_PM_ACTION_RESUME);
+    adapter->vramPreserved = status == NV_OK && adapter->nv.preserve_vidmem_allocations && gFbsrReadbackComplete;
+    return status;
+}
 
 extern "C" {
 
@@ -203,11 +302,7 @@ void NV_API_CALL os_free_mem(void *address) {
     }
     auto *hdr = static_cast<NVRMAllocHeader *>(address) - 1;
     if (hdr->magic != kNVRMAllocMagic) {
-#ifdef DEBUG
-        NVRM_LOG("os_free_mem: corrupted magic at %p", address);
-#else
         NVRM_LOG("os_free_mem: corrupted magic");
-#endif
         return;
     }
     const uint64_t total = hdr->totalSize;
@@ -293,8 +388,24 @@ NvU32 NV_API_CALL os_get_current_process_flags(void) {
 NvBool NV_API_CALL os_is_administrator(void) { return (kauth_cred_getuid(kauth_cred_get()) == 0) ? NV_TRUE : NV_FALSE; }
 
 NvBool NV_API_CALL os_check_access(RsAccessRight accessRight) {
-    (void)accessRight;
-    return os_is_administrator();
+    const uid_t uid = kauth_cred_getuid(kauth_cred_get());
+    if (uid == 0) {
+        return NV_TRUE;
+    }
+    // macOS WindowServer runs as uid 88 (_windowserver) with IOAccelerator high-priority entitlement;
+    // permit RS_ACCESS_NICE so NVA06C_CTRL_INTERLEAVE_LEVEL_HIGH succeeds for compositor channels.
+    if (accessRight == RS_ACCESS_NICE) {
+        if (uid == 88) {
+            return NV_TRUE;
+        }
+        thread_t self = current_thread();
+        for (size_t i = 0; i < kNiceOverrideSlots; ++i) {
+            if (__atomic_load_n(&sNiceOverrideThreads[i], __ATOMIC_ACQUIRE) == self) {
+                return NV_TRUE;
+            }
+        }
+    }
+    return NV_FALSE;
 }
 
 NV_STATUS NV_API_CALL os_get_euid(NvU32 *pSecToken) {
@@ -568,7 +679,7 @@ NV_STATUS NV_API_CALL os_cond_acquire_semaphore(void *pSema) {
     if (sem == nullptr || sem->lock == nullptr) {
         return NV_ERR_INVALID_ARGUMENT;
     }
-    // Called from primary hard ISR (GPU lock trylock); must not take a sleeping mutex.
+    // The primary ISR cannot take a sleeping mutex.
     NV_STATUS st = NV_ERR_TIMEOUT_RETRY;
     const IOInterruptState state = IOSimpleLockLockDisableInterrupt(sem->lock);
     if (sem->count > 0) {
@@ -731,13 +842,79 @@ void NV_API_CALL os_wake_up(os_wait_queue *wq) {
     }
 }
 
+void NV_API_CALL nv_create_nano_timer(nv_state_t *nv, void *pTmrEvent, nv_nano_timer_t **ppTimer) {
+    if (ppTimer == nullptr) {
+        return;
+    }
+    auto *timer = static_cast<nv_nano_timer_t *>(IOMalloc(sizeof(nv_nano_timer_t)));
+    if (timer == nullptr) {
+        *ppTimer = nullptr;
+        return;
+    }
+    timer->nv = nv;
+    timer->pTmrEvent = pTmrEvent;
+    timer->refs = 1;
+    timer->generation = 0;
+    timer->lock = IOLockAlloc();
+    timer->call = timer->lock ? thread_call_allocate(nvrmNanoTimerTrampoline, timer) : nullptr;
+    if (timer->call == nullptr) {
+        if (timer->lock) {
+            IOLockFree(timer->lock);
+        }
+        IOFree(timer, sizeof(nv_nano_timer_t));
+        *ppTimer = nullptr;
+        return;
+    }
+    *ppTimer = timer;
+}
+
+void NV_API_CALL nv_start_nano_timer(nv_state_t *nv, nv_nano_timer_t *timer, NvU64 timens) {
+    (void)nv;
+    if (timer == nullptr || timer->call == nullptr) {
+        return;
+    }
+    uint64_t now = 0;
+    uint64_t deltaAbs = 0;
+    clock_get_uptime(&now);
+    nanoseconds_to_absolutetime(timens, &deltaAbs);
+    NVScopedLock guard(timer->lock);
+    // A replacement inherits the pending call's reference. A dispatched call releases its own.
+    auto generation = reinterpret_cast<thread_call_param_t>(++timer->generation);
+    if (!thread_call_enter1_delayed(timer->call, generation, now + deltaAbs)) {
+        ++timer->refs;
+    }
+}
+
+void NV_API_CALL nv_cancel_nano_timer(nv_state_t *nv, nv_nano_timer_t *timer) {
+    (void)nv;
+    if (timer) {
+        NVScopedLock guard(timer->lock);
+        ++timer->generation;
+        if (thread_call_cancel(timer->call))
+            --timer->refs;
+        // A dequeued thread call may still be waiting to acquire the timer lock.
+        while (timer->refs > 1)
+            IOLockSleep(timer->lock, &timer->refs, THREAD_UNINT);
+    }
+}
+
+void NV_API_CALL nv_destroy_nano_timer(nv_state_t *nv, nv_nano_timer_t *timer) {
+    if (timer == nullptr) {
+        return;
+    }
+    nv_cancel_nano_timer(nv, timer);
+    thread_call_free(timer->call);
+    IOLockFree(timer->lock);
+    IOFree(timer, sizeof(*timer));
+}
+
 NV_STATUS NV_API_CALL os_queue_work_item(struct os_work_queue *queue, void *pData) {
-    if (queue == nullptr || queue->lock == nullptr || queue->drainCall == nullptr) {
+    if (!pData || queue == nullptr || queue->lock == nullptr || queue->drainCall == nullptr) {
         return NV_ERR_INVALID_ARGUMENT;
     }
     bool needKick = false;
     const IOInterruptState state = IOSimpleLockLockDisableInterrupt(queue->lock);
-    if (queue->count >= kWorkQueueCapacity) {
+    if (queue->closing || queue->count >= kWorkQueueCapacity) {
         IOSimpleLockUnlockEnableInterrupt(queue->lock, state);
         return NV_ERR_INSUFFICIENT_RESOURCES;
     }
@@ -757,35 +934,47 @@ NV_STATUS NV_API_CALL os_queue_work_item(struct os_work_queue *queue, void *pDat
 }
 
 NV_STATUS NV_API_CALL os_flush_work_queue(struct os_work_queue *queue, NvBool is_unload) {
-    (void)is_unload;
     if (queue == nullptr || queue->lock == nullptr) {
         return NV_OK;
     }
-    OSCompareAndSwap(0, 1, &queue->flushing);
+    if (is_unload) {
+        __atomic_add_fetch(&queue->unloadFlushes, 1, __ATOMIC_ACQ_REL);
+    }
+    NV_STATUS status = NV_OK;
+    constexpr uint32_t kDrainWarningMs = 5000;
     uint32_t waitedMs = 0;
-    while (waitedMs < 5000U) {
+    for (;;) {
         const IOInterruptState state = IOSimpleLockLockDisableInterrupt(queue->lock);
-        const bool busy = (queue->count > 0 || queue->draining);
+        const bool busy = queue->count || queue->draining || queue->activeTimers;
+        const bool closing = queue->closing;
         IOSimpleLockUnlockEnableInterrupt(queue->lock, state);
         if (!busy) {
             break;
+        }
+        if (++waitedMs == kDrainWarningMs) {
+            NVRM_LOG("RM work queue still active after five seconds");
+            if (!closing && (!is_unload || !nvrmCanSleep())) {
+                status = NV_ERR_TIMEOUT_RETRY;
+                break;
+            }
         }
         if (!nvrmCanSleep()) {
             IODelay(1000);
         } else {
             IOSleep(1);
         }
-        waitedMs++;
     }
-    OSCompareAndSwap(1, 0, &queue->flushing);
-    return NV_OK;
+    if (is_unload) {
+        __atomic_sub_fetch(&queue->unloadFlushes, 1, __ATOMIC_ACQ_REL);
+    }
+    return status;
 }
 
 NvBool NV_API_CALL os_is_queue_flush_ongoing(struct os_work_queue *queue) {
     if (queue == nullptr) {
         return NV_FALSE;
     }
-    return (queue->flushing != 0) ? NV_TRUE : NV_FALSE;
+    return __atomic_load_n(&queue->unloadFlushes, __ATOMIC_ACQUIRE) ? NV_TRUE : NV_FALSE;
 }
 
 void *NV_API_CALL os_pci_init_handle(NvU32 domain, NvU8 bus, NvU8 slot, NvU8 function, NvU16 *vendor, NvU16 *device) {
@@ -1090,7 +1279,25 @@ NV_STATUS NV_API_CALL os_get_is_openrm(NvBool *bIsOpenRm) {
 }
 
 NvU64 NV_API_CALL os_get_max_user_va(void) { return 0x00007FFFFFFFFFFFULL; }
+static NvU32 gNvRegEnableGpuFirmware = 1;
+static NvU32 gNvRegEnableMsi = 1;
+static NvU32 gNvRegLogOnRc = NV_TRUE;
+static NvU32 gPreserveVideoMemory = NV_REG_PRESERVE_VIDEO_MEMORY_ALLOCATIONS_ENABLED;
+
+nv_parm_t nv_parms[] {
+    {const_cast<char *>("EnableGpuFirmware"), &gNvRegEnableGpuFirmware},
+    {const_cast<char *>("EnableMSI"), &gNvRegEnableMsi},
+    {const_cast<char *>(NV_REG_PRESERVE_VIDEO_MEMORY_ALLOCATIONS), &gPreserveVideoMemory},
+    {const_cast<char *>(NV_REG_RM_LOGON_RC), &gNvRegLogOnRc},
+    {nullptr, nullptr},
+};
+
 NV_STATUS NV_API_CALL os_registry_init(void) {
+    int disabled = 0;
+    if (PE_parse_boot_argn("-nvrmnopreserve", &disabled, sizeof(disabled)) ||
+        PE_parse_boot_argn("-nvnopreservevram", &disabled, sizeof(disabled))) {
+        gPreserveVideoMemory = NV_REG_PRESERVE_VIDEO_MEMORY_ALLOCATIONS_DISABLED;
+    }
     for (uint32_t i = 0; nv_parms[i].name != nullptr; ++i) {
         if (nv_parms[i].data != nullptr) {
             (void)rm_write_registry_dword(nullptr, nullptr, nv_parms[i].name, *nv_parms[i].data);
@@ -1098,27 +1305,14 @@ NV_STATUS NV_API_CALL os_registry_init(void) {
     }
     return NV_OK;
 }
-static volatile SInt32 gConsoleDisableDepth = 0;
-
 void NV_API_CALL os_disable_console_access(void) {
-    if (OSIncrementAtomic(&gConsoleDisableDepth) == 0) {
-        if (IOPlatformExpert *platform = IOService::getPlatform()) {
-            (void)platform->setConsoleInfo(nullptr, kPEDisableScreen);
-        }
+    if (NVRMOpenRegistry::disableBootConsoleForRm()) {
         os_flush_cpu_write_combine_buffer();
         IODelay(100);
     }
 }
 
-void NV_API_CALL os_enable_console_access(void) {
-    if (OSDecrementAtomic(&gConsoleDisableDepth) == 1) {
-        if (!NVRMOpenRegistry::isBootConsoleHandedOff()) {
-            if (IOPlatformExpert *platform = IOService::getPlatform()) {
-                (void)platform->setConsoleInfo(nullptr, kPEEnableScreen);
-            }
-        }
-    }
-}
+void NV_API_CALL os_enable_console_access(void) { NVRMOpenRegistry::enableBootConsoleForRm(); }
 NvBool NV_API_CALL os_is_bif_reset_supported(void *handle) {
     (void)handle;
     return NV_FALSE;
@@ -1138,12 +1332,75 @@ NvBool NV_API_CALL os_is_nvswitch_present(void) { return NV_FALSE; }
 NvBool NV_API_CALL os_supports_kernel_suspend_notifiers(void) { return NV_FALSE; }
 NvBool NV_API_CALL os_is_init_ns(void) { return NV_TRUE; }
 
+struct NVRMUserPagesPinOs {
+    uint32_t magic; // 0x55504E31 ("UPN1") - layout matches NVRMUserPagesPin
+    uint32_t reserved;
+    IOMemoryDescriptor *memory;
+    uint64_t pageCount;
+};
+
+static constexpr uint32_t kNVRMUserPinMagicOs = 0x55504E31U;
+static constexpr uint64_t kNVRMMaxPinSinglePages = 262144ULL; // 1 GiB per single pin
+static volatile SInt64 gUserPinLivePages = 0;
+
+static uint64_t userPinCapPages() {
+    static uint64_t cachedCap = 0;
+    if (cachedCap != 0) {
+        return cachedCap;
+    }
+    uint64_t memBytes = 0;
+    size_t memLen = sizeof(memBytes);
+    uint64_t cap = 262144ULL; // 1 GiB fallback
+    if (sysctlbyname("hw.memsize", &memBytes, &memLen, nullptr, 0) == 0 && memBytes > 0) {
+        const uint64_t quarter = memBytes >> 2;
+        cap = (quarter >= (1ULL << 30)) ? (quarter >> 12) : 262144ULL;
+    }
+    cachedCap = cap;
+    return cap;
+}
+
 NV_STATUS NV_API_CALL os_lock_user_pages(void *addr, NvU64 pageCount, void **pPrivate, NvU32 flags) {
-    (void)addr;
-    (void)pageCount;
-    (void)pPrivate;
-    (void)flags;
-    return NV_ERR_NOT_SUPPORTED;
+    if (addr == nullptr || pageCount == 0 || pPrivate == nullptr) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    if ((reinterpret_cast<uintptr_t>(addr) & (os_page_size - 1ULL)) != 0) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    if (pageCount > kNVRMMaxPinSinglePages) {
+        return NV_ERR_INSUFFICIENT_RESOURCES;
+    }
+    const uint64_t cap = userPinCapPages();
+    const int64_t curPinned = OSAddAtomic64(0, &gUserPinLivePages);
+    if (curPinned < 0 || static_cast<uint64_t>(curPinned) + pageCount > cap) {
+        return NV_ERR_INSUFFICIENT_RESOURCES;
+    }
+
+    const IOOptionBits dir = (flags & 1U) ? kIODirectionInOut : kIODirectionOut;
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(
+        static_cast<mach_vm_address_t>(reinterpret_cast<uintptr_t>(addr)),
+        static_cast<mach_vm_size_t>(pageCount << os_page_shift),
+        dir,
+        current_task());
+    if (md == nullptr) {
+        return NV_ERR_NO_MEMORY;
+    }
+    if (md->prepare(dir) != kIOReturnSuccess) {
+        md->release();
+        return NV_ERR_OPERATING_SYSTEM;
+    }
+
+    auto *pin = static_cast<NVRMUserPagesPinOs *>(IOMallocZero(sizeof(NVRMUserPagesPinOs)));
+    if (pin == nullptr) {
+        md->complete(dir);
+        md->release();
+        return NV_ERR_NO_MEMORY;
+    }
+    pin->magic = kNVRMUserPinMagicOs;
+    pin->memory = md;
+    pin->pageCount = pageCount;
+    OSAddAtomic64(static_cast<SInt64>(pageCount), &gUserPinLivePages);
+    *pPrivate = pin;
+    return NV_OK;
 }
 NV_STATUS NV_API_CALL os_lookup_user_io_memory(void *addr, NvU64 pageCount, NvU64 **physAddrs) {
     (void)addr;
@@ -1153,15 +1410,23 @@ NV_STATUS NV_API_CALL os_lookup_user_io_memory(void *addr, NvU64 pageCount, NvU6
 }
 NV_STATUS NV_API_CALL os_unlock_user_pages(NvU64 pageCount, void *pPrivate, NvU32 flags) {
     (void)pageCount;
-    (void)pPrivate;
     (void)flags;
-    return NV_ERR_NOT_SUPPORTED;
+    auto *pin = static_cast<NVRMUserPagesPinOs *>(pPrivate);
+    if (pin == nullptr || pin->magic != kNVRMUserPinMagicOs) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    pin->magic = 0;
+    if (pin->memory != nullptr) {
+        pin->memory->complete();
+        pin->memory->release();
+        pin->memory = nullptr;
+    }
+    OSAddAtomic64(-static_cast<SInt64>(pin->pageCount), &gUserPinLivePages);
+    IOFree(pin, sizeof(NVRMUserPagesPinOs));
+    return NV_OK;
 }
 NV_STATUS NV_API_CALL os_match_mmap_offset(void *pAllocPrivate, NvU64 offset, NvU64 *pPageIndex) {
-    (void)pAllocPrivate;
-    (void)offset;
-    (void)pPageIndex;
-    return NV_ERR_OBJECT_NOT_FOUND;
+    return NVRMOpenRegistry::matchDmaAllocMmapOffset(pAllocPrivate, offset, pPageIndex);
 }
 
 NV_STATUS NV_API_CALL os_get_smbios_header(NvU64 *pSmbsAddr) {
@@ -1214,26 +1479,118 @@ void NV_API_CALL os_free_pages_phys(NvU64 address, NvU32 size) {
     (void)address;
     (void)size;
 }
+
+struct NVFbsrFile {
+    struct Extent {
+        NvU64 base;
+        IOBufferMemoryDescriptor *memory;
+        Extent *next;
+    };
+    Extent *head;
+    NvU64 length;
+    NvU64 restored;
+    bool failed;
+
+    NV_STATUS transfer(NvU8 *buffer, NvU64 size, NvU64 offset, bool write) {
+        constexpr NvU64 window = 64ULL << 10;
+        static_assert(ANON_CHUNK_SIZE % window == 0);
+        if ((!buffer && size) || offset > INT64_MAX || size > INT64_MAX - offset || (!write && offset + size > length))
+            return NV_ERR_INVALID_ARGUMENT;
+        while (size) {
+            const NvU64 base = offset - offset % ANON_CHUNK_SIZE;
+            auto **slot = &head;
+            while (*slot && (*slot)->base < base)
+                slot = &(*slot)->next;
+            const auto within = offset % window;
+            const auto bytes = size < window - within ? size : window - within;
+            if ((!*slot || (*slot)->base != base) && write) {
+                auto *extent = static_cast<Extent *>(IOMalloc(sizeof(Extent)));
+                if (!extent)
+                    return NV_ERR_NO_MEMORY;
+                // A null task leaves the pageable memory entry unmapped between transfers.
+                extent->memory = IOBufferMemoryDescriptor::inTaskWithOptions(
+                    nullptr, kIOMemoryPageable | kIODirectionInOut, ANON_CHUNK_SIZE, PAGE_SIZE);
+                if (!extent->memory) {
+                    IOFree(extent, sizeof(Extent));
+                    return NV_ERR_NO_MEMORY;
+                }
+                extent->base = base;
+                extent->next = *slot;
+                *slot = extent;
+            }
+            if (!*slot || (*slot)->base != base) {
+                memset(buffer, 0, bytes);
+            } else {
+                auto *map = (*slot)->memory->createMappingInTask(
+                    kernel_task, 0, kIOMapAnywhere, offset - base - within, window);
+                if (!map || !map->getVirtualAddress()) {
+                    OSSafeReleaseNULL(map);
+                    return NV_ERR_NO_MEMORY;
+                }
+                auto *ptr = reinterpret_cast<NvU8 *>(map->getVirtualAddress()) + within;
+                if (write)
+                    memcpy(ptr, buffer, bytes);
+                else
+                    memcpy(buffer, ptr, bytes);
+                map->release();
+            }
+            offset += bytes;
+            buffer += bytes;
+            size -= bytes;
+        }
+        if (write && offset > length)
+            length = offset;
+        return NV_OK;
+    }
+};
+
 NV_STATUS NV_API_CALL os_allocate_temporary_file(void **ppFile, NvU64 size) {
-    (void)ppFile;
-    (void)size;
-    return NV_ERR_NOT_SUPPORTED;
+    if (!ppFile)
+        return NV_ERR_INVALID_ARGUMENT;
+    *ppFile = nullptr;
+    if (size > INT64_MAX)
+        return NV_ERR_INVALID_ARGUMENT;
+    // RM's reservation is an estimate. The unreserved save path starts at zero.
+    *ppFile = IOMallocZero(sizeof(NVFbsrFile));
+    return *ppFile ? NV_OK : NV_ERR_NO_MEMORY;
 }
-void NV_API_CALL os_close_file(void *pFile) { (void)pFile; }
+
+void NV_API_CALL os_close_file(void *pFile) {
+    auto *file = static_cast<NVFbsrFile *>(pFile);
+    if (!file)
+        return;
+    gFbsrReadbackComplete = !file->failed && file->length && file->restored == file->length;
+    while (file->head) {
+        auto *extent = file->head;
+        file->head = extent->next;
+        extent->memory->release();
+        IOFree(extent, sizeof(*extent));
+    }
+    IOFree(file, sizeof(*file));
+}
+
 NV_STATUS NV_API_CALL os_write_file(void *pFile, NvU8 *pBuffer, NvU64 size, NvU64 offset) {
-    (void)pFile;
-    (void)pBuffer;
-    (void)size;
-    (void)offset;
-    return NV_ERR_NOT_SUPPORTED;
+    auto *file = static_cast<NVFbsrFile *>(pFile);
+    if (!file)
+        return NV_ERR_INVALID_ARGUMENT;
+    // FBSR saves and restores the same contiguous stream, even across partial windows.
+    file->failed |= offset != file->length || file->restored;
+    const auto status = file->transfer(pBuffer, size, offset, true);
+    file->failed |= status != NV_OK;
+    return status;
 }
+
 NV_STATUS NV_API_CALL os_read_file(void *pFile, NvU8 *pBuffer, NvU64 size, NvU64 offset) {
-    (void)pFile;
-    (void)pBuffer;
-    (void)size;
-    (void)offset;
-    return NV_ERR_NOT_SUPPORTED;
+    auto *file = static_cast<NVFbsrFile *>(pFile);
+    if (!file)
+        return NV_ERR_INVALID_ARGUMENT;
+    const auto status = file->transfer(pBuffer, size, offset, false);
+    file->failed |= status != NV_OK || offset != file->restored;
+    if (!file->failed)
+        file->restored += size;
+    return status;
 }
+
 NV_STATUS NV_API_CALL os_open_readonly_file(const char *filename, void **ppFile) {
     (void)filename;
     (void)ppFile;

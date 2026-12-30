@@ -11,12 +11,14 @@
 #include "nvair2nir/nvair2nir.h"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace nvair {
 
+static constexpr uint32_t kMaxSectionBytes = 64u * 1024u * 1024u;
 static constexpr uint32_t kInvalidId = 0xFFFFFFFFu;
 
 enum class TypeKind : uint8_t {
@@ -118,6 +120,44 @@ enum class InstOp : uint8_t {
     Freeze,
 };
 
+enum AirCmpPredicate : uint32_t {
+    FCmpFalse = 0,
+    FCmpOeq = 1,
+    FCmpOgt = 2,
+    FCmpOge = 3,
+    FCmpOlt = 4,
+    FCmpOle = 5,
+    FCmpOne = 6,
+    FCmpOrd = 7,
+    FCmpUno = 8,
+    FCmpUeq = 9,
+    FCmpUgt = 10,
+    FCmpUge = 11,
+    FCmpUlt = 12,
+    FCmpUle = 13,
+    FCmpUne = 14,
+    FCmpTrue = 15,
+    ICmpEq = 32,
+    ICmpNe = 33,
+    ICmpUgt = 34,
+    ICmpUge = 35,
+    ICmpUlt = 36,
+    ICmpUle = 37,
+    ICmpSgt = 38,
+    ICmpSge = 39,
+    ICmpSlt = 40,
+    ICmpSle = 41,
+};
+
+enum AirConstExprOp : uint32_t {
+    ConstCast = 11,
+    ConstOldGep = 12,
+    ConstInboundsGep = 20,
+    ConstOldInrangeGep = 24,
+    ConstInrangeGep = 31,
+    ConstGep = 32,
+};
+
 enum class BinOpKind : uint8_t {
     Add = 0,
     Sub = 1,
@@ -173,6 +213,14 @@ enum class AtomicOpKind : uint8_t {
     FMin = 14,
 };
 
+// LLVM bitcode encodes acquire through seq_cst one below the in-memory AtomicOrdering values.
+enum BitcodeOrdering : uint32_t {
+    kAcquire = 3,
+    kRelease = 4,
+    kAcquireRelease = 5,
+    kSequentiallyConsistent = 6,
+};
+
 struct AirInst {
     InstOp op = InstOp::Nop;
     uint32_t result_val = kInvalidId;
@@ -218,6 +266,7 @@ struct AirFunction {
 
 struct AirModule;
 
+bool is_float_type(const AirModule &mod, uint32_t ty_id);
 const AirValue *get_value(const AirModule &mod, const AirFunction *fn, uint32_t id);
 
 enum class MdKind : uint8_t {
@@ -237,7 +286,9 @@ struct AirMetadata {
 
 struct AirParamAttr {
     uint32_t align = 0;
+    uint32_t byval_type = kInvalidId;
     uint64_t deref_bytes = 0;
+    bool is_byval = false;
     bool is_readonly = false;
     bool is_readnone = false;
     bool is_writeonly = false;
@@ -254,6 +305,9 @@ struct AirParamAttrGroup {
 struct AirModule {
     const uint8_t *source_bitcode = nullptr;
     size_t source_bitcode_size = 0;
+    bool is_raytracing_runtime = false;
+    uint32_t query_data_size = 0;
+    uint32_t query_stack_size = 0;
     std::string target_triple;
     std::string data_layout;
     std::string source_filename;
@@ -264,12 +318,14 @@ struct AirModule {
     std::unordered_map<std::string, std::vector<uint32_t>> named_metadata;
     std::unordered_map<uint32_t, uint32_t> func_const_globals;
     std::unordered_map<uint32_t, std::string> func_const_names;
+    std::vector<uint32_t> required_constants;
     std::unordered_map<uint32_t, AirParamAttrGroup> param_attr_groups;
     std::vector<std::vector<uint32_t>> param_attr_lists;
 
     uint32_t find_function(const std::string &name) const;
     AirParamAttr get_param_attr(uint32_t param_attr_id, uint32_t param_index) const;
     uint64_t type_size_bytes(uint32_t ty_id) const;
+    uint64_t function_constant_size(uint32_t ty_id) const;
     uint64_t type_align_bytes(uint32_t ty_id) const;
     uint64_t struct_field_offset(uint32_t struct_ty, uint32_t field_idx) const;
 };
@@ -277,12 +333,17 @@ struct AirModule {
 enum class ArgSemantic : uint8_t {
     Unknown = 0,
     Buffer,
-    IndirectBuffer,
+    ResourceHandle,
     Texture,
     Sampler,
     Threadgroup,
     StageInput,
     Position,
+    PatchId,
+    PatchPosition,
+    PatchInput,
+    ComputeInput,
+    PatchControlPoints,
     VertexId,
     InstanceId,
     BaseVertex,
@@ -305,12 +366,28 @@ enum class ArgSemantic : uint8_t {
     PrimitiveId,
     PointCoord,
     BarycentricCoord,
+    ColorInput,
     Layer,
     ViewportIndex,
     BufferSize,
     ObjectPayload,
     Mesh,
     MeshGridProperties,
+    RayOrigin,
+    RayDirection,
+    WorldSpaceOrigin,
+    WorldSpaceDirection,
+    WorldToObjectTransform,
+    ObjectToWorldTransform,
+    OpaquePrimitive,
+    MinDistance,
+    MaxDistance,
+    Distance,
+    GeometryId,
+    GeometryTableOffset,
+    InstanceTableOffset,
+    UserInstanceId,
+    PrimitiveData,
     Unused,
 };
 
@@ -320,12 +397,16 @@ enum class OutSemantic : uint8_t {
     PointSize,
     RenderTarget,
     Depth,
+    Stencil,
     SampleMask,
     ClipDistance,
     CullDistance,
     Layer,
     ViewportIndex,
     CullPrimitive,
+    AcceptIntersection,
+    ContinueSearch,
+    Distance,
     UserOutput,
 };
 
@@ -342,15 +423,22 @@ enum class DepthQual : uint8_t {
 };
 
 struct AirArgDesc {
+    uint32_t predicate = kInvalidId;
+    bool disabled = false;
+    bool raster_order_group = false;
     uint32_t arg_index = 0;
     ArgSemantic semantic = ArgSemantic::Unknown;
+    NVAirBindingKind binding_kind = NVAIR_BINDING_BUFFER;
     NVAirAccess access = NVAIR_ACCESS_READ;
+    bool declared_read = false;
     NVAirInterpMode interp = NVAIR_INTERP_SMOOTH;
     InterpLoc interp_loc = InterpLoc::Center;
     uint32_t location_index = 0;
     uint32_t location_global_val = kInvalidId;
+    bool has_location = false;
     uint32_t array_size = 1;
     uint32_t address_space = 0;
+    bool is_tensor = false;
     uint32_t elem_size = 0;
     uint32_t buffer_size = 0;
     uint32_t user_loc = 0;
@@ -369,6 +457,10 @@ struct AirArgDesc {
 };
 
 struct AirOutDesc {
+    uint32_t location_global_val = kInvalidId;
+    uint32_t predicate = kInvalidId;
+    bool disabled = false;
+    bool raster_order_group = false;
     uint32_t field_index = 0;
     OutSemantic semantic = OutSemantic::Unknown;
     uint32_t index = 0;
@@ -383,7 +475,19 @@ struct AirOutDesc {
     std::string type_name;
 };
 
+enum class IntersectionKind : uint8_t { None, Triangle, BoundingBox, Unsupported };
+
 struct AirEntryPoint {
+    IntersectionKind intersection = IntersectionKind::None;
+    bool instancing = false;
+    bool triangle_data = false;
+    bool world_space_data = false;
+    uint32_t max_mesh_workgroups = 0;
+    uint8_t patch_points = 0;
+    bool patch_enabled = false;
+    bool patch_quad = false;
+    std::vector<AirArgDesc> control_point_fields;
+    bool metal_instance_id = false;
     NVAirStage stage = NVAIR_STAGE_UNKNOWN;
     uint32_t func_index = kInvalidId;
     std::string name;
@@ -411,11 +515,12 @@ struct MetallibSlice {
 NVAirStatus parse_metallib_container(const uint8_t *data,
                                      size_t size,
                                      std::vector<MetallibSlice> &out_slices,
-                                     std::string &out_err);
+                                     std::string &out_err,
+                                     bool compute_hashes = false);
 
 NVAirStatus parse_llvm_bitcode(const uint8_t *data, size_t size, AirModule &out_mod, std::string &out_err);
 
-NVAirStatus decode_air_entry_points(const AirModule &mod,
+NVAirStatus decode_air_entry_points(AirModule &mod,
                                     std::vector<AirEntryPoint> &out_entries,
                                     std::string &out_err);
 
@@ -476,6 +581,14 @@ void compute_compile_cache_key(uint8_t sm,
 bool cache_load_record(const char *cache_dir, const uint8_t key[32], CacheRecord &out_rec);
 
 bool cache_store_record(const char *cache_dir, const uint8_t key[32], const CacheRecord &rec);
+
+void cache_store_record_async(const char *cache_dir,
+                              const uint8_t key[32],
+                              std::shared_ptr<const CacheRecord> rec);
+
+std::shared_ptr<const CacheRecord> cache_mem_lookup(const uint8_t key[32]);
+
+void cache_mem_insert(const uint8_t key[32], std::shared_ptr<const CacheRecord> rec);
 
 bool cache_serialize_record(const uint8_t key[32], const CacheRecord &rec, std::vector<uint8_t> &out_blob);
 

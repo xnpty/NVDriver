@@ -15,6 +15,7 @@
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOInterruptEventSource.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include <kern/thread_call.h>
 
 #include "ioaccel_abi/ioaccel_family2.hpp"
 #include "NVRMOpen/NVRMOpenKPI.h"
@@ -27,13 +28,17 @@ class NVBlockFence;
 class NVSysMemory;
 class NVMappingSnapshot;
 class NVVidMemory;
+class NVResource;
 class NVAccelerator;
+struct NVVramRetirement;
 struct NVPagingZeroRange;
 struct NVPagingLinearCopyRange;
 struct NVPagingTexBlitDesc;
 
 static constexpr uint32_t kNVStatusPageMagic = 0x4E565350U;
 static constexpr uint32_t kNVStatusPageVersion = 1U;
+static constexpr uint32_t kNVStatusPageFlagHasFallbackInfo = (1U << 0);
+static constexpr uint32_t kNVStatusPageFlagFallbackChannelActive = (1U << 1);
 
 class NVScopedLock {
 public:
@@ -74,11 +79,13 @@ struct NVSharedStatusPage {
     uint32_t channelResetGen;
     uint32_t reservedDisplayMask;
     uint32_t ptimerSeq;
-    uint32_t reserved;
+    uint32_t vramPressureTier;
     uint64_t ptimerCalibHostNs;
     uint64_t ptimerCalibGpuNs;
+    uint32_t flags;
+    uint32_t pmResumeGen;
 };
-static_assert(sizeof(NVSharedStatusPage) == 40U, "NVSharedStatusPage must be 40 bytes");
+static_assert(sizeof(NVSharedStatusPage) == 48U, "NVSharedStatusPage must be 48 bytes");
 
 class NVStatistics : public IOAccelStatistics2 {
     OSDeclareDefaultStructors(NVStatistics);
@@ -110,19 +117,23 @@ private:
     NVRMOpenAdapter *_rmAdapter = nullptr;
     NVRMGpuInfo _gpuInfo {};
     IOBufferMemoryDescriptor *_stampMem = nullptr;
-    IODMACommand *_stampDmaCmd = nullptr;
     uint32_t _stampMemSize = 0;
     NVRMMemoryHandle *_stampRmMem = nullptr;
     uint64_t _stampGpuVa = 0;
     IOBufferMemoryDescriptor *_tsPoolMem = nullptr;
-    IODMACommand *_tsPoolDmaCmd = nullptr;
     NVRMMemoryHandle *_tsPoolRmMem = nullptr;
     uint64_t _tsPoolGpuVa = 0;
     IOBufferMemoryDescriptor *_statusPageMem = nullptr;
     NVSharedStatusPage *_statusPage = nullptr;
     IOLock *_statusLock = nullptr;
     friend class NVVideoSession;
+    friend class NVResource;
+    NVResource *_bar1Resources = nullptr;
+    void redirectBar1Mappings(bool redirect);
+    friend class NVVidMemory;
+    friend struct NVVramRetirement;
     NVVideoSession *_deferredVideo = nullptr;
+    IOService *_appleAvd = nullptr;
     void deferVideoSession(NVVideoSession *session);
     bool drainVideoSessions();
     IOLock *_propertyLock = nullptr;
@@ -132,14 +143,13 @@ private:
     NVEventMachine *_eventMachine = nullptr;
     IOLock *_stampAllocLock = nullptr;
     uint64_t _stampBitmap[2] {};
+    uint32_t _stampSlotGen[kNVNumStamps] {};
     NVChannel *_stampChannels[kNVNumStamps] {};
     IOWorkLoop *_rcWorkLoop = nullptr;
     IOInterruptEventSource *_rcEventSource = nullptr;
     NVChannel *_pagingChannel = nullptr;
     IOLock *_pagingLock = nullptr;
     IOLock *_pagingUploadLock = nullptr;
-    IOBufferMemoryDescriptor *_pagingStageMem = nullptr;
-    IODMACommand *_pagingStageDma = nullptr;
     NVRMMemoryHandle *_pagingStageRm = nullptr;
     uint8_t *_pagingStageCpu = nullptr;
     uint8_t *_pagingStageBounce = nullptr;
@@ -151,43 +161,70 @@ private:
     static constexpr uint32_t kPagingRetireRingSize = 64U;
     static constexpr uint32_t kPagingRetireBatch = 4U;
     static constexpr uint32_t kPagingMaxStagedOps = 32U;
-    static constexpr uint32_t kPagingStageRingBytes = 4U << 20;
-    static constexpr uint32_t kPagingStageMaxOpBytes = 512U << 10;
+    static constexpr uint32_t kPagingStageRingBytes = 16U << 20;
+    static constexpr uint32_t kPagingStageMaxOpBytes = 4U << 20;
     static constexpr uint32_t kPagingStageAlign = 256U;
     static constexpr uint64_t kSysPagingMaxEntryBytes = 256ULL << 20;
     static constexpr uint32_t kSysPagingMaxEntries = 128U;
     static constexpr uint64_t kSysPagingMaxTotalBytes = 512ULL << 20;
     static constexpr uint32_t kSysPagingEvictBatch = 4U;
-    static constexpr uint32_t kMaxVramSlabs = 128U;
+    static constexpr uint32_t kMaxVramSlabs = 128;
     static constexpr uint64_t kVramSlabBytes = 2ULL << 20;
-    static constexpr uint64_t kVramSubAllocPageBytes = 4096ULL;
-    static constexpr uint32_t kVramSlabPages = 512U;
-    static constexpr uint32_t kWarmEmptyVramSlabs = 2U;
-    struct NVVramSlab {
-        NVRMMemoryHandle *rmMem;
-        NVRMMemoryDesc rmDesc;
-        uint64_t pagingGpuVa;
-        uint64_t usedBitmap[8];
-        uint64_t dirtyBitmap[8];
-        uint64_t scrubbingBitmap[8];
-        uint32_t usedPages;
-        uint32_t dirtyPages;
-        uint32_t scrubbingPages;
-        uint32_t initStamp;
-        uint32_t scrubStamp;
-        bool active;
-        bool initFailed;
-        bool initInFlight;
-        bool scrubInFlight;
-        bool scrubSubmitted;
-        IOAccelEvent initEvent;
+    static constexpr uint64_t kVramPageBytes = 4ULL << 10;
+    static constexpr uint64_t kVramBigPageBytes = 64ULL << 10;
+    static constexpr uint32_t kVramSlabPages = kVramSlabBytes / kVramPageBytes;
+    static constexpr uint64_t kMaxCachedVramBytes = 64ULL << 20;
+    static constexpr uint32_t kWarmEmptyVramSlabs = 8;
+    static constexpr uint64_t kWarmEmptyVramBytes = 64ULL << 20;
+    static constexpr uint32_t kScrubRanges = 16;
+    struct VramAllocation {
+        NVRMMemoryHandle *rm;
+        NVRMMemoryDesc desc;
+        uint64_t pagingVa;
+        uint64_t offset;
+        int32_t index;
     };
+    struct NVVramSlab {
+        enum class Page : uint8_t { Clean, Live, Dirty, Scrubbing };
+        VramAllocation backing;
+        uint32_t pages;
+        uint32_t live;
+        uint32_t pagingPins;
+        uint32_t dirty;
+        bool loading;
+        bool busy;
+        bool discard;
+        Page state[kVramSlabPages];
+
+        bool take(uint32_t count, VramAllocation &out);
+        uint32_t beginScrub(NVPagingZeroRange *ranges);
+        void finishScrub(bool completed);
+    };
+
+public:
+    class GpuUse {
+    public:
+        explicit GpuUse(NVAccelerator *accel);
+        ~GpuUse();
+        explicit operator bool() const { return _accel != nullptr; }
+        GpuUse(const GpuUse &) = delete;
+        GpuUse &operator=(const GpuUse &) = delete;
+
+    private:
+        NVAccelerator *_accel = nullptr;
+    };
+
+private:
+    // stop owns one use until the last callback has been detached.
+    uint32_t _gpuUsers = 1;
+    void endGpuUse();
     struct NVPagingSlot {
         NVRMMemoryHandle *rmMem;
         uint64_t gpuVa;
         uint64_t baseByteOff;
         IOAccelMemory *accelMem;
         uint64_t pagingTag;
+        uint32_t slabSlot;
         bool cachedPagingVa;
         bool cachedSysPin;
         bool trimCache;
@@ -196,12 +233,22 @@ private:
         bool active;
         uint32_t stampValue;
         uint64_t stageEndTotal;
+        NVVramSlab *scrub;
         NVPagingSlot slots[2];
     };
     NVPagingRetireOp _pagingRetireRing[kPagingRetireRingSize] {};
     uint64_t _pagingRetireHead = 0;
     uint64_t _pagingRetireTail = 0;
     uint64_t _lastPagingTag = 0;
+    struct PendingImport {
+        PendingImport *next;
+        IOAccelMemory *backing;
+        NVRMMemoryHandle *memory;
+        NVRMVASpaceHandle *vaspace;
+        uint64_t retryVa;
+    };
+    PendingImport *_pendingImports = nullptr;
+    bool drainImports();
     IOLock *_sysPagingCacheLock = nullptr;
     NVSysMemory *_sysPagingCacheHead = nullptr;
     NVSysMemory *_sysPagingCacheTail = nullptr;
@@ -214,17 +261,67 @@ private:
 #endif
     bool _sysPagingCacheEnabled = false;
     volatile uint64_t _vramAllocatedBytes = 0;
+    volatile uint64_t _idleSlabVramBytes = 0;
+    IOAccelOrphanedMemoryPool *_vidPool = nullptr;
+    uint64_t _vidPoolLimitBytes = 0;
+    uint32_t _vidPoolMaxAge = 0;
+    uint32_t _vidPoolFlushCount = 0;
     uint64_t _channelWaitEpoch = 0;
     uint32_t _totalChannelWaiters = 0;
+    uint32_t _fallbackChannelCount = 0;
     IOLock *_pmLock = nullptr;
     bool _pmQuiesced = false;
+    bool _pmSuspended = false;
+    uint32_t _pmResumeGen = 0;
+    void advancePowerGeneration();
+    uint32_t _vramLossGeneration = 0;
 
     uint64_t _ptimerCalibHostNs = 0;
     uint64_t _ptimerCalibGpuNs = 0;
     bool _ptimerSuspended = false;
 
+    // Accelerator and paging locks precede this leaf lock. Never enter RM or IOAccel while holding it.
     IOLock *_vramSlabLock = nullptr;
     NVVramSlab *_vramSlabs = nullptr;
+
+    static constexpr uint32_t kMaxWarmVasPool = 4U;
+    struct NVWarmVaspaceEntry {
+        NVRMVASpaceHandle *vaspace;
+        uint64_t stampGpuVa;
+        uint64_t tsPoolGpuVa;
+    };
+    IOLock *_vasPoolLock = nullptr;
+    NVWarmVaspaceEntry _vasPool[kMaxWarmVasPool] {};
+    uint32_t _vasPoolCount = 0;
+    thread_call_t _vasRefillCall = nullptr;
+    bool _vasRefillScheduled = false;
+    bool _vasRefillRunning = false;
+    bool _vasPoolStopping = false;
+    uint32_t _vasPoolWaiters = 0;
+
+    bool allocAndMapUserVaspace(NVWarmVaspaceEntry *out);
+    void freeWarmVaspaceEntry(const NVWarmVaspaceEntry &entry);
+    void scheduleVasPoolRefillLocked();
+    void scheduleVasPoolRefill();
+    void runVasPoolRefill();
+    void drainWarmVasPool(bool permanentStop);
+    static void vasPoolRefillTrampoline(thread_call_param_t p0, thread_call_param_t p1);
+
+    static constexpr uint32_t kMaxDeferredDispSurfs = 64U;
+    IOLock *_dispSurfLock = nullptr;
+    NVRMDisplaySurfaceHandle *_deferredDispSurfs[kMaxDeferredDispSurfs] {};
+    uint32_t _deferredDispHead = 0;
+    uint32_t _deferredDispCount = 0;
+    thread_call_t _dispSurfReaperCall = nullptr;
+    bool _dispReaperScheduled = false;
+    bool _dispReaperRunning = false;
+    bool _dispReaperStopping = false;
+    uint32_t _dispReaperWaiters = 0;
+
+    void runDispSurfReaper();
+    void drainDeferredDisplaySurfaces(bool permanentStop);
+    static void dispSurfReaperTrampoline(thread_call_param_t p0, thread_call_param_t p1);
+    static void shutdownWorker(void *arg, wait_result_t);
 
     void applyAcceleratorProperties();
     void updateDisplayProperties();
@@ -233,17 +330,29 @@ private:
     void setPtimerActive(bool active);
     void calibratePtimerLocked();
     void publishPtimerLocked(uint64_t hostNs, uint64_t gpuNs);
-    bool mapStampMemoryToGpu();
-    void unmapStampMemoryFromGpu();
-    bool initTsPoolMemory();
+    NVRMMemoryHandle *importDmaMemory(IOBufferMemoryDescriptor *mem, uint32_t cache);
+    IOBufferMemoryDescriptor *allocateDmaBuffer(uint32_t bytes,
+                                                uint32_t cache,
+                                                NVRMMemoryHandle *&handle,
+                                                uint64_t &gpuVa);
+    void destroyStampMemory();
     void destroyTsPoolMemory();
-    void sweepVramSlabScrubsLocked();
-    __attribute__((noinline)) void scrubVramSlabPages(int32_t slabIdx,
-                                                      NVRMMemoryHandle *scrubRm,
-                                                      uint64_t scrubPagingVa,
-                                                      const uint64_t scrubBitmap[8]);
-    void destroyVramSlabPool();
-    bool initPagingStageRing();
+    bool submitVramScrub(NVVramSlab &slab, const NVPagingZeroRange *ranges, uint32_t count, bool waitForSpace);
+    enum class VramResult : uint8_t { Bypass, Ready, Failed };
+    VramResult allocVram(uint64_t bytes, VramAllocation &out);
+    void returnVram(const VramAllocation &allocation, bool evicted);
+    NVVramRetirement *_pendingVram = nullptr;
+    uint32_t _retiringBatches = 0;
+    void deferVram(NVVramRetirement *record);
+    bool retireVram(NVVramRetirement *record, bool evicted);
+    bool retryVramRetirements();
+    void publishIdleSlabVramLocked();
+    bool trimVram(bool all, bool forceRetire = false, bool trimPool = true);
+    bool destroyVramSlabPool();
+    void releaseStoppedResources();
+    bool hasVramCapacity(uint64_t bytes) const;
+    IOReturn allocateVramBacking(uint64_t bytes, uint32_t flags, NVRMMemoryHandle **rm, NVRMMemoryDesc *desc);
+    void initPagingStageRing();
     void destroyPagingStageRing();
     uint32_t collectRetiredPagingOpsLocked(NVPagingRetireOp *outOps, uint32_t maxOps);
     void releasePagingRetireEntries(NVPagingRetireOp *ops, uint32_t count);
@@ -261,7 +370,8 @@ private:
                                                                        const NVPagingLinearCopyRange *ranges,
                                                                        uint32_t rangeCount,
                                                                        const IOAccelEvent *waitEv,
-                                                                       IOAccelEvent *outStampEv);
+                                                                       IOAccelEvent *outStampEv,
+                                                                       NVBlockFence *fence);
     __attribute__((noinline)) bool emitPagingLinearCopy(const NVPagingSlot &srcSlot,
                                                         const NVPagingSlot &dstSlot,
                                                         const NVPagingLinearCopyRange *ranges,
@@ -269,7 +379,8 @@ private:
                                                         bool srcIsSysmem,
                                                         bool dstIsSysmem,
                                                         const IOAccelEvent *waitEv,
-                                                        IOAccelEvent *outStampEv);
+                                                        IOAccelEvent *outStampEv,
+                                                        NVBlockFence *fence);
     __attribute__((noinline)) StagedUpload trySubmitStagedTextureUpload(IOAccelMemory *linearMem,
                                                                         IOAccelMemory *tiledMem,
                                                                         NVRMMemoryHandle *tiledVidRm,
@@ -279,7 +390,8 @@ private:
                                                                         const NVPagingTexBlitDesc *blits,
                                                                         uint32_t blitCount,
                                                                         const IOAccelEvent *waitEv,
-                                                                        IOAccelEvent *outStampEv);
+                                                                        IOAccelEvent *outStampEv,
+                                                                        NVBlockFence *fence);
     __attribute__((noinline)) bool emitPagingTextureCopy(const NVPagingSlot &linearSlot,
                                                          const NVPagingSlot &tiledSlot,
                                                          const NVPagingTexBlitDesc *blits,
@@ -288,7 +400,8 @@ private:
                                                          bool linearIsSysmem,
                                                          bool tiledIsSysmem,
                                                          const IOAccelEvent *waitEv,
-                                                         IOAccelEvent *outStampEv);
+                                                         IOAccelEvent *outStampEv,
+                                                         NVBlockFence *fence);
     void linkSysPagingLocked(NVSysMemory *sysMem, bool reused);
     void unlinkSysPagingLocked(NVSysMemory *sysMem);
     bool isSysPagingCached(NVSysMemory *sysMem);
@@ -308,9 +421,9 @@ private:
     __attribute__((noinline)) void drainStampChannelRegistry();
     void handleRcError();
     void handlePreSuspend();
-    void handlePostResume();
+    void handlePostResume(bool vramPreserved);
     static void pmPreSuspendCallback(void *context);
-    static void pmPostResumeCallback(void *context);
+    static void pmPostResumeCallback(void *context, bool vramPreserved);
     static void rcRecoveryAction(OSObject *owner, IOInterruptEventSource *sender, int count);
     static void rmCompletionCallback(void *context, uint32_t engineMask);
 
@@ -319,19 +432,28 @@ public:
     const NVRMGpuInfo &getGpuInfo() const { return _gpuInfo; }
     NVEventMachine *getEventMachine() const { return _eventMachine; }
     NVChannel *getPagingChannel() const { return _pagingChannel; }
-    NVRMMemoryHandle *getStampRmMemory() const { return _stampRmMem; }
+    NVRMMemoryHandle *getStampRmMemory() const { return _stampGpuVa ? _stampRmMem : nullptr; }
     uint32_t getStampMemSize() const { return _stampMemSize; }
     uint64_t getStampBaseGpuVa() const { return _stampGpuVa; }
     NVRMMemoryHandle *getTsPoolRmMemory() const { return _tsPoolRmMem; }
     uint32_t getTsPoolSize() const { return (_tsPoolMem != nullptr) ? kNVTsPoolSize : 0U; }
+    IOReturn acquireUserVaspace(NVRMVASpaceHandle **outVaspace, uint64_t *outStampGpuVa, uint64_t *outTsPoolGpuVa);
     uint64_t getTsPoolBaseGpuVa() const { return _tsPoolGpuVa; }
     uint8_t *getTsPoolCpuPtr() const;
     IOMemoryDescriptor *getStatusPageMem() const { return _statusPageMem; }
+    void markFallbackChannelActive();
+    void releaseFallbackChannelActive();
     uint32_t getStampOffset(int stampIndex) const;
     void *getStampCpuPtr() const;
     uint64_t getStampGpuVa(int stampIndex) const;
     int allocStampIndex(bool allowReserve = false);
     void freeStampIndex(int stampIndex);
+    uint32_t getStampSlotGen(int stampIndex) const {
+        if (stampIndex < 0 || static_cast<uint32_t>(stampIndex) >= kNVNumStamps) {
+            return 0U;
+        }
+        return __atomic_load_n(&_stampSlotGen[stampIndex], __ATOMIC_ACQUIRE);
+    }
     bool registerChannelForStamp(int stampIndex, NVChannel *channel);
     void unregisterChannelForStamp(int stampIndex, NVChannel *channel);
     NVChannel *lookupChannelForStamp(int stampIndex);
@@ -341,35 +463,23 @@ public:
     void recordChannelReset(int stampIndex);
     void notifyChannelReset();
     void writeTelemetryStats(OSDictionary *dict);
+    void recordDisplayStat(uint32_t kind);
     void scheduleRcRecovery();
     bool gpuPtimerRangeToHostTicks(uint64_t startNs, uint64_t endNs, uint64_t &startTicks, uint64_t &endTicks);
     IOAccelFenceMachine *getFenceMachine() const;
-    bool canAdmitVramAllocation(uint64_t bytes) const;
+    bool canAdmitVramAllocation(uint64_t bytes);
     void accountVramAlloc(uint64_t bytes);
     void accountVramFree(uint64_t bytes);
-    static constexpr uint64_t kVramSubAllocMaxBytes = 512ULL << 10;
+    void updateVramPressure();
+    void limitVidMemoryPool();
+    void trimVidMemoryPool(bool flushAll = false);
+    bool deferDestroyDisplaySurface(NVRMDisplaySurfaceHandle *displaySurf);
 
-    bool allocVramSubAlloc(uint64_t sizeBytes,
-                           NVRMMemoryHandle **outRmMem,
-                           NVRMMemoryDesc *outDesc,
-                           uint64_t *outOffset,
-                           uint64_t *outBlockSize,
-                           int32_t *outSlabIdx,
-                           uint64_t *outSlabPagingVa,
-                           bool *outHasZeroEv,
-                           IOAccelEvent *outZeroEv);
-    void freeVramSubAlloc(int32_t slabIdx, uint64_t offset, uint64_t size);
     bool submitPagingZero(NVVidMemory *vidMem,
                           NVRMMemoryHandle *vidRm,
                           uint64_t sizeBytes,
                           const IOAccelEvent *waitEv,
                           IOAccelEvent *outStampEv);
-    bool submitPagingZeroRanges(NVRMMemoryHandle *slabRm,
-                                uint64_t baseGpuVa,
-                                const NVPagingZeroRange *ranges,
-                                uint32_t rangeCount,
-                                uint32_t *outStampVal,
-                                IOAccelEvent *outStampEv);
     bool submitPagingCopyLinear(IOAccelMemory *srcMem,
                                 NVRMMemoryHandle *srcVidRm,
                                 uint64_t srcOff,
@@ -378,7 +488,8 @@ public:
                                 uint64_t dstOff,
                                 uint64_t length,
                                 const IOAccelEvent *waitEv,
-                                IOAccelEvent *outStampEv);
+                                IOAccelEvent *outStampEv,
+                                NVBlockFence *fence = nullptr);
     bool submitPagingCopyLinearMulti(IOAccelMemory *srcMem,
                                      NVRMMemoryHandle *srcVidRm,
                                      IOAccelMemory *dstMem,
@@ -386,7 +497,8 @@ public:
                                      const NVPagingLinearCopyRange *ranges,
                                      uint32_t rangeCount,
                                      const IOAccelEvent *waitEv,
-                                     IOAccelEvent *outStampEv);
+                                     IOAccelEvent *outStampEv,
+                                     NVBlockFence *fence = nullptr);
     bool submitPagingCopyTexture(IOAccelMemory *linearMem,
                                  IOAccelMemory *tiledMem,
                                  NVRMMemoryHandle *tiledVidRm,
@@ -395,18 +507,23 @@ public:
                                  bool linearToTiled,
                                  const IOAccelEvent *waitEv,
                                  IOAccelEvent *outStampEv,
-                                 NVRMMemoryHandle *linearVidRm = nullptr);
+                                 NVRMMemoryHandle *linearVidRm = nullptr,
+                                 NVBlockFence *fence = nullptr);
     uint64_t allocatePagingTag() { return __atomic_add_fetch(&_lastPagingTag, 1ULL, __ATOMIC_RELAXED); }
     bool drainPagingForTag(uint64_t tag, NVRMMemoryHandle *rmMem);
+    // Blocks a client thread while the GPU is quiesced for sleep. False if it did not come back.
+    bool waitForWake();
     bool drainPagingForRmMemory(NVRMMemoryHandle *rmMem) { return rmMem && drainPagingForTag(0, rmMem); }
     bool drainPagingForAccelMem(IOAccelMemory *mem);
     bool drainAllPagingOps();
-    void evictSysPagingCacheEntry(NVSysMemory *sysMem, bool closeCache);
+    bool evictSysPagingCacheEntry(NVSysMemory *sysMem, bool closeCache);
     void finishSysPagingPromotion(NVSysMemory *sysMem, IOAccelSysMemory *shadow);
     void reopenSysPagingCacheEntry(NVSysMemory *sysMem);
 
+    virtual void unwireAllVidMemory() APPLE_KEXT_OVERRIDE;
     virtual void acceleratorDidLock(const char *caller, int line) APPLE_KEXT_OVERRIDE;
     virtual void acceleratorWillUnlock(const char *caller, int line) APPLE_KEXT_OVERRIDE;
+    bool unmapImport(IOAccelMemory *backing, NVRMMemoryHandle *memory, NVRMVASpaceHandle *vaspace, uint64_t va);
     bool beginExternalMapOperation();
     void endExternalMapOperation();
     bool redirectIdleMappings(IOAccelMemory *source,
@@ -431,6 +548,7 @@ public:
     virtual IOAccelTask *createKernelGPUTask() APPLE_KEXT_OVERRIDE;
     virtual void systemWillSleep() APPLE_KEXT_OVERRIDE;
     virtual void systemDidWake() APPLE_KEXT_OVERRIDE;
+    virtual void systemWillShutdown(IOOptionBits specifier) APPLE_KEXT_OVERRIDE;
     virtual IOAccelDisplayMachine *newDisplayMachine() APPLE_KEXT_OVERRIDE;
     virtual IOAccelGLContext2 *newGLContext() APPLE_KEXT_OVERRIDE;
     virtual IOAccelCLContext2 *newCLContext() APPLE_KEXT_OVERRIDE;

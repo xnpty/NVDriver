@@ -13,6 +13,7 @@
 #include <IOKit/IOReturn.h>
 
 #ifdef __cplusplus
+class IODMACommand;
 extern "C" {
 #endif
 
@@ -20,7 +21,7 @@ extern "C" {
 #define NVRM_EXPORT __attribute__((visibility("default")))
 #endif
 
-#define NVRM_OPEN_KPI_VERSION 12U
+#define NVRM_OPEN_KPI_VERSION 18U
 
 #define NVRM_EVENT_MASK_FIFO_COMPLETE (1U << 0)
 #define NVRM_EVENT_MASK_RC_ERROR (1U << 31)
@@ -49,6 +50,19 @@ typedef enum NVRMDisplayCapability {
     NVRM_DISPLAYLESS,
     NVRM_DISPLAY_CAPABLE,
 } NVRMDisplayCapability;
+
+typedef struct NVRMZcullInfo {
+    uint32_t widthAlignPixels;
+    uint32_t heightAlignPixels;
+    uint32_t pixelSquaresByAliquots;
+    uint32_t aliquotTotal;
+    uint32_t zcullRegionByteMultiplier;
+    uint32_t zcullRegionHeaderSize;
+    uint32_t zcullSubregionHeaderSize;
+    uint32_t subregionCount;
+    uint32_t subregionWidthAlignPixels;
+    uint32_t subregionHeightAlignPixels;
+} NVRMZcullInfo;
 
 typedef struct NVRMGpuInfo {
     uint32_t kpiVersion;
@@ -83,6 +97,9 @@ typedef struct NVRMGpuInfo {
     NVRMGpuClassTable classes;
     char chipName[64];
     uint16_t chipset;
+    uint8_t rtCoreCountValid;
+    NVRMZcullInfo zcull;
+    uint32_t rtCoreCount;
 } NVRMGpuInfo;
 
 typedef struct NVRMOpenAdapter NVRMOpenAdapter;
@@ -105,6 +122,10 @@ typedef struct NVRMChannelCreateParams {
     NVRMVASpaceHandle *vaspace; // nullptr = default kernel GMMU VA space
 } NVRMChannelCreateParams;
 
+// AFFINITY and ORDERING_TICKET each contribute an eight-bit index.
+#define NVRM_INTERLOCK_ENTRIES (1U << 16)
+#define NVRM_INTERLOCK_CBUF_BYTES 64U
+
 typedef struct NVRMChannelInfo {
     uint64_t gpfifoGpuVa;
     void *gpfifoCpuAddr;
@@ -118,6 +139,7 @@ typedef struct NVRMChannelInfo {
     uint32_t pushbufDwords;
     uint32_t clsGpfifo;
     uint8_t extendedBaseSupported;
+    const bool *zcullReady;
 } NVRMChannelInfo;
 
 #define NVRM_MEM_FLAG_VIDMEM (1U << 0)
@@ -138,6 +160,7 @@ typedef struct NVRMChannelInfo {
 #define NVRM_MEM_FLAG_DEPTH_MASK (0x1FU << 10)
 #define NVRM_MEM_FLAG_BLOCK_LINEAR (1U << 15)
 #define NVRM_MEM_FLAG_SCANOUT (1U << 16)
+#define NVRM_MEM_FLAG_ALLOW_4K (1U << 17)
 
 typedef struct NVRMMemoryDesc {
     uint64_t sizeBytes;
@@ -299,11 +322,15 @@ NVRM_EXPORT IOReturn nvrm_kpi_alloc_memory(NVRMOpenAdapter *adapter,
                                            NVRMMemoryHandle **outHandle,
                                            NVRMMemoryDesc *outDesc);
 
-NVRM_EXPORT IOReturn nvrm_kpi_import_phys_memory(NVRMOpenAdapter *adapter,
-                                                 const uint64_t *pagePhysAddrs,
-                                                 uint32_t pageCount,
-                                                 uint32_t flags,
-                                                 NVRMMemoryHandle **outHandle);
+#ifdef __cplusplus
+// Successful import transfers the DMA command and the caller's prepared descriptor reference to RM.
+NVRM_EXPORT IOReturn nvrm_kpi_import_dma_memory(NVRMOpenAdapter *adapter,
+                                                IODMACommand *dma,
+                                                uint64_t *pages,
+                                                uint32_t pageCount,
+                                                uint32_t flags,
+                                                NVRMMemoryHandle **outHandle);
+#endif
 
 NVRM_EXPORT IOReturn nvrm_kpi_import_phys_memory_owned(NVRMOpenAdapter *adapter,
                                                        uint64_t *pagePhysAddrs,
@@ -311,11 +338,16 @@ NVRM_EXPORT IOReturn nvrm_kpi_import_phys_memory_owned(NVRMOpenAdapter *adapter,
                                                        uint32_t flags,
                                                        NVRMMemoryHandle **outHandle);
 
+NVRM_EXPORT bool nvrm_kpi_has_gpu_mappings(const NVRMOpenAdapter *adapter, const NVRMMemoryHandle *memory);
+
 NVRM_EXPORT void nvrm_kpi_retain_memory(NVRMMemoryHandle *handle);
 
 NVRM_EXPORT void nvrm_kpi_release_memory(NVRMOpenAdapter *adapter, NVRMMemoryHandle *handle);
 
 NVRM_EXPORT void nvrm_kpi_free_memory(NVRMOpenAdapter *adapter, NVRMMemoryHandle *handle);
+
+NVRM_EXPORT IOReturn nvrm_kpi_query_mapping_kind(
+    NVRMOpenAdapter *adapter, NVRMVASpaceHandle *vaspace, uint64_t gpuVa, uint64_t length, uint32_t *outKind);
 
 NVRM_EXPORT IOReturn nvrm_kpi_map_gpu_va(NVRMOpenAdapter *adapter,
                                          NVRMVASpaceHandle *vaspace,
@@ -343,7 +375,13 @@ NVRM_EXPORT IOReturn nvrm_kpi_channel_alloc(NVRMOpenAdapter *adapter,
 
 NVRM_EXPORT void nvrm_kpi_channel_free(NVRMOpenAdapter *adapter, NVRMChannelHandle *channel);
 
+NVRM_EXPORT IOReturn nvrm_kpi_channel_interlock(NVRMChannelHandle *channel, uint64_t *outGpuVa);
+
 NVRM_EXPORT void nvrm_kpi_channel_kick_doorbell(NVRMOpenAdapter *adapter, NVRMChannelHandle *channel, uint32_t gpPut);
+NVRM_EXPORT void nvrm_kpi_channel_kick_doorbell_ex(NVRMOpenAdapter *adapter,
+                                                   NVRMChannelHandle *channel,
+                                                   uint32_t gpPut,
+                                                   bool flushBar1);
 
 // Offline means synchronous preemption succeeded but the replacement is unavailable.
 // Any other failure leaves the previous channel's access unresolved.
@@ -401,15 +439,14 @@ NVRM_EXPORT bool nvrm_kpi_get_bar1_usage(
 NVRM_EXPORT IOReturn nvrm_kpi_get_live_telemetry(NVRMOpenAdapter *adapter, NVRMGpuTelemetry *outTelemetry);
 
 typedef void (*NVRMPmHookFn)(void *context);
+typedef void (*NVRMResumeHookFn)(void *context, bool vramPreserved);
 
 NVRM_EXPORT IOReturn nvrm_kpi_register_pm_hooks(NVRMOpenAdapter *adapter,
                                                 NVRMPmHookFn preSuspend,
-                                                NVRMPmHookFn postResume,
+                                                NVRMResumeHookFn postResume,
                                                 void *context);
 
 NVRM_EXPORT void nvrm_kpi_unregister_pm_hooks(NVRMOpenAdapter *adapter, void *context);
-
-NVRM_EXPORT IOReturn nvrm_kpi_power_suspend(NVRMOpenAdapter *adapter);
 
 NVRM_EXPORT IOReturn nvrm_kpi_power_resume(NVRMOpenAdapter *adapter);
 

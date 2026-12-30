@@ -21,6 +21,7 @@ static constexpr uint32_t make_fourcc(char a, char b, char c, char d) {
 static constexpr uint32_t kMagicMtlb = make_fourcc('M', 'T', 'L', 'B');
 static constexpr uint32_t kTagName = make_fourcc('N', 'A', 'M', 'E');
 static constexpr uint32_t kTagType = make_fourcc('T', 'Y', 'P', 'E');
+static constexpr uint32_t kTagTess = make_fourcc('T', 'E', 'S', 'S');
 static constexpr uint32_t kTagHash = make_fourcc('H', 'A', 'S', 'H');
 static constexpr uint32_t kTagMdsz = make_fourcc('M', 'D', 'S', 'Z');
 static constexpr uint32_t kTagOfft = make_fourcc('O', 'F', 'F', 'T');
@@ -65,7 +66,8 @@ static NVAirStage map_mtlb_stage(uint8_t ftype) {
 NVAirStatus parse_metallib_container(const uint8_t *data,
                                      size_t size,
                                      std::vector<MetallibSlice> &out_slices,
-                                     std::string &out_err) {
+                                     std::string &out_err,
+                                     bool compute_hashes) {
     out_slices.clear();
     if (!data || size < 88) {
         out_err = "metallib buffer smaller than 88-byte header";
@@ -97,7 +99,7 @@ NVAirStatus parse_metallib_container(const uint8_t *data,
     // FunctionListSize measures the entry table following the leading 4-byte entry count.
     const size_t fn_end = (fn_list_sz <= size - pos) ? (pos + static_cast<size_t>(fn_list_sz)) : size;
 
-    out_slices.reserve(expected_count < 4096u ? expected_count : 64u);
+    out_slices.reserve(expected_count < 65536u ? expected_count : 65536u);
 
     while (pos + 4 <= fn_end && out_slices.size() < expected_count) {
         const uint32_t group_sz = read_u32(data + pos);
@@ -145,6 +147,10 @@ NVAirStatus parse_metallib_container(const uint8_t *data,
                 slice.entry.name[len] = '\0';
             } else if (tag == kTagType && tag_sz >= 1) {
                 slice.entry.stage = map_mtlb_stage(payload[0]);
+            } else if (tag == kTagTess && tag_sz == 1) {
+                constexpr unsigned typeBits = 2;
+                slice.entry.patch_type = payload[0] & ((1u << typeBits) - 1u);
+                slice.entry.patch_points = payload[0] >> typeBits;
             } else if (tag == kTagHash && tag_sz >= 32) {
                 std::memcpy(slice.entry.sha256, payload, 32);
                 has_hash = true;
@@ -177,7 +183,7 @@ NVAirStatus parse_metallib_container(const uint8_t *data,
         slice.entry.bitcode_size = bc_len;
         slice.bitcode_ptr = data + slice.entry.bitcode_offset;
         slice.bitcode_size = static_cast<size_t>(bc_len);
-        if (!has_hash) {
+        if (compute_hashes && !has_hash) {
             nvair_sha256(slice.bitcode_ptr, slice.bitcode_size, slice.entry.sha256);
         }
         out_slices.push_back(slice);

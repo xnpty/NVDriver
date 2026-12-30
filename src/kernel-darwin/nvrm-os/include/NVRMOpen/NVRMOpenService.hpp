@@ -18,6 +18,12 @@
 
 class NVDADisplayFramebuffer;
 class NVDC;
+#pragma push_macro("NVRM")
+#ifdef NVRM
+#undef NVRM
+#endif
+class NVRM;
+#pragma pop_macro("NVRM")
 
 class NVRMOpen : public IOService {
     OSDeclareDefaultStructors(NVRMOpen);
@@ -28,6 +34,12 @@ private:
     IOPCIDevice *_pciDevice = nullptr;
     NVDADisplayFramebuffer *_framebuffers[NVKMS_KAPI_MAX_HEADS] {};
     NVDC *_agdcService = nullptr;
+#pragma push_macro("NVRM")
+#ifdef NVRM
+#undef NVRM
+#endif
+    NVRM *_nvrmBridgeService = nullptr;
+#pragma pop_macro("NVRM")
     uint32_t _fbCount = 0;
     IOLock *_displayStartLock = nullptr;
     IONotifier *_powerSourceMatchNotifier = nullptr;
@@ -36,11 +48,12 @@ private:
     bool _rmGlobalRef = false;
     bool _nvkmsRef = false;
     bool _pmInitialized = false;
+    bool _bar1Resized = false;
 
     void teardown();
     void setupPowerSourceMonitoring();
     void teardownPowerSourceMonitoring();
-    void refreshPowerSourceFromService(IOService *service, bool notifyRm);
+    void refreshPowerSourceFromService(IOService *service);
     bool probePciBars(uint32_t *outPmcBoot0, uint32_t *outPmcBoot42);
     void clearPciBars();
     bool setupInterrupts();
@@ -51,7 +64,7 @@ private:
     void populateConnectorTopology();
     void startDisplayClients(bool initial);
     void stopDisplayClients();
-    void teardownNvkmsAndDisplay();
+    bool stopAdapter(NVScopedLock &pmGuard);
     void publishGpuRegistryProperties();
 
     static bool interruptFilter(OSObject *owner, IOFilterInterruptEventSource *sender);

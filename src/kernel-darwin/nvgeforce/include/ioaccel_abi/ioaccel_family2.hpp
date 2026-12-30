@@ -431,7 +431,9 @@ public:
     virtual void notifyClient() = 0;
 
 protected:
-    uint8_t _ioaccel_opaque_IOAccelEventFence[184];
+    alignas(uint64_t) uint8_t _ioaccel_opaque_IOAccelEventFence[176];
+    uint32_t _eventFenceError;
+    uint8_t _ioaccel_tail_IOAccelEventFence[4];
 };
 static_assert(sizeof(IOAccelEventFence) == 200, "ABI sizeof mismatch for IOAccelEventFence");
 
@@ -832,6 +834,7 @@ public:
 
     void finishAllEvent();
     void pruneOrphanedMappings();
+    void clearFlags(unsigned int);
     bool redirectActiveMappings(IOAccelMemory *);
     unsigned int getPrepareCount() const;
 
@@ -839,6 +842,35 @@ protected:
     uint8_t _ioaccel_opaque_IOAccelMemory[160];
 };
 static_assert(sizeof(IOAccelMemory) == 176, "ABI sizeof mismatch for IOAccelMemory");
+
+// IOAccelConfig capability bits, mirrored in the accelerator's flags word.
+static constexpr uint32_t kAccelConfigReuseVidMemory = 1U << 28;
+static constexpr uint32_t kAccelConfigKeepVidMappings = 1U << 29;
+// IOAccelMemory::clearFlags() arguments.
+static constexpr uint32_t kAccelMemReusable = 1U << 0;
+static constexpr uint32_t kAccelMemKeepMappings = 1U << 1;
+
+// Embedded in IOGraphicsAccelerator2 once for system memory and once for video memory. Its first member is the vtable.
+class IOAccelOrphanedMemoryPool {
+public:
+    void pruneReusableOrphanedMemory();
+
+    void *_vtable;
+    IOGraphicsAccelerator2 *_accel;
+    uint32_t _maxAge; // In collector ticks; 0 expires at once.
+    uint8_t _opaque0[52];
+    uint64_t _limitBytes;
+    uint64_t _reusableBytes;
+    uint8_t _opaque1[16];
+
+    IOAccelOrphanedMemoryPool() = delete;
+};
+static_assert(sizeof(IOAccelOrphanedMemoryPool) == 0x68, "ABI sizeof mismatch for IOAccelOrphanedMemoryPool");
+static_assert(__builtin_offsetof(IOAccelOrphanedMemoryPool, _maxAge) == 0x10, "ABI offset mismatch");
+static_assert(__builtin_offsetof(IOAccelOrphanedMemoryPool, _limitBytes) == 0x48, "ABI offset mismatch");
+static constexpr size_t kAccelSysPoolOff = 0xB60;
+static constexpr size_t kAccelVidPoolOff = 0xBC8;
+static constexpr size_t kAccelConfigFlagsOff = 0xC90;
 
 class IOAccelSysMemory : public IOAccelMemory {
     OSDeclareAbstractStructors(IOAccelSysMemory);

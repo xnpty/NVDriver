@@ -5,13 +5,16 @@
 // Copyright © 2026 lzhoang2801. All rights reserved.
 //
 
-#include "air_nir_bridge.hpp"
+#include "air_to_nir_internal.hpp"
+#include "../../nv_device_profile.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <tuple>
@@ -27,6 +30,41 @@
 
 namespace nvair {
 
+static bool nvair_mem_vectorize_cb(unsigned align_mul,
+                                   unsigned align_offset,
+                                   unsigned bit_size,
+                                   unsigned num_components,
+                                   int64_t hole_size,
+                                   nir_intrinsic_instr *low,
+                                   nir_intrinsic_instr *high,
+                                   void *cb_data) {
+    (void)high;
+    if (hole_size > 0 || align_mul == 0u || (align_mul & (align_mul - 1u)) != 0u) {
+        return false;
+    }
+    if (bit_size > 64u || (num_components > 4u && (num_components & (num_components - 1u)) != 0u)) {
+        return false;
+    }
+    if (nir_intrinsic_has_access(low) &&
+        (nir_intrinsic_access(low) & (ACCESS_VOLATILE | ACCESS_COHERENT)) != 0u) {
+        return false;
+    }
+    unsigned max_bytes = 16u;
+    if (low->intrinsic == nir_intrinsic_ldc_nv || low->intrinsic == nir_intrinsic_ldcx_nv) {
+        max_bytes = 8u;
+    }
+    unsigned combined_align = nir_combined_align(align_mul, align_offset);
+    const uint32_t max_buf_align = cb_data ? *static_cast<const uint32_t *>(cb_data) : 0u;
+    if (max_buf_align != 0u &&
+        (low->intrinsic == nir_intrinsic_load_global || low->intrinsic == nir_intrinsic_load_global_constant ||
+         low->intrinsic == nir_intrinsic_store_global || low->intrinsic == nir_intrinsic_load_ssbo ||
+         low->intrinsic == nir_intrinsic_store_ssbo)) {
+        combined_align = std::min<unsigned>(combined_align, max_buf_align);
+    }
+    const unsigned byte_load = num_components * (bit_size / 8u);
+    return byte_load > 0u && byte_load <= combined_align && byte_load <= max_bytes;
+}
+
 static void preprocess_air_nir(nir_shader *nir, const nak_compiler *nak) {
     if (!nir->info.uses_memory_barrier) {
         nak_preprocess_nir(nir, nak);
@@ -35,7 +73,9 @@ static void preprocess_air_nir(nir_shader *nir, const nak_compiler *nak) {
 
     // AIR already addresses memory explicitly. NAK's two deref-based barrier passes must precede explicit I/O.
     nir_function_impl *entry = nir_shader_get_entrypoint(nir);
+#ifndef NDEBUG
     nir_validate_ssa_dominance(nir, "before AIR preprocessing");
+#endif
     nir_lower_io_vars_to_temporaries(nir, entry, nir_var_shader_out);
     nir_lower_tex_options tex {};
     tex.lower_txd_3d = true;
@@ -109,18 +149,142 @@ ResultHolder *alloc_error_result(NVAirStatus status, uint8_t sm, const std::stri
     return h;
 }
 
-void fill_pub_from_cache(ResultHolder *h, const nvair::CacheRecord &rec, const uint8_t key[32]) {
+void fill_pub_from_cache(ResultHolder *h, const std::shared_ptr<const nvair::CacheRecord> &rec, const uint8_t key[32]) {
+    nvair::apply_cache_record(*rec, h->pub);
+    std::memcpy(h->pub.cache_key, key, 32);
+    h->pub.cache_hit = true;
+    h->cached_rec = rec;
+    h->pub.code = rec->code.empty() ? nullptr : rec->code.data();
+    h->pub.code_size = static_cast<uint32_t>(rec->code.size());
+    h->pub.rodata = rec->rodata.empty() ? nullptr : rec->rodata.data();
+    h->pub.rodata_size = static_cast<uint32_t>(rec->rodata.size());
+    h->pub.asm_str = rec->asm_str.empty() ? nullptr : rec->asm_str.c_str();
+}
+
+void fill_pub_from_cache(ResultHolder *h, nvair::CacheRecord &&rec, const uint8_t key[32]) {
     nvair::apply_cache_record(rec, h->pub);
     std::memcpy(h->pub.cache_key, key, 32);
     h->pub.cache_hit = true;
-    h->code = rec.code;
-    h->rodata = rec.rodata;
-    h->asm_str = rec.asm_str;
+    h->code = std::move(rec.code);
+    h->rodata = std::move(rec.rodata);
+    h->asm_str = std::move(rec.asm_str);
     h->pub.code = h->code.empty() ? nullptr : h->code.data();
     h->pub.code_size = static_cast<uint32_t>(h->code.size());
     h->pub.rodata = h->rodata.empty() ? nullptr : h->rodata.data();
     h->pub.rodata_size = static_cast<uint32_t>(h->rodata.size());
     h->pub.asm_str = h->asm_str.empty() ? nullptr : h->asm_str.c_str();
+}
+
+static bool has_sub4_unaligned_global_access(nir_shader *nir) {
+    bool found = false;
+    nir_foreach_function_impl(impl, nir) {
+        nir_foreach_block(blk, impl) {
+            nir_foreach_instr(instr, blk) {
+                if (instr->type != nir_instr_type_intrinsic) {
+                    continue;
+                }
+                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                unsigned bytes = 0u;
+                switch (intr->intrinsic) {
+                case nir_intrinsic_load_global:
+                case nir_intrinsic_load_global_constant:
+                case nir_intrinsic_load_ssbo:
+                    bytes = (intr->def.num_components * intr->def.bit_size) / 8u;
+                    break;
+                case nir_intrinsic_store_global:
+                case nir_intrinsic_store_ssbo:
+                    bytes = (intr->src[0].ssa->num_components * intr->src[0].ssa->bit_size) / 8u;
+                    break;
+                default:
+                    continue;
+                }
+                const uint32_t align = nir_combined_align(nir_intrinsic_align_mul(intr),
+                                                          nir_intrinsic_align_offset(intr));
+                if (align < 4u && bytes > align) {
+                    found = true;
+                    return true;
+                }
+            }
+        }
+    }
+    return found;
+}
+
+static nir_mem_access_size_align sub4_global_access_size_align_cb(nir_intrinsic_op intrin,
+                                                                  uint8_t bytes,
+                                                                  uint8_t bit_size,
+                                                                  uint32_t align_mul,
+                                                                  uint32_t align_offset,
+                                                                  bool offset_is_const,
+                                                                  enum gl_access_qualifier access,
+                                                                  const void *cb_data) {
+    (void)offset_is_const;
+    (void)access;
+    (void)cb_data;
+    const uint32_t align = nir_combined_align(align_mul, align_offset);
+    nir_mem_access_size_align r {};
+    r.shift = nir_mem_access_shift_method_scalar;
+    if (align < 4u && bytes > align) {
+        const uint32_t bytes_pow2 = nir_intrinsic_infos[intrin].has_dest
+                                        ? util_next_power_of_two(bytes)
+                                        : (1u << (util_last_bit(bytes) - 1u));
+        const uint32_t chunk_bytes = std::min<uint32_t>(std::min<uint32_t>(bytes_pow2, align), 4u);
+        r.num_components = 1u;
+        r.bit_size = static_cast<uint8_t>(chunk_bytes * 8u);
+        r.align = static_cast<uint16_t>(chunk_bytes);
+        return r;
+    }
+    const uint8_t comps = (bit_size >= 8u && (bytes % (bit_size / 8u)) == 0u)
+                              ? static_cast<uint8_t>(bytes / (bit_size / 8u))
+                              : 1u;
+    r.num_components = comps;
+    r.bit_size = bit_size;
+    r.align = static_cast<uint16_t>(std::min<uint32_t>(align ? align : 1u, 32768u));
+    return r;
+}
+
+static bool split_wide_global_nv_load(nir_builder *b, nir_intrinsic_instr *intr, void *) {
+    if (intr->intrinsic != nir_intrinsic_load_global_nv || intr->def.bit_size < 8u) {
+        return false;
+    }
+    const unsigned bytes = (intr->def.bit_size / 8u) * intr->def.num_components;
+    const uint32_t align_mul = nir_intrinsic_has_align_mul(intr) ? nir_intrinsic_align_mul(intr) : 1u;
+    const uint32_t align_off = nir_intrinsic_has_align_offset(intr) ? nir_intrinsic_align_offset(intr) : 0u;
+    const uint32_t eff_mul = (align_mul != 0u) ? align_mul : 1u;
+    const uint32_t eff_off = align_off % eff_mul;
+    const uint32_t align = nir_combined_align(eff_mul, eff_off);
+    if (bytes == 0u || bytes > NIR_MAX_VEC_COMPONENTS * sizeof(uint64_t) ||
+        (bytes <= align && bytes <= 16u && util_is_power_of_two_nonzero(bytes))) {
+        return false;
+    }
+
+    b->cursor = nir_before_instr(&intr->instr);
+    const int base = nir_intrinsic_has_base(intr) ? nir_intrinsic_base(intr) : 0;
+    const auto access = nir_intrinsic_has_access(intr) ? nir_intrinsic_access(intr) : static_cast<gl_access_qualifier>(0);
+    nir_def *pieces[NIR_MAX_VEC_COMPONENTS * sizeof(uint64_t)];
+    unsigned piece_count = 0u;
+    unsigned off = 0u;
+    while (off < bytes) {
+        const unsigned rem = bytes - off;
+        const uint32_t piece_align = nir_combined_align(eff_mul, (eff_off + off) % eff_mul);
+        unsigned chunk = std::min<unsigned>(std::min<unsigned>(16u, piece_align), 1u << (util_last_bit(rem) - 1u));
+        if (chunk == 0u) {
+            chunk = 1u;
+        }
+        const unsigned pcomps = (chunk >= 4u) ? (chunk / 4u) : 1u;
+        const unsigned pbits = (chunk >= 4u) ? 32u : (chunk * 8u);
+        _nir_load_global_nv_indices idx {};
+        idx.access = access;
+        idx.base = base + static_cast<int>(off);
+        idx.align_mul = chunk;
+        idx.align_offset = 0u;
+        pieces[piece_count++] =
+            _nir_build_load_global_nv(b, pcomps, pbits, intr->src[0].ssa, intr->src[1].ssa, intr->src[2].ssa, idx);
+        off += chunk;
+    }
+    nir_def_replace(
+        &intr->def, nir_extract_bits(b, pieces, piece_count, 0u, intr->def.num_components, intr->def.bit_size));
+    return true;
 }
 
 bool lower_nvair_sysval_intrin(nir_builder *b, nir_intrinsic_instr *intrin, void *cb_data) {
@@ -331,19 +495,23 @@ mesa_shader_stage to_mesa_stage(NVAirStage st) {
     }
 }
 
-static bool can_pair_threadgroups(nir_shader *nir) {
+static uint8_t analyze_grid_only_threadgroups(nir_shader *nir) {
     if (nir->info.stage != MESA_SHADER_COMPUTE ||
         !nir->info.workgroup_size_variable ||
         nir->info.workgroup_size[0] < 64u ||
-        nir->info.shared_size != 0u) {
-        return false;
+        nir->info.shared_size != 0u ||
+        nir->info.uses_memory_barrier) {
+        return 0u;
     }
     // Check before lowering global IDs into group and lane operations. Reject all other group observations.
+    // Bit 0 (1): strict pair-up eligible (combineThreadgroups for <=32-thread CTAs).
+    // Bit 1 (2): broad grid-only split eligible (splitLargeThreadgroups for oversized >128-thread CTAs).
     bool global_id = false;
+    bool strict_pair_ok = true;
     nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
         nir_foreach_instr(instr, block) {
             if (instr->type == nir_instr_type_tex && nir_tex_instr_has_implicit_derivative(nir_instr_as_tex(instr))) {
-                return false;
+                return 0u;
             }
             if (instr->type != nir_instr_type_intrinsic) {
                 continue;
@@ -355,28 +523,41 @@ static bool can_pair_threadgroups(nir_shader *nir) {
                 break;
             case nir_intrinsic_ldc_nv:
                 break;
+            case nir_intrinsic_load_ubo:
+            case nir_intrinsic_bindless_image_size:
+            case nir_intrinsic_bindless_image_samples:
+            case nir_intrinsic_load_scratch:
+            case nir_intrinsic_store_scratch:
+                strict_pair_ok = false;
+                break;
             case nir_intrinsic_load_deref:
             case nir_intrinsic_store_deref: {
                 const auto *deref = nir_src_as_deref(intrin->src[0]);
                 if (!deref || deref->modes != nir_var_function_temp) {
-                    return false;
+                    return 0u;
                 }
                 [[fallthrough]];
             }
+            case nir_intrinsic_bindless_image_load:
+                strict_pair_ok = false;
+                [[fallthrough]];
             case nir_intrinsic_bindless_image_store:
             case nir_intrinsic_load_global:
             case nir_intrinsic_load_global_constant:
             case nir_intrinsic_store_global:
                 if (nir_intrinsic_access(intrin) & (ACCESS_COHERENT | ACCESS_VOLATILE)) {
-                    return false;
+                    return 0u;
                 }
                 break;
             default:
-                return false;
+                return 0u;
             }
         }
     }
-    return global_id;
+    if (!global_id) {
+        return 0u;
+    }
+    return strict_pair_ok ? 3u : 2u;
 }
 
 static void group_shared_copies(nir_function_impl *impl) {
@@ -384,13 +565,22 @@ static void group_shared_copies(nir_function_impl *impl) {
     nir_foreach_block(block, impl) {
         nir_instr *stores[4];
         unsigned count = 0;
+        auto flush_group = [&]() {
+            if (count >= 2u) {
+                nir_instr *anchor = stores[count - 1u];
+                for (unsigned i = 0; i + 1u < count; ++i) {
+                    progress |= nir_instr_move(nir_before_instr(anchor), stores[i]);
+                }
+            }
+            count = 0u;
+        };
         // Global and shared addresses are disjoint. Keep both memory orders and stop at any other effect.
-        nir_foreach_instr(instr, block) {
+        nir_foreach_instr_safe(instr, block) {
             if (instr->type == nir_instr_type_alu || instr->type == nir_instr_type_load_const) {
                 continue;
             }
             if (instr->type != nir_instr_type_intrinsic) {
-                count = 0;
+                flush_group();
                 continue;
             }
             const auto *intr = nir_instr_as_intrinsic(instr);
@@ -402,24 +592,22 @@ static void group_shared_copies(nir_function_impl *impl) {
             if (intr->intrinsic != nir_intrinsic_store_shared ||
                 nir_intrinsic_access(intr) ||
                 !nir_def_is_intrinsic(intr->src[0].ssa)) {
-                count = 0;
+                flush_group();
                 continue;
             }
             const auto *load = nir_def_as_intrinsic(intr->src[0].ssa);
             if ((load->intrinsic != nir_intrinsic_load_global &&
                  load->intrinsic != nir_intrinsic_load_global_constant) ||
                 (nir_intrinsic_access(load) & (ACCESS_VOLATILE | ACCESS_COHERENT))) {
-                count = 0;
+                flush_group();
                 continue;
             }
             stores[count++] = instr;
             if (count == std::size(stores)) {
-                for (unsigned i = 0; i + 1 < count; ++i) {
-                    progress |= nir_instr_move(nir_before_instr(instr), stores[i]);
-                }
-                count = 0;
+                flush_group();
             }
         }
+        flush_group();
     }
     nir_progress(progress, impl, nir_metadata_control_flow);
 }
@@ -500,12 +688,316 @@ static bool resolve_compute_workgroup(AirEntryPoint &entry, const NVAirCompileOp
     return count && (!entry.max_threads_per_threadgroup || count <= entry.max_threads_per_threadgroup);
 }
 
+static bool validate_constants(const AirModule &mod, const NVAirCompileOptions *opts) {
+    for (const auto &[gid, index] : mod.func_const_globals) {
+        const auto *global = get_value(mod, nullptr, gid);
+        if (!global)
+            return false;
+        const auto name_it = mod.func_const_names.find(gid);
+        const std::string *fc_name =
+            (name_it != mod.func_const_names.end() && !name_it->second.empty()) ? &name_it->second : nullptr;
+        bool found = false;
+        for (uint32_t n = 0; opts && n < opts->num_function_constants; ++n) {
+            const auto &fc = opts->function_constants[n];
+            const bool matches = fc.is_named
+                                     ? (fc_name && fc_name->size() < sizeof(fc.name) &&
+                                        std::strncmp(fc.name, fc_name->c_str(), sizeof(fc.name)) == 0)
+                                     : (fc.index == index);
+            if (!matches)
+                continue;
+            const uint64_t expected = mod.function_constant_size(global->global_elem_type);
+            if (found || !fc.byte_size || fc.byte_size > sizeof(fc.data) ||
+                (expected > 0u && expected <= sizeof(fc.data) && fc.byte_size != expected))
+                return false;
+            found = true;
+        }
+        if (!found && std::find(mod.required_constants.begin(), mod.required_constants.end(), gid) !=
+                          mod.required_constants.end())
+            return false;
+    }
+    return true;
+}
+
+static bool assign_vertex_locations(const AirModule &mod, AirEntryPoint &entry) {
+    const auto function = mod.functions[entry.func_index].func_type_id;
+    if (function >= mod.types.size() || mod.types[function].ret_type >= mod.types.size())
+        return false;
+    const auto &result = mod.types[mod.types[function].ret_type];
+    const bool grouped = result.kind == TypeKind::Struct && result.fields.size() == entry.outputs.size();
+    std::array<bool, MAX_VARYING> used {};
+    // Reserve explicit spans first so a later declaration cannot split an automatic array.
+    for (bool explicitLocation : {true, false}) {
+        for (size_t field = 0; field < entry.outputs.size(); ++field) {
+            auto &out = entry.outputs[field];
+            if (out.disabled ||
+                out.semantic != OutSemantic::UserOutput ||
+                out.has_explicit_location != explicitLocation)
+                continue;
+            const size_t count = grouped ? agg_leaf_count(mod, result.fields[field]) : 1;
+            if (!count || count > used.size())
+                return false;
+            if (!explicitLocation) {
+                auto first = std::search_n(used.begin(), used.end(), count, false);
+                if (first == used.end())
+                    return false;
+                out.user_loc = static_cast<uint32_t>(first - used.begin());
+            }
+            if (out.user_loc > used.size() - count)
+                return false;
+            for (size_t i = 0; i < count; ++i) {
+                if (used[out.user_loc + i])
+                    return false;
+                used[out.user_loc + i] = true;
+            }
+        }
+    }
+    return true;
+}
+
+static bool specialize_interface(const AirModule &mod, AirEntryPoint &entry, const NVAirCompileOptions *opts) {
+    if (!validate_constants(mod, opts))
+        return false;
+    std::unordered_map<uint32_t, std::vector<uint8_t>> globals;
+    std::unordered_set<uint32_t> defined, unresolved;
+    bool evaluated = false;
+    auto read = [&](uint32_t id, uint32_t &value) {
+        if (id == kInvalidId)
+            return true;
+        if (!evaluated) {
+            evaluate_air_globals(mod, opts, globals, defined, &unresolved);
+            evaluated = true;
+        }
+        auto it = globals.find(id);
+        if (it == globals.end() || unresolved.count(id) || it->second.empty() || it->second.size() > sizeof(value))
+            return false;
+        value = 0;
+        std::memcpy(&value, it->second.data(), it->second.size());
+        return true;
+    };
+    auto resolve = [&](auto &field, uint32_t &slot) {
+        uint32_t enabled = 1;
+        if (!read(field.predicate, enabled))
+            return false;
+        field.disabled = !enabled;
+        if (!field.disabled && !read(field.location_global_val, slot))
+            return false;
+        field.location_global_val = kInvalidId;
+        return true;
+    };
+    for (auto &arg : entry.args)
+        if (!resolve(arg, arg.location_index))
+            return false;
+    for (auto &attr : entry.control_point_fields)
+        if (!resolve(attr, attr.location_index))
+            return false;
+    for (auto &out : entry.outputs)
+        if (!resolve(out, out.index))
+            return false;
+    return entry.stage != NVAIR_STAGE_VERTEX || assign_vertex_locations(mod, entry);
+}
+
+static bool localize_mesh_offset(nir_builder *b, nir_intrinsic_instr *intrin, void *) {
+    if ((intrin->intrinsic != nir_intrinsic_store_per_vertex_output &&
+         intrin->intrinsic != nir_intrinsic_store_per_primitive_output) ||
+        nir_intrinsic_io_semantics(intrin).num_slots != 1 ||
+        !nir_src_is_const(intrin->src[2]) ||
+        nir_src_as_uint(intrin->src[2]) != 0)
+        return false;
+    // Keep the single-slot offset inside the control flow cloned for each warp.
+    b->cursor = nir_before_instr(&intrin->instr);
+    nir_src_rewrite(&intrin->src[2], nir_imm_int(b, 0));
+    return true;
+}
+
+// NIR and NAK can eliminate even a volatile load. Keep its full value live through a private per-lane store
+// after scratch promotion, unless an unconditional store already consumes it.
+static bool lower_ordered_reads(nir_shader *shader, uint32_t limit) {
+    auto *impl = nir_shader_get_entrypoint(shader);
+    nir_builder b = nir_builder_create(impl);
+    constexpr uint32_t alignment = sizeof(uint64_t);
+    const uint64_t offset = (uint64_t(shader->scratch_size) + alignment - 1) & ~uint64_t(alignment - 1);
+    bool progress = false;
+    nir_foreach_block(block, impl) {
+        nir_foreach_instr_safe(ins, block) {
+            if (ins->type != nir_instr_type_intrinsic || nir_instr_as_intrinsic(ins)->intrinsic != nir_intrinsic_use)
+                continue;
+            auto *value = nir_instr_as_intrinsic(ins)->src[0].ssa;
+            b.cursor = nir_instr_remove(ins);
+            progress = true;
+            bool stored = false;
+            nir_foreach_use(src, value) {
+                auto *user = nir_src_use_instr(src);
+                if (user->block != block || user->type != nir_instr_type_intrinsic)
+                    continue;
+                auto *op = nir_instr_as_intrinsic(user);
+                if ((op->intrinsic == nir_intrinsic_store_global || op->intrinsic == nir_intrinsic_store_shared) &&
+                    src == &op->src[0] &&
+                    nir_intrinsic_write_mask(op) == nir_component_mask(value->num_components)) {
+                    // A later overlapping store must not erase this use during vectorization.
+                    nir_intrinsic_set_access(
+                        op, static_cast<gl_access_qualifier>(nir_intrinsic_access(op) | ACCESS_KEEP_SCALAR));
+                    stored = true;
+                    break;
+                }
+            }
+            if (stored)
+                continue;
+            const auto end = offset + (value->bit_size == 64 ? sizeof(uint64_t) : sizeof(uint32_t));
+            if (end > limit)
+                return false;
+            shader->scratch_size = std::max(shader->scratch_size, static_cast<uint32_t>(end));
+            // Already-lowered stores cannot be merged when successive reads share this slot.
+            _nir_store_scratch_nv_indices idx {};
+            idx.align_mul = alignment;
+            auto *addr = nir_imm_int(&b, static_cast<int>(offset));
+            auto *zero = nir_imm_int(&b, 0);
+            for (unsigned i = 0; i < value->num_components; ++i) {
+                auto *lane = nir_channel(&b, value, i);
+                auto *word = lane->bit_size == 64 ? nir_unpack_64_2x32(&b, lane) : nir_u2u32(&b, lane);
+                _nir_build_store_scratch_nv(&b, word, addr, zero, idx);
+            }
+        }
+    }
+    nir_progress(progress, impl, nir_metadata_control_flow);
+    return true;
+}
+
+static void emit_fragment_ticket(nir_builder *b, bool release) {
+    constexpr auto modes = static_cast<nir_variable_mode>(nir_var_image | nir_var_mem_global | nir_var_mem_ssbo);
+    if (release)
+        nir_scoped_memory_barrier(b, SCOPE_DEVICE, NIR_MEMORY_RELEASE, modes);
+
+    auto *active = nir_ballot(b, 1, NAK_SUBGROUP_SIZE, nir_inot(b, nir_is_helper_invocation(b, 1)));
+    auto *leader = nir_ieq(b, nir_load_subgroup_invocation(b), nir_ufind_msb(b, active));
+    auto *guard = nir_push_if(b, leader);
+    _nir_load_sysval_nv_indices sys {};
+    sys.base = NAK_SV_AFFINITY;
+    sys.access = ACCESS_CAN_REORDER;
+    auto *affinity = _nir_build_load_sysval_nv(b, 32, sys);
+    sys.base = NAK_SV_ORDERING_TICKET;
+    sys.access = static_cast<gl_access_qualifier>(0);
+    auto *ticket = _nir_build_load_sysval_nv(b, 32, sys);
+
+    // Each GPC owns 256 counters. The upper half advances when the last warp in a tile retires.
+    constexpr unsigned tickets = UINT8_MAX + 1u;
+    auto *gpc = nir_iand_imm(b, affinity, UINT8_MAX);
+    auto *index = nir_iadd(b, nir_imul_imm(b, gpc, tickets), nir_iand_imm(b, ticket, UINT8_MAX));
+    auto *base = emit_ldc(b, 1, 64, NV_FRAGMENT_INTERLOCK_CBUF_INDEX, nir_imm_int(b, 0), alignof(uint64_t));
+    auto *slot = nir_iadd(b, base, nir_u2u64(b, nir_imul_imm(b, index, sizeof(uint32_t))));
+    auto *counter = nir_iadd_imm(b, slot, sizeof(uint16_t));
+    auto *expected = nir_ushr_imm(b, ticket, 16);
+    auto *wait = nir_push_loop(b);
+    auto *current = nir_load_global(b, 1, 16, counter, ACCESS_VOLATILE, alignof(uint16_t));
+    nir_break_if(b, nir_ieq(b, expected, nir_u2u32(b, current)));
+    nir_pop_loop(b, wait);
+    if (release) {
+        constexpr unsigned step = 2u * tickets;
+        constexpr unsigned progress = UINT16_MAX & ~(step - 1u);
+        auto *increment = nir_iadd_imm(b, nir_iand_imm(b, ticket, progress), step);
+        nir_global_atomic(b, 32, slot, increment, ACCESS_COHERENT, nir_atomic_op_iadd);
+    }
+    nir_pop_if(b, guard);
+    if (!release)
+        nir_scoped_memory_barrier(b, SCOPE_DEVICE, NIR_MEMORY_ACQUIRE, modes);
+}
+
+static bool lower_fragment_interlock(nir_shader *shader) {
+    auto *impl = nir_shader_get_entrypoint(shader);
+    auto b = nir_builder_create(impl);
+    nir_variable *discard = nullptr;
+    std::vector<nir_intrinsic_instr *> writes;
+    if (shader->info.fs.uses_discard) {
+        // Keep a real lane available for ticket retirement even if divergent branches discard the entire warp.
+        discard = nir_local_variable_create(impl, glsl_bool_type(), "discard");
+        b.cursor = nir_before_impl(impl);
+        nir_store_var(&b, discard, nir_imm_bool(&b, false), 1);
+    }
+    nir_foreach_block(block, impl) {
+        nir_foreach_instr_safe(ins, block) {
+            if (ins->type == nir_instr_type_jump) {
+                auto type = nir_instr_as_jump(ins)->type;
+                if (type == nir_jump_halt || type == nir_jump_return)
+                    return false;
+            }
+            if (!discard || ins->type != nir_instr_type_intrinsic)
+                continue;
+            auto *op = nir_instr_as_intrinsic(ins);
+            if (op->intrinsic == nir_intrinsic_demote || op->intrinsic == nir_intrinsic_demote_if) {
+                b.cursor = nir_instr_remove(ins);
+                auto *kill = op->intrinsic == nir_intrinsic_demote
+                                 ? nir_imm_bool(&b, true)
+                                 : nir_ior(&b, nir_load_var(&b, discard), op->src[0].ssa);
+                nir_store_var(&b, discard, kill, 1);
+            } else if (op->intrinsic == nir_intrinsic_is_helper_invocation) {
+                b.cursor = nir_after_instr(ins);
+                auto *helper = nir_ior(&b, &op->def, nir_load_var(&b, discard));
+                nir_def_rewrite_uses_after(&op->def, helper);
+            } else if (nir_intrinsic_writes_external_memory(op)) {
+                writes.push_back(op);
+            }
+        }
+    }
+    for (auto *op : writes) {
+        b.cursor = nir_before_instr(&op->instr);
+        auto *branch = nir_push_if(&b, nir_inot(&b, nir_load_var(&b, discard)));
+        nir_instr_move(b.cursor, &op->instr);
+        auto *value = nir_instr_def(&op->instr);
+        nir_def *skipped = nullptr;
+        if (value) {
+            nir_push_else(&b, branch);
+            skipped = nir_undef(&b, value->num_components, value->bit_size);
+        }
+        nir_pop_if(&b, branch);
+        if (value) {
+            auto *result = nir_if_phi(&b, value, skipped);
+            nir_foreach_use_including_if_safe(use, value) {
+                if (nir_src_is_if(use) || nir_src_use_instr(use) != nir_def_instr(result))
+                    nir_src_rewrite(use, result);
+            }
+        }
+    }
+    b.cursor = nir_before_impl(impl);
+    emit_fragment_ticket(&b, false);
+    b.cursor = nir_after_impl(impl);
+    emit_fragment_ticket(&b, true);
+    if (discard)
+        nir_demote_if(&b, nir_load_var(&b, discard));
+    nir_progress(true, impl, nir_metadata_none);
+    if (discard)
+        nir_lower_vars_to_ssa(shader);
+    nir_shader_gather_info(shader, impl);
+    return true;
+}
+
+static bool preserve_subword_offsets(nir_builder *b, nir_alu_instr *alu, void *) {
+    if (alu->op != nir_op_u2u64)
+        return false;
+    auto *src = nir_def_as_alu_or_null(alu->src[0].src.ssa);
+    if (src && src->op == nir_op_u2u32)
+        alu = src;
+    const unsigned bits = alu->src[0].src.ssa->bit_size;
+    if (bits != 8 && bits != 16)
+        return false;
+
+    // NAK strips u2u64 for uniform-base addresses. A plain u2u32 folds into it and leaves undefined high bytes.
+    b->cursor = nir_before_instr(&alu->instr);
+    auto *value = nir_ssa_for_alu_src(b, alu, 0);
+    auto *zero = nir_imm_zero(b, value->num_components, bits);
+    auto *word =
+        bits == 16 ? nir_pack_32_2x16_split(b, value, zero) : nir_pack_32_4x8_split(b, value, zero, zero, zero);
+    nir_def_replace(&alu->def, nir_u2uN(b, word, alu->def.bit_size));
+    return true;
+}
+
 NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                                  const uint8_t *bc,
                                  size_t bc_size,
                                  const NVAirCompileOptions *opts,
                                  NVAirShaderResult **out_result) {
     if (!compiler || !bc || bc_size < 4 || !out_result) {
+        return NVAIR_ERR_INVALID_ARG;
+    }
+    if (opts && (bool(opts->raytracing_runtime) != bool(opts->raytracing_runtime_size))) {
         return NVAIR_ERR_INVALID_ARG;
     }
     *out_result = nullptr;
@@ -516,12 +1008,27 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
     uint8_t cache_key[32] {};
     nvair::compute_compile_cache_key(compiler->dev.sm, compiler->dev.chipset, bc, bc_size, opts, cache_key);
 
-    const bool want_cache = opts && opts->cache_dir && opts->cache_dir[0] && !opts->skip_cache && !opts->dump_nir;
+    const bool want_mem_cache = !opts || (!opts->skip_cache && !opts->dump_nir);
+    const bool want_cache = want_mem_cache && opts && opts->cache_dir && opts->cache_dir[0];
+    if (want_mem_cache) {
+        if (auto mem_rec = nvair::cache_mem_lookup(cache_key)) {
+            if (mem_rec->sm == compiler->dev.sm &&
+                (!opts || !opts->dump_asm || !mem_rec->asm_str.empty()) &&
+                (mem_rec->matrix_usage == NVAIR_MATRIX_NONE || matrix_k)) {
+                auto *h = new ResultHolder();
+                fill_pub_from_cache(h, mem_rec, cache_key);
+                *out_result = &h->pub;
+                return NVAIR_OK;
+            }
+        }
+    }
     if (want_cache) {
-        nvair::CacheRecord rec;
-        if (nvair::cache_load_record(opts->cache_dir, cache_key, rec) &&
-            rec.sm == compiler->dev.sm &&
-            (rec.matrix_usage == NVAIR_MATRIX_NONE || matrix_k)) {
+        auto rec = std::make_shared<nvair::CacheRecord>();
+        if (nvair::cache_load_record(opts->cache_dir, cache_key, *rec) &&
+            rec->sm == compiler->dev.sm &&
+            (!opts || !opts->dump_asm || !rec->asm_str.empty()) &&
+            (rec->matrix_usage == NVAIR_MATRIX_NONE || matrix_k)) {
+            nvair::cache_mem_insert(cache_key, rec);
             auto *h = new ResultHolder();
             fill_pub_from_cache(h, rec, cache_key);
             *out_result = &h->pub;
@@ -553,11 +1060,42 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                 break;
             }
         }
+        if (!chosen && entries.size() == 1) {
+            chosen = &entries[0];
+        }
         if (!chosen) {
             err = std::string("entry point not found: ") + opts->entry_name;
             *out_result = &alloc_error_result(NVAIR_ERR_ENTRY_NOT_FOUND, compiler->dev.sm, err)->pub;
             return NVAIR_ERR_ENTRY_NOT_FOUND;
         }
+    }
+
+    if (chosen->stage == NVAIR_STAGE_UNKNOWN) {
+        *out_result =
+            &alloc_error_result(
+                 NVAIR_ERR_UNSUPPORTED_IR, compiler->dev.sm, "AIR callback cannot be compiled as a standalone shader")
+                 ->pub;
+        return NVAIR_ERR_UNSUPPORTED_IR;
+    }
+
+    if (!specialize_interface(mod, *chosen, opts)) {
+        *out_result = &alloc_error_result(
+                           NVAIR_ERR_UNSUPPORTED_IR,
+                           compiler->dev.sm,
+                           "Missing function constant or unresolved AIR interface")
+                           ->pub;
+        return NVAIR_ERR_UNSUPPORTED_IR;
+    }
+
+    if (chosen->stage == NVAIR_STAGE_FRAGMENT &&
+        std::any_of(chosen->outputs.begin(), chosen->outputs.end(), [](const AirOutDesc &out) {
+            return !out.disabled && out.raster_order_group && out.semantic != OutSemantic::RenderTarget;
+        })) {
+        *out_result =
+            &alloc_error_result(
+                 NVAIR_ERR_UNSUPPORTED_IR, compiler->dev.sm, "Fragment raster order groups require an interlock")
+                 ->pub;
+        return NVAIR_ERR_UNSUPPORTED_IR;
     }
 
     if (chosen->stage == NVAIR_STAGE_COMPUTE && !resolve_compute_workgroup(*chosen, opts)) {
@@ -590,9 +1128,10 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                     continue;
                 }
                 const nvair::MetallibSlice *picked = &lslices[0];
-                if (lf.name && lf.name[0]) {
+                const char *slice_name = (lf.entry_name && lf.entry_name[0]) ? lf.entry_name : lf.name;
+                if (slice_name && slice_name[0]) {
                     for (const auto &sl : lslices) {
-                        if (std::strcmp(sl.entry.name, lf.name) == 0) {
+                        if (std::strcmp(sl.entry.name, slice_name) == 0) {
                             picked = &sl;
                             break;
                         }
@@ -605,15 +1144,61 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
             if (lf.name && lf.name[0]) {
                 unit.name = lf.name;
             }
+            if (lf.entry_name && lf.entry_name[0]) {
+                unit.entry_name = lf.entry_name;
+            }
             unit.opts.function_constants = lf.function_constants;
             unit.opts.num_function_constants = lf.num_function_constants;
             std::string lerr;
             if (nvair::parse_llvm_bitcode(lbc, lbc_size, unit.mod, lerr) == NVAIR_OK) {
-                if (unit.name.empty()) {
-                    for (const auto &f : unit.mod.functions) {
-                        if (!f.is_declaration && !f.blocks.empty()) {
-                            unit.name = f.name;
+                std::vector<nvair::AirEntryPoint> lentries;
+                const bool has_entries =
+                    nvair::decode_air_entry_points(unit.mod, lentries, lerr) == NVAIR_OK;
+                auto find_defined = [&](const std::string &target) -> uint32_t {
+                    if (target.empty())
+                        return nvair::kInvalidId;
+                    const uint32_t idx = unit.mod.find_function(target);
+                    if (idx < unit.mod.functions.size() &&
+                        !unit.mod.functions[idx].is_declaration &&
+                        !unit.mod.functions[idx].blocks.empty()) {
+                        return idx;
+                    }
+                    return nvair::kInvalidId;
+                };
+                if (!unit.entry_name.empty()) {
+                    unit.function_index = find_defined(unit.entry_name);
+                }
+                if (unit.function_index == nvair::kInvalidId && !unit.name.empty()) {
+                    unit.function_index = find_defined(unit.name);
+                    if (unit.function_index == nvair::kInvalidId) {
+                        const std::string stripped = AirToNirConverter::strip_visible_fn_suffix(unit.name);
+                        if (stripped != unit.name) {
+                            unit.function_index = find_defined(stripped);
+                        }
+                    }
+                }
+                if (unit.function_index == nvair::kInvalidId) {
+                    for (uint32_t fi = 0; fi < unit.mod.functions.size(); ++fi) {
+                        const auto &f = unit.mod.functions[fi];
+                        if (!f.is_declaration &&
+                            !f.blocks.empty() &&
+                            f.name.rfind("air.", 0) != 0 &&
+                            f.name.rfind("llvm.", 0) != 0 &&
+                            f.name.rfind("_GLOBAL__sub_I_", 0) != 0) {
+                            unit.function_index = fi;
                             break;
+                        }
+                    }
+                }
+                if (unit.name.empty()) {
+                    if (unit.function_index < unit.mod.functions.size()) {
+                        unit.name = unit.mod.functions[unit.function_index].name;
+                    } else {
+                        for (const auto &f : unit.mod.functions) {
+                            if (!f.is_declaration && !f.blocks.empty()) {
+                                unit.name = f.name;
+                                break;
+                            }
                         }
                     }
                 }
@@ -622,8 +1207,41 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                         ? lf.function_id
                         : nvair_visible_function_id(
                               unit.name.c_str(), lbc, lbc_size, lf.function_constants, lf.num_function_constants);
+                if (has_entries && unit.function_index < unit.mod.functions.size()) {
+                    for (auto &entry : lentries) {
+                        if (entry.func_index != unit.function_index || entry.intersection == IntersectionKind::None)
+                            continue;
+                        if (unit.function_id <= 1 ||
+                            unit.function_id > UINT32_MAX ||
+                            entry.intersection == IntersectionKind::Unsupported ||
+                            !specialize_interface(unit.mod, entry, &unit.opts)) {
+                            *out_result =
+                                &alloc_error_result(NVAIR_ERR_UNSUPPORTED_IR,
+                                                    compiler->dev.sm,
+                                                    "Unsupported intersection function signature")
+                                     ->pub;
+                            return NVAIR_ERR_UNSUPPORTED_IR;
+                        }
+                        unit.callback = std::make_unique<IntersectionCallback>();
+                        unit.callback->entry = std::move(entry);
+                        // ray_data aliases the caller's private payload throughout the callback.
+                        for (auto &type : unit.mod.types)
+                            if ((type.kind == TypeKind::Pointer || type.kind == TypeKind::OpaquePointer) &&
+                                type.addrspace == kAddrSpaceRayData)
+                                type.addrspace = kAddrSpacePrivate;
+                        break;
+                    }
+                }
                 linked_units.push_back(std::move(unit));
             }
+        }
+    }
+
+    if (opts && opts->raytracing_runtime && !opts->opencl_mode) {
+        st = nvair::link_raytracing_runtime(*opts, mod, linked_units, err);
+        if (st != NVAIR_OK) {
+            *out_result = &alloc_error_result(st, compiler->dev.sm, err)->pub;
+            return st;
         }
     }
 
@@ -654,7 +1272,7 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
     if (opts && opts->opencl_mode) {
         nir_lower_convert_alu_types(nir, nullptr);
     }
-    refl.can_pair_threadgroups = can_pair_threadgroups(nir);
+    refl.can_pair_threadgroups = analyze_grid_only_threadgroups(nir);
     bool prefer_unsplit_single_warp = false;
 
     struct CompilePolicy {
@@ -684,10 +1302,305 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
         }
     }
     const bool can_retry_occupancy = (has_loops || has_scratch || has_locals || init_instrs >= 128u);
-    nir_shader *backup_nir = can_retry_occupancy ? nir_shader_clone(nullptr, nir) : nullptr;
+    const mesa_shader_stage initial_stage = nir->info.stage;
+    const bool initial_wg_variable = nir->info.workgroup_size_variable;
+    nir_shader *backup_nir = nullptr;
+    auto ensure_backup_nir = [&]() -> nir_shader * {
+        if (backup_nir || !can_retry_occupancy) {
+            return backup_nir;
+        }
+        NVAirReflection tmp_refl {};
+        std::vector<uint8_t> tmp_rodata;
+        nvair::ScratchLayoutInfo tmp_scratch;
+        std::string tmp_err;
+        if (nvair::translate_air_to_nir(mod,
+                                        *chosen,
+                                        compiler->nak,
+                                        opts,
+                                        linked_units.empty() ? nullptr : &linked_units,
+                                        &backup_nir,
+                                        tmp_refl,
+                                        &tmp_rodata,
+                                        tmp_err,
+                                        &tmp_scratch,
+                                        compiler->dev.sm) != NVAIR_OK) {
+            if (backup_nir) {
+                ralloc_free(backup_nir);
+                backup_nir = nullptr;
+            }
+            return nullptr;
+        }
+        if (opts && opts->opencl_mode) {
+            nir_lower_convert_alu_types(backup_nir, nullptr);
+        }
+        return backup_nir;
+    };
 
     NVAirStatus preflight_err_st = NVAIR_OK;
     std::string preflight_err_msg;
+
+    auto scan_root_cbuf_used_bufs = [](nir_shader *s, bool *out_uses_base_draw = nullptr) -> uint32_t {
+        uint32_t used = 0u;
+        if (out_uses_base_draw) {
+            *out_uses_base_draw = false;
+        }
+        nir_foreach_function_impl(impl, s) {
+            nir_foreach_block(block, impl) {
+                nir_foreach_instr(instr, block) {
+                    if (instr->type != nir_instr_type_intrinsic) {
+                        continue;
+                    }
+                    nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+                    if (intrin->intrinsic != nir_intrinsic_ldc_nv &&
+                        intrin->intrinsic != nir_intrinsic_ldcx_nv &&
+                        intrin->intrinsic != nir_intrinsic_load_ubo) {
+                        continue;
+                    }
+                    if (!nir_src_is_const(intrin->src[0])) {
+                        if (out_uses_base_draw) {
+                            *out_uses_base_draw = true;
+                        }
+                        return 0xffffffffu;
+                    }
+                    if (nir_src_as_uint(intrin->src[0]) != NV_ROOT_CBUF_INDEX) {
+                        continue;
+                    }
+                    if (!nir_src_is_const(intrin->src[1])) {
+                        if (out_uses_base_draw) {
+                            *out_uses_base_draw = true;
+                        }
+                        return 0xffffffffu;
+                    }
+                    const uint64_t off64 = nir_src_as_uint(intrin->src[1]) +
+                                           static_cast<uint64_t>(
+                                               nir_intrinsic_has_base(intrin) ? nir_intrinsic_base(intrin) : 0);
+                    const uint32_t raw_bytes = (intrin->num_components * intrin->def.bit_size + 7u) / 8u;
+                    const uint64_t end64 = off64 + (raw_bytes ? raw_bytes : 4u);
+                    if (out_uses_base_draw && off64 < NV_ROOT_CBUF_BASE_DRAW_OFFSET + 8u &&
+                        end64 > NV_ROOT_CBUF_BASE_DRAW_OFFSET) {
+                        *out_uses_base_draw = true;
+                    }
+                    if (off64 >= NV_ROOT_CBUF_TEXTURES_OFFSET) {
+                        continue;
+                    }
+                    const uint32_t off = static_cast<uint32_t>(off64);
+                    const uint32_t bytes = (intrin->num_components * intrin->def.bit_size + 7u) / 8u;
+                    const uint32_t end = std::min<uint32_t>(off + (bytes ? bytes : 4u), NV_ROOT_CBUF_TEXTURES_OFFSET);
+                    for (uint32_t b = off; b < end; ++b) {
+                        if (b < NV_ROOT_CBUF_BUFFER_SIZES_OFFSET) {
+                            const uint32_t slot = b / 8u;
+                            if (slot < NV_ROOT_CBUF_MAX_BUFFERS) {
+                                used |= (1u << slot);
+                            }
+                        } else {
+                            const uint32_t slot = (b - NV_ROOT_CBUF_BUFFER_SIZES_OFFSET) / 4u;
+                            if (slot < NV_ROOT_CBUF_MAX_BUFFERS) {
+                                used |= (1u << slot);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return used;
+    };
+
+    auto scan_root_cbuf_same_pixel_tex_mask = [](nir_shader *s, uint64_t out_mask[2]) {
+        out_mask[0] = 0ull;
+        out_mask[1] = 0ull;
+        if (!s || s->info.stage != MESA_SHADER_FRAGMENT) {
+            return;
+        }
+        auto trace_root_tex_slot = [](auto &&self, nir_def *def, uint32_t *out_slot, unsigned depth) -> bool {
+            if (!def || depth > 8u) {
+                return false;
+            }
+            if (nir_def_instr(def)->type == nir_instr_type_alu) {
+                nir_alu_instr *alu = nir_def_as_alu(def);
+                switch (alu->op) {
+                case nir_op_mov:
+                case nir_op_u2u32:
+                case nir_op_u2u64:
+                    return alu->src[0].swizzle[0] == 0u && self(self, alu->src[0].src.ssa, out_slot, depth + 1u);
+                case nir_op_iand:
+                    for (unsigned i = 0u; i < 2u; ++i) {
+                        if (nir_src_is_const(alu->src[i].src)) {
+                            const uint64_t mask = nir_src_as_uint(alu->src[i].src);
+                            if ((mask & NV_TEXTURE_HANDLE_TIC_MASK) == NV_TEXTURE_HANDLE_TIC_MASK) {
+                                const unsigned other = 1u - i;
+                                return alu->src[other].swizzle[0] == 0u &&
+                                       self(self, alu->src[other].src.ssa, out_slot, depth + 1u);
+                            }
+                        }
+                    }
+                    return false;
+                default:
+                    return false;
+                }
+            }
+            if (nir_def_instr(def)->type != nir_instr_type_intrinsic) {
+                return false;
+            }
+            nir_intrinsic_instr *intrin = nir_def_as_intrinsic(def);
+            if (intrin->intrinsic != nir_intrinsic_ldc_nv &&
+                intrin->intrinsic != nir_intrinsic_ldcx_nv &&
+                intrin->intrinsic != nir_intrinsic_load_ubo) {
+                return false;
+            }
+            if (!nir_src_is_const(intrin->src[0]) || nir_src_as_uint(intrin->src[0]) != NV_ROOT_CBUF_INDEX ||
+                !nir_src_is_const(intrin->src[1])) {
+                return false;
+            }
+            const uint64_t off64 = nir_src_as_uint(intrin->src[1]) +
+                                   static_cast<uint64_t>(nir_intrinsic_has_base(intrin) ? nir_intrinsic_base(intrin) : 0);
+            if (off64 < NV_ROOT_CBUF_TEXTURES_OFFSET || ((off64 - NV_ROOT_CBUF_TEXTURES_OFFSET) & 3ull) != 0ull) {
+                return false;
+            }
+            const uint64_t slot = (off64 - NV_ROOT_CBUF_TEXTURES_OFFSET) >> 2;
+            if (slot >= NV_ROOT_CBUF_MAX_TEXTURES) {
+                return false;
+            }
+            *out_slot = static_cast<uint32_t>(slot);
+            return true;
+        };
+        auto is_frag_coord_float_comp = [](auto &&self, nir_def *def, unsigned comp, unsigned want_comp, unsigned depth) -> bool {
+            if (!def || depth > 8u) {
+                return false;
+            }
+            const nir_scalar sc = nir_scalar_resolved(def, comp);
+            if (nir_scalar_is_alu(sc)) {
+                nir_alu_instr *alu = nir_def_as_alu(sc.def);
+                switch (alu->op) {
+                case nir_op_mov:
+                case nir_op_ftrunc:
+                case nir_op_ffloor:
+                case nir_op_f2f32: {
+                    const nir_scalar src = nir_scalar_chase_alu_src(sc, 0);
+                    return self(self, src.def, src.comp, want_comp, depth + 1u);
+                }
+                default:
+                    return false;
+                }
+            }
+            if (nir_def_instr(sc.def)->type != nir_instr_type_intrinsic) {
+                return false;
+            }
+            nir_intrinsic_instr *intrin = nir_def_as_intrinsic(sc.def);
+            if (intrin->intrinsic == nir_intrinsic_load_frag_coord) {
+                return sc.comp == want_comp;
+            }
+            if (intrin->intrinsic == nir_intrinsic_load_deref) {
+                nir_deref_instr *d = nir_src_as_deref(intrin->src[0]);
+                return d && d->deref_type == nir_deref_type_var && d->var &&
+                       d->var->data.mode == nir_var_shader_in &&
+                       d->var->data.location == VARYING_SLOT_POS &&
+                       (sc.comp + d->var->data.location_frac) == want_comp;
+            }
+            if (intrin->intrinsic == nir_intrinsic_load_input ||
+                intrin->intrinsic == nir_intrinsic_load_interpolated_input) {
+                return nir_intrinsic_has_io_semantics(intrin) &&
+                       nir_intrinsic_io_semantics(intrin).location == VARYING_SLOT_POS &&
+                       (sc.comp + (nir_intrinsic_has_component(intrin) ? nir_intrinsic_component(intrin) : 0u)) == want_comp;
+            }
+            return false;
+        };
+        auto is_frag_coord_int_comp = [&](auto &&self, nir_def *def, unsigned comp, unsigned want_comp, unsigned depth) -> bool {
+            if (!def || depth > 8u) {
+                return false;
+            }
+            const nir_scalar sc = nir_scalar_resolved(def, comp);
+            if (!nir_scalar_is_alu(sc)) {
+                return false;
+            }
+            nir_alu_instr *alu = nir_def_as_alu(sc.def);
+            switch (alu->op) {
+            case nir_op_mov:
+            case nir_op_u2u32:
+            case nir_op_i2i32:
+            case nir_op_u2u64:
+            case nir_op_i2i64: {
+                const nir_scalar src = nir_scalar_chase_alu_src(sc, 0);
+                return self(self, src.def, src.comp, want_comp, depth + 1u);
+            }
+            case nir_op_f2u32:
+            case nir_op_f2i32: {
+                const nir_scalar src = nir_scalar_chase_alu_src(sc, 0);
+                return is_frag_coord_float_comp(is_frag_coord_float_comp, src.def, src.comp, want_comp, depth + 1u);
+            }
+            default:
+                return false;
+            }
+        };
+
+        uint64_t seen_same[2] = {0ull, 0ull};
+        uint64_t disq[2] = {0ull, 0ull};
+        nir_foreach_function_impl(impl, s) {
+            nir_foreach_block(block, impl) {
+                nir_foreach_instr(instr, block) {
+                    if (instr->type == nir_instr_type_call) {
+                        return;
+                    }
+                    if (instr->type == nir_instr_type_tex) {
+                        nir_tex_instr *tex = nir_instr_as_tex(instr);
+                        if (tex->op == nir_texop_txs || tex->op == nir_texop_query_levels ||
+                            tex->op == nir_texop_texture_samples || tex->op == nir_texop_samples_identical ||
+                            tex->op == nir_texop_lod) {
+                            continue;
+                        }
+                        const int h_idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
+                        uint32_t slot = 0u;
+                        if (h_idx < 0 || !trace_root_tex_slot(trace_root_tex_slot, tex->src[h_idx].src.ssa, &slot, 0u)) {
+                            return;
+                        }
+                        bool ok = (tex->op == nir_texop_txf &&
+                                   tex->sampler_dim == GLSL_SAMPLER_DIM_2D &&
+                                   !tex->is_array &&
+                                   !tex->is_shadow);
+                        bool has_coord = false;
+                        for (unsigned si = 0u; si < tex->num_srcs && ok; ++si) {
+                            const nir_tex_src &ts = tex->src[si];
+                            if (ts.src_type == nir_tex_src_texture_handle) {
+                                continue;
+                            } else if (ts.src_type == nir_tex_src_coord) {
+                                has_coord = true;
+                                nir_def *cd = ts.src.ssa;
+                                ok = (cd->num_components == 2u &&
+                                      is_frag_coord_int_comp(is_frag_coord_int_comp, cd, 0u, 0u, 0u) &&
+                                      is_frag_coord_int_comp(is_frag_coord_int_comp, cd, 1u, 1u, 0u));
+                            } else if (ts.src_type == nir_tex_src_lod) {
+                                ok = (nir_src_is_const(ts.src) && nir_src_as_uint(ts.src) == 0u);
+                            } else {
+                                ok = false;
+                            }
+                        }
+                        if (ok && has_coord) {
+                            seen_same[slot >> 6] |= (1ull << (slot & 63u));
+                        } else {
+                            disq[slot >> 6] |= (1ull << (slot & 63u));
+                        }
+                    } else if (instr->type == nir_instr_type_intrinsic) {
+                        nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+                        const char *iname = nir_intrinsic_infos[intrin->intrinsic].name;
+                        if (iname && std::strstr(iname, "image") &&
+                            !std::strstr(iname, "size") &&
+                            !std::strstr(iname, "samples") &&
+                            !std::strstr(iname, "levels")) {
+                            uint32_t slot = 0u;
+                            if (std::strncmp(iname, "bindless_image_", 15) == 0 &&
+                                nir_intrinsic_infos[intrin->intrinsic].num_srcs > 0 &&
+                                trace_root_tex_slot(trace_root_tex_slot, intrin->src[0].ssa, &slot, 0u)) {
+                                disq[slot >> 6] |= (1ull << (slot & 63u));
+                            } else {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out_mask[0] = seen_same[0] & ~disq[0];
+        out_mask[1] = seen_same[1] & ~disq[1];
+    };
 
     // Conservatively include every candidate that reaches NAK, including a register-pressure retry.
     bool requires_matrix = false;
@@ -697,8 +1610,22 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                                  bool capture_nir,
                                  std::string *out_nir_dump,
                                  uint16_t *out_smem_scratch,
+                                 uint32_t *out_root_buf_used = nullptr,
                                  uint32_t *stack_accesses = nullptr,
-                                 bool split_stack = false) -> struct nak_shader_bin * {
+                                 bool split_stack = false,
+                                 uint64_t *out_same_pixel_tex_mask = nullptr,
+                                 std::vector<uint8_t> *out_rodata = nullptr,
+                                 bool *out_uses_base_draw = nullptr) -> struct nak_shader_bin * {
+        if (out_root_buf_used) {
+            *out_root_buf_used = 0xffffffffu;
+        }
+        if (out_uses_base_draw) {
+            *out_uses_base_draw = true;
+        }
+        if (out_same_pixel_tex_mask) {
+            out_same_pixel_tex_mask[0] = 0ull;
+            out_same_pixel_tex_mask[1] = 0ull;
+        }
         if (stack_accesses) {
             *stack_accesses = 0u;
         }
@@ -716,8 +1643,10 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
             cand->options = &custom_opts;
         }
 
+        std::vector<uint8_t> cand_rodata = rodata;
         nvair::ScratchLayoutInfo cand_scratch_layout = scratch_layout;
         nvair_opt_promote_scratch(cand, &cand_scratch_layout, pol.allow_partial_scratch_promote);
+        nvair_opt_promote_const_scratch_to_rodata(cand, &cand_scratch_layout, &cand_rodata);
 
         nir_function_impl *cimpl = nir_shader_get_entrypoint(cand);
         if (cimpl && !exec_list_is_empty(&cimpl->locals)) {
@@ -729,8 +1658,8 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
             }
         }
 
-        if (!opts || !opts->disable_hw_cbufs) {
-            reads.lower(cand, refl);
+        if (cand->info.stage != MESA_SHADER_COMPUTE) {
+            nvair_guard_zero_normalize(cand);
         }
         if (capture_nir && out_nir_dump) {
             char *s = nir_shader_as_str(cand, nullptr);
@@ -740,16 +1669,22 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
             }
         }
 
-        if (cand->info.stage == MESA_SHADER_FRAGMENT) {
+        if (cand->info.stage == MESA_SHADER_FRAGMENT || cand->info.stage == MESA_SHADER_COMPUTE) {
             nir_lower_returns(cand);
+        }
+        if (cand->info.stage == MESA_SHADER_FRAGMENT) {
             if (BITSET_TEST(cand->info.system_values_read, SYSTEM_VALUE_SAMPLE_ID) ||
                 BITSET_TEST(cand->info.system_values_read, SYSTEM_VALUE_SAMPLE_POS) ||
-                cand->info.fs.uses_sample_qualifier) {
+                cand->info.fs.uses_sample_qualifier ||
+                (cand->info.fs.pixel_interlock_ordered && opts && opts->force_sample_shading)) {
                 cand->info.fs.uses_sample_shading = true;
             }
         }
 
         nvair_mark_dont_unroll_barrier_loops(cand);
+        if (cand->info.stage == MESA_SHADER_FRAGMENT || (opts && opts->opencl_mode)) {
+            nvair_opt_safe_length_and_sfu_if(cand);
+        }
         {
             std::string verr;
             NVAirStatus vst = nvair_validate_nir_for_nak(cand, &compiler->dev, false, verr, matrix_k);
@@ -761,6 +1696,11 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
             }
         }
         preprocess_air_nir(cand, compiler->nak);
+
+        // Lower fixed-offset constant reads after preprocess_air_nir so unrolled/folded offsets promote.
+        if ((!opts || !opts->disable_hw_cbufs) && reads.lower(cand, refl)) {
+            nir_opt_dce(cand);
+        }
 
         if (cand->info.stage == MESA_SHADER_COMPUTE) {
             nvair_opt_conditional_accumulations(cand);
@@ -777,10 +1717,21 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
             nvair_opt_promote_scratch(cand, &cand_scratch_layout, pol.allow_partial_scratch_promote)) {
             post_promote = true;
         }
+        if (cand->scratch_size > 0u &&
+            nvair_opt_promote_const_scratch_to_rodata(cand, &cand_scratch_layout, &cand_rodata)) {
+            post_promote = true;
+        }
         if (cimpl && !exec_list_is_empty(&cimpl->locals)) {
             nir_split_struct_vars(cand, nir_var_function_temp);
             nir_split_array_vars(cand, nir_var_function_temp);
             nir_shrink_vec_array_vars(cand, nir_var_function_temp);
+            static const bool sPostIfElse = []() {
+                const char *e = std::getenv("NVMTL_POST_IF_ELSE");
+                return !(e != nullptr && e[0] == '0');
+            }();
+            if (sPostIfElse && pol.max_if_else_tree_size > 0u) {
+                nir_lower_indirect_derefs_to_if_else_trees(cand, nir_var_function_temp, pol.max_if_else_tree_size);
+            }
             post_promote = true;
         }
         if (post_promote) {
@@ -789,6 +1740,20 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
             nir_opt_constant_folding(cand);
             nir_opt_dce(cand);
             nir_remove_dead_variables(cand, nir_var_function_temp, nullptr);
+        }
+
+        // Vectorize adjacent global/shared/SSBO accesses exposed by loop unrolling and
+        // strip-mining before sink moves address arithmetic apart.
+        {
+            uint32_t max_buf_align = (opts && opts->max_buffer_align) ? static_cast<uint32_t>(opts->max_buffer_align) : 0u;
+            nir_load_store_vectorize_options vopts {};
+            vopts.modes = static_cast<nir_variable_mode>(nir_var_mem_global | nir_var_mem_shared | nir_var_mem_ssbo);
+            vopts.callback = nvair_mem_vectorize_cb;
+            vopts.cb_data = &max_buf_align;
+            if (nir_opt_load_store_vectorize(cand, &vopts)) {
+                nir_opt_copy_prop(cand);
+                nir_opt_dce(cand);
+            }
         }
 
         // Sink address arithmetic after unrolling, keeping loads early on the primary path.
@@ -802,7 +1767,7 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
                                                       nir_move_comparisons);
         }
         nir_opt_sink(cand, sink_opts);
-        if (opts && opts->opencl_mode && cimpl && !pol.sink_loads_and_copies) {
+        if (cimpl && !pol.sink_loads_and_copies && cand->info.stage == MESA_SHADER_COMPUTE) {
             group_shared_copies(cimpl);
         }
 
@@ -831,16 +1796,44 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
 
         nvair_opt_canonicalize_disjoint_ior_addr(cand);
         nvair_opt_fuse_dp4a(cand);
+        nir_shader *pre_ldsm_nir = nullptr;
+        uint32_t ldsm_eliminated = 0u;
         if (matrix_k) {
             nvair_opt_fold_ldsm_movm(cand);
             nvair_opt_fuse_hmma_m16(cand);
             if (matrix_k >= 16u)
                 nvair_opt_fuse_hmma_k16(cand);
+            bool has_mma = false;
+            if (nir_function_impl *mimpl = nir_shader_get_entrypoint(cand)) {
+                nir_foreach_block(mblk, mimpl) {
+                    nir_foreach_instr(mi, mblk) {
+                        if (mi->type == nir_instr_type_intrinsic &&
+                            nir_instr_as_intrinsic(mi)->intrinsic == nir_intrinsic_cmat_muladd_nv) {
+                            has_mma = true;
+                            break;
+                        }
+                    }
+                    if (has_mma)
+                        break;
+                }
+            }
+            if (has_mma) {
+                pre_ldsm_nir = nir_shader_clone(nullptr, cand);
+                ldsm_eliminated = nvair_opt_coalesce_ldsm(cand);
+                if (ldsm_eliminated == 0u) {
+                    ralloc_free(pre_ldsm_nir);
+                    pre_ldsm_nir = nullptr;
+                }
+            }
         }
+
+        auto finish_candidate = [&](nir_shader *cand,
+                                    uint32_t *out_root_buf_used,
+                                    uint64_t *out_same_pixel_tex_mask,
+                                    bool *out_base_draw) -> struct nak_shader_bin * {
 
         // Fold uniform tile addresses before subgroup ID becomes arithmetic on the local thread index.
         if (cand->info.stage == MESA_SHADER_COMPUTE &&
-            cand->info.shared_size &&
             cand->info.uses_wide_subgroup_intrinsics &&
             BITSET_TEST(cand->info.system_values_read, SYSTEM_VALUE_SUBGROUP_ID)) {
             nir_lower_subgroups_options sg {};
@@ -875,9 +1868,68 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
             nir_opt_dce(cand);
         }
 
+        if (out_root_buf_used || out_base_draw) {
+            const uint32_t rbu = scan_root_cbuf_used_bufs(cand, out_base_draw);
+            if (out_root_buf_used) {
+                *out_root_buf_used = rbu;
+            }
+        }
+        if (out_same_pixel_tex_mask) {
+            scan_root_cbuf_same_pixel_tex_mask(cand, out_same_pixel_tex_mask);
+        }
+
+        if (cand->info.stage == MESA_SHADER_FRAGMENT) {
+            bool has_live_fb_fetch = false;
+            nir_foreach_function_impl(fbimpl, cand) {
+                nir_foreach_block(fbblk, fbimpl) {
+                    nir_foreach_instr(fbinstr, fbblk) {
+                        if (fbinstr->type == nir_instr_type_intrinsic &&
+                            nir_instr_as_intrinsic(fbinstr)->intrinsic == nir_intrinsic_load_output) {
+                            has_live_fb_fetch = true;
+                            break;
+                        }
+                    }
+                    if (has_live_fb_fetch) {
+                        break;
+                    }
+                }
+                if (has_live_fb_fetch) {
+                    break;
+                }
+            }
+            if (has_live_fb_fetch) {
+                preflight_err_st = NVAIR_ERR_UNSUPPORTED_IR;
+                preflight_err_msg = "fragment [[color(n)]] framebuffer-fetch input is not supported";
+                cand->options = orig_opts;
+                return nullptr;
+            }
+        }
+
+        const auto &wg = cand->info.workgroup_size;
+        if (cand->info.stage == MESA_SHADER_MESH && nvair_workgroup_threads(wg[0], wg[1], wg[2]) > NVAIR_WARP_SIZE) {
+            nir_shader_intrinsics_pass(cand, localize_mesh_offset, nir_metadata_control_flow, nullptr);
+        }
         nak_lower_nir_before_linking(cand, compiler->nak);
         cand->info.io_lowered = true;
         lower_nvair_mesh_task_payload(cand, has_task);
+        if (!lower_ordered_reads(cand, nv_max_slm_per_lane(compiler->dev.cls_compute))) {
+            preflight_err_st = NVAIR_ERR_UNSUPPORTED_IR;
+            preflight_err_msg = "Ordered read exceeds the per-lane scratch limit";
+            cand->options = orig_opts;
+            return nullptr;
+        }
+        if (cand->info.stage == MESA_SHADER_FRAGMENT && cand->info.fs.pixel_interlock_ordered) {
+            cand->info.fs.sample_interlock_ordered = cand->info.fs.uses_sample_shading;
+            cand->info.fs.pixel_interlock_ordered = !cand->info.fs.sample_interlock_ordered;
+            if (!lower_fragment_interlock(cand)) {
+                preflight_err_st = NVAIR_ERR_UNSUPPORTED_IR;
+                preflight_err_msg = "Fragment exit skips raster order ticket retirement";
+                cand->options = orig_opts;
+                return nullptr;
+            }
+        }
+
+        nir_shader_alu_pass(cand, preserve_subword_offsets, nir_metadata_control_flow, nullptr);
 
         {
             std::string verr;
@@ -899,6 +1951,78 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
         }
         const bool dump_asm = opts ? opts->dump_asm : false;
 
+        // Preserve memory_scope on shared-memory workgroup barriers because nak_compile_shader()
+        // runs nak_postprocess_nir() (including nir_opt_load_store_vectorize on nir_var_mem_shared),
+        // which ignores barriers whose memory_scope is SCOPE_NONE.
+
+        // Split sub-4-byte aligned wide global/SSBO accesses BEFORE nak_postprocess_nir runs
+        // nir_lower_bit_size so any 16-bit/8-bit shifts emitted by nir_extract_bits are cleanly
+        // widened to 32-bit instead of panicking in NAK from_nir.rs (late split runs after bit_size).
+        if (has_sub4_unaligned_global_access(cand)) {
+            nir_lower_mem_access_bit_sizes_options sub4_opts {};
+            sub4_opts.modes = static_cast<nir_variable_mode>(nir_var_mem_global | nir_var_mem_ssbo);
+            sub4_opts.callback = sub4_global_access_size_align_cb;
+            nir_lower_mem_access_bit_sizes(cand, &sub4_opts);
+        }
+
+        if (cand->info.stage == MESA_SHADER_FRAGMENT && compiler->dev.sm >= 73u) {
+            // Vectorize naturally-aligned 32/64-bit fragment global loads before converting them to
+            // predicated load_global_nv (which blocks nak_postprocess_nir's late vectorization pass).
+            uint32_t frag_max_buf_align =
+                (opts && opts->max_buffer_align) ? static_cast<uint32_t>(opts->max_buffer_align) : 0u;
+            nir_load_store_vectorize_options vec_opts {};
+            vec_opts.modes = static_cast<nir_variable_mode>(nir_var_mem_global | nir_var_mem_ssbo);
+            vec_opts.cb_data = &frag_max_buf_align;
+            vec_opts.callback = [](unsigned align_mul,
+                                   unsigned align_offset,
+                                   unsigned bit_size,
+                                   unsigned num_components,
+                                   int64_t hole_size,
+                                   nir_intrinsic_instr *low,
+                                   nir_intrinsic_instr *high,
+                                   void *cb_data) -> bool {
+                if (hole_size > 0 || !low || !high || low->intrinsic != high->intrinsic) {
+                    return false;
+                }
+                if ((nir_intrinsic_has_access(low) &&
+                     (nir_intrinsic_access(low) & (ACCESS_VOLATILE | ACCESS_COHERENT)) != 0u) ||
+                    (nir_intrinsic_has_access(high) &&
+                     (nir_intrinsic_access(high) & (ACCESS_VOLATILE | ACCESS_COHERENT)) != 0u)) {
+                    return false;
+                }
+                if (low->intrinsic != nir_intrinsic_load_global &&
+                    low->intrinsic != nir_intrinsic_load_global_constant) {
+                    return false;
+                }
+                if (bit_size != 8u && bit_size != 16u && bit_size != 32u && bit_size != 64u) {
+                    return false;
+                }
+                if (num_components > 4u || !util_is_power_of_two_nonzero(num_components)) {
+                    return false;
+                }
+                const unsigned byte_load = num_components * (bit_size / 8u);
+                if (byte_load > 16u || !util_is_power_of_two_nonzero(byte_load)) {
+                    return false;
+                }
+                unsigned combined_align = nir_combined_align(align_mul, align_offset);
+                const uint32_t max_buf_align = cb_data ? *static_cast<const uint32_t *>(cb_data) : 0u;
+                if (max_buf_align != 0u) {
+                    combined_align = std::min<unsigned>(combined_align, max_buf_align);
+                }
+                return combined_align >= 2u && byte_load <= combined_align;
+            };
+            if (nir_opt_load_store_vectorize(cand, &vec_opts)) {
+                nir_opt_dce(cand);
+            }
+            nvair_opt_bounds_check_frag_global_loads(cand, cand_rodata.size());
+        }
+
+        // Upstream nak_postprocess_nir's nir_lower_mem_access_bit_sizes does not cover
+        // load_global_nv; split any wide, unaligned, or non-power-of-two predicated global
+        // loads before entering NAK (while preserving each load's bounds predicate and letting
+        // nir_lower_bit_size legalize any sub-32-bit unpacks).
+        nir_shader_intrinsics_pass(cand, split_wide_global_nv_load, nir_metadata_control_flow, nullptr);
+
         struct nak_shader_bin *out_bin =
             nak_compile_shader(cand,
                                dump_asm,
@@ -909,41 +2033,152 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
 
         cand->options = orig_opts;
         return out_bin;
+        };
+
+        struct nak_shader_bin *final_bin =
+            finish_candidate(cand, out_root_buf_used, out_same_pixel_tex_mask, out_uses_base_draw);
+        if (pre_ldsm_nir) {
+            uint32_t base_rbu = out_root_buf_used ? *out_root_buf_used : 0xffffffffu;
+            bool base_bd = out_uses_base_draw ? *out_uses_base_draw : true;
+            uint64_t base_sptm[2] = {0ull, 0ull};
+            struct nak_shader_bin *base_bin = finish_candidate(
+                pre_ldsm_nir,
+                out_root_buf_used ? &base_rbu : nullptr,
+                out_same_pixel_tex_mask ? base_sptm : nullptr,
+                out_uses_base_draw ? &base_bd : nullptr);
+            ralloc_free(pre_ldsm_nir);
+            // Keep LDSM.X2/X4 coalescing only when it preserves occupancy/registers/spills and
+            // does not raise static cycles beyond the MIO issue savings (~20 loop-weighted cycles/op).
+            constexpr uint64_t kLdsmIssueSaveCycles = 20ull;
+            const bool keep_coalesced =
+                final_bin &&
+                (!base_bin ||
+                 (final_bin->info.num_spills_to_mem <= base_bin->info.num_spills_to_mem &&
+                  final_bin->info.max_warps_per_sm >= base_bin->info.max_warps_per_sm &&
+                  final_bin->info.num_gprs <= base_bin->info.num_gprs &&
+                  static_cast<uint64_t>(final_bin->info.num_static_cycles) <=
+                      static_cast<uint64_t>(base_bin->info.num_static_cycles) +
+                          static_cast<uint64_t>(ldsm_eliminated) * kLdsmIssueSaveCycles));
+            if (keep_coalesced) {
+                if (base_bin) {
+                    nak_shader_bin_destroy(base_bin);
+                }
+            } else {
+                if (final_bin) {
+                    nak_shader_bin_destroy(final_bin);
+                }
+                final_bin = base_bin;
+                if (out_root_buf_used) {
+                    *out_root_buf_used = base_rbu;
+                }
+                if (out_uses_base_draw) {
+                    *out_uses_base_draw = base_bd;
+                }
+                if (out_same_pixel_tex_mask) {
+                    out_same_pixel_tex_mask[0] = base_sptm[0];
+                    out_same_pixel_tex_mask[1] = base_sptm[1];
+                }
+            }
+        }
+        if (final_bin && out_rodata) {
+            *out_rodata = std::move(cand_rodata);
+        }
+        return final_bin;
     };
 
     std::string nir_dump;
     uint16_t smem_scratch_per_thread = 0u;
+    uint32_t root_buf_used_mask = 0xffffffffu;
+    bool uses_base_draw = true;
+    uint64_t same_pixel_tex_mask[2] = {0ull, 0ull};
     uint32_t stack_accesses = 0u;
     nvair::FixedCbufReads reads {};
+    std::vector<uint8_t> chosen_rodata;
     const CompilePolicy primary_pol {true, 8u, true, 0u, false};
-    struct nak_shader_bin *bin = compile_candidate(
-        nir, primary_pol, reads, (opts && opts->dump_nir), &nir_dump, &smem_scratch_per_thread, &stack_accesses);
+    struct nak_shader_bin *bin = compile_candidate(nir,
+                                                   primary_pol,
+                                                   reads,
+                                                   (opts && opts->dump_nir),
+                                                   &nir_dump,
+                                                   &smem_scratch_per_thread,
+                                                   &root_buf_used_mask,
+                                                   &stack_accesses,
+                                                   false,
+                                                   same_pixel_tex_mask,
+                                                   &chosen_rodata,
+                                                   &uses_base_draw);
     ralloc_free(nir);
 
-    // Multi-generation occupancy and L1I cost model: when register usage exceeds 64 GPRs
-    // or code exceeds the 32 KiB L1I cache, try progressively tighter unroll+sink tiers.
-    if (bin && backup_nir && (bin->info.num_gprs > 64u || bin->code_size > 32768u)) {
-        const CompilePolicy tiers[3] {
+    // Multi-generation occupancy, spill, and L1I cost model:
+    // - Metal compute favors full unroll ILP and load-hiding up to 64 GPRs on 32/48-warp consumer
+    //   RTX GPUs (SM75/86/89/120) and 48 GPRs on 64-warp parts (SM80/90/100) so Tensor Core HMMA
+    //   and high-ILP compute kernels keep full latency hiding.
+    // - OpenCL kernels benefit from 48-warp/SM occupancy (40 GPRs on SM86/89/120); try a
+    //   same-unroll sink-only tier first (preserving loop ILP for Photo Filter), then allow
+    //   a mild 4x unroll cap (lifting Video Filter, RAW, and Path Tracer).
+    const bool is_opencl = (opts && opts->opencl_mode);
+    const bool is_loop_frag = (can_retry_occupancy && initial_stage == MESA_SHADER_FRAGMENT && has_loops);
+    const uint32_t arch_max_warps = std::max<uint32_t>(1u, compiler->dev.max_warps_per_mp);
+    const uint32_t target_gprs =
+        (is_opencl || is_loop_frag) ? std::clamp<uint32_t>((65536u / (32u * arch_max_warps)) & ~7u, 32u, 64u)
+                                    : ((arch_max_warps >= 64u) ? 48u : 64u);
+    const bool primary_needs_rescue =
+        bin && (bin->info.num_gprs > 64u || bin->info.num_spills_to_mem > 0u || bin->code_size > 32768u);
+    if (bin && can_retry_occupancy &&
+        (bin->info.num_gprs > target_gprs || bin->info.num_spills_to_mem > 0u || bin->code_size > 32768u)) {
+        const CompilePolicy rescue_tiers[4] {
             {true, 4u, true, has_loops ? 4u : 0u, true},
             {false, 4u, true, has_loops ? 2u : 0u, true},
             {false, 0u, true, has_loops ? 1u : 0u, true},
+            {false, 0u, false, has_loops ? 1u : 0u, true},
         };
-        const uint32_t max_tiers = (has_loops || has_scratch || has_locals) ? 3u : 1u;
+        const CompilePolicy opencl_occ_tiers[2] {
+            {true, 8u, true, 0u, true},
+            {true, 4u, true, has_loops ? 4u : 0u, true},
+        };
+        const CompilePolicy *tiers = primary_needs_rescue ? rescue_tiers : opencl_occ_tiers;
+        const uint32_t max_tiers =
+            primary_needs_rescue ? ((has_loops || has_scratch || has_locals) ? 4u : 1u)
+                                 : (has_loops ? 2u : 1u);
         for (uint32_t ti = 0u; ti < max_tiers; ++ti) {
-            if (bin->info.num_gprs <= 64u && bin->info.slm_size == 0u && bin->code_size <= 32768u) {
+            if (ti == 3u && (bin->info.num_spills_to_mem == 0u || smem_scratch_per_thread == 0u)) {
                 break;
             }
-            if (ti == 2u && bin->info.num_gprs <= 64u && bin->code_size <= 32768u) {
+            if (bin->info.num_gprs <= target_gprs &&
+                bin->info.num_spills_to_mem == 0u &&
+                bin->info.slm_size == 0u &&
+                bin->code_size <= 32768u) {
                 break;
             }
-            nir_shader *cand = nir_shader_clone(nullptr, backup_nir);
+            if (ti == 2u &&
+                bin->info.num_gprs <= target_gprs &&
+                bin->info.num_spills_to_mem == 0u &&
+                bin->code_size <= 32768u) {
+                break;
+            }
+            nir_shader *base_nir = ensure_backup_nir();
+            nir_shader *cand = base_nir ? nir_shader_clone(nullptr, base_nir) : nullptr;
             if (!cand) {
                 break;
             }
             uint16_t alt_smem_scratch = 0u;
+            uint32_t alt_root_buf_used = 0xffffffffu;
+            bool alt_uses_base_draw = true;
+            uint64_t alt_same_pixel_tex_mask[2] = {0ull, 0ull};
+            std::vector<uint8_t> alt_rodata;
             nvair::FixedCbufReads alt_reads {};
-            struct nak_shader_bin *alt_bin =
-                compile_candidate(cand, tiers[ti], alt_reads, false, nullptr, &alt_smem_scratch);
+            struct nak_shader_bin *alt_bin = compile_candidate(cand,
+                                                               tiers[ti],
+                                                               alt_reads,
+                                                               false,
+                                                               nullptr,
+                                                               &alt_smem_scratch,
+                                                               &alt_root_buf_used,
+                                                               nullptr,
+                                                               false,
+                                                               alt_same_pixel_tex_mask,
+                                                               &alt_rodata,
+                                                               &alt_uses_base_draw);
             ralloc_free(cand);
             if (!alt_bin) {
                 continue;
@@ -953,36 +2188,51 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
             const uint64_t alt_warps = std::max<uint32_t>(1u, alt_bin->info.max_warps_per_sm);
             const uint64_t old_cycles = std::max<uint64_t>(1u, bin->info.num_static_cycles);
             const uint64_t alt_cycles = std::max<uint64_t>(1u, alt_bin->info.num_static_cycles);
+            const bool no_new_spills = (alt_bin->info.num_spills_to_mem <= bin->info.num_spills_to_mem);
+            const bool fewer_spills = (alt_bin->info.num_spills_to_mem < bin->info.num_spills_to_mem) &&
+                                      (alt_bin->info.max_warps_per_sm >= bin->info.max_warps_per_sm) &&
+                                      (alt_bin->code_size <= std::max<uint32_t>(32768u, bin->code_size));
 
-            const bool better_occ = (alt_bin->info.max_warps_per_sm > bin->info.max_warps_per_sm) &&
+            const bool occ_cycle_ok =
+                primary_needs_rescue
+                    ? (alt_cycles * old_warps <= old_cycles * alt_warps * 110ULL / 100ULL)
+                    : (alt_cycles * old_warps <= old_cycles * alt_warps * 90ULL / 100ULL &&
+                       alt_cycles <= old_cycles * 120ULL / 100ULL);
+            const bool better_occ = no_new_spills &&
+                                    (alt_bin->info.max_warps_per_sm > bin->info.max_warps_per_sm) &&
                                     (alt_bin->info.slm_size <= bin->info.slm_size + 32u) &&
-                                    (alt_cycles * old_warps <= old_cycles * alt_warps * 110ULL / 100ULL ||
-                                     alt_bin->info.num_instrs <= bin->info.num_instrs * 115u / 100u);
-            const bool fits_l1i = (alt_bin->info.max_warps_per_sm == bin->info.max_warps_per_sm) &&
+                                    occ_cycle_ok;
+            const bool fits_l1i = no_new_spills &&
+                                  (alt_bin->info.max_warps_per_sm == bin->info.max_warps_per_sm) &&
                                   (bin->code_size > 32768u && alt_bin->code_size <= 32768u) &&
                                   (alt_bin->info.slm_size <= bin->info.slm_size);
-            const bool same_occ_tighter = (alt_bin->info.max_warps_per_sm == bin->info.max_warps_per_sm) &&
+            const bool same_occ_tighter = no_new_spills &&
+                                          (alt_bin->info.max_warps_per_sm == bin->info.max_warps_per_sm) &&
                                           (alt_bin->info.num_gprs < bin->info.num_gprs) &&
                                           (alt_bin->info.slm_size <= bin->info.slm_size) &&
                                           (alt_bin->info.num_instrs <= bin->info.num_instrs);
-            if (better_occ || fits_l1i || same_occ_tighter) {
+            if (fewer_spills || better_occ || fits_l1i || same_occ_tighter) {
                 nak_shader_bin_destroy(bin);
                 bin = alt_bin;
                 reads = alt_reads;
                 smem_scratch_per_thread = alt_smem_scratch;
+                root_buf_used_mask = alt_root_buf_used;
+                uses_base_draw = alt_uses_base_draw;
+                chosen_rodata = std::move(alt_rodata);
+                same_pixel_tex_mask[0] = alt_same_pixel_tex_mask[0];
+                same_pixel_tex_mask[1] = alt_same_pixel_tex_mask[1];
             } else {
                 nak_shader_bin_destroy(alt_bin);
             }
         }
     }
     if (bin &&
-        backup_nir &&
+        can_retry_occupancy &&
         stack_accesses &&
-        smem_scratch_per_thread &&
         bin->info.slm_size == 0u &&
         compiler->dev.sm_smem_size_count > 0u) {
         const uint32_t shared_bytes = 1024u * compiler->dev.sm_smem_sizes_kB[compiler->dev.sm_smem_size_count - 1u];
-        const bool variable = backup_nir->info.workgroup_size_variable;
+        const bool variable = initial_wg_variable;
         auto resident_warps = [&](const nak_shader_bin *code, uint16_t frame) {
             if (!variable) {
                 const auto &size = code->info.cs.local_size;
@@ -997,36 +2247,63 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
             }
             return std::min<uint32_t>(code->info.max_warps_per_sm, shared_bytes / (32u * frame));
         };
-        const uint32_t original_warps = resident_warps(bin, smem_scratch_per_thread);
+        const uint32_t original_warps = smem_scratch_per_thread ? resident_warps(bin, smem_scratch_per_thread) : 0u;
         // A one-warp group cannot benefit from a smaller frame once resident blocks are saturated.
         const bool block_limited =
-            variable && compiler->dev.max_blocks_per_mp && original_warps >= compiler->dev.max_blocks_per_mp;
+            smem_scratch_per_thread && variable && compiler->dev.max_blocks_per_mp &&
+            original_warps >= compiler->dev.max_blocks_per_mp;
         const bool single_warp =
             opts && opts->max_total_threads_per_threadgroup && opts->max_total_threads_per_threadgroup <= 32u;
-        if (original_warps < bin->info.max_warps_per_sm && !(block_limited && single_warp)) {
-            uint32_t split_accesses = 0u;
-            uint16_t split_frame = 0u;
-            nvair::FixedCbufReads split_reads {};
-            nak_shader_bin *alt = compile_candidate(
-                backup_nir, primary_pol, split_reads, false, nullptr, &split_frame, &split_accesses, true);
-            if (alt &&
-                split_frame &&
-                alt->info.slm_size == 0u &&
-                alt->info.crs_size <= bin->info.crs_size &&
-                alt->code_size <= 32768u &&
-                resident_warps(alt, split_frame) > original_warps) {
-                std::swap(bin, alt);
-                reads = split_reads;
-                smem_scratch_per_thread = split_frame;
-                prefer_unsplit_single_warp = block_limited;
+        if (smem_scratch_per_thread == 0u ||
+            (original_warps < bin->info.max_warps_per_sm && !(block_limited && single_warp))) {
+            nir_shader *split_cand = ensure_backup_nir();
+            if (split_cand) {
+                uint32_t split_accesses = 0u;
+                uint16_t split_frame = 0u;
+                uint32_t split_root_buf_used = 0xffffffffu;
+                bool split_uses_base_draw = true;
+                uint64_t split_same_pixel_tex_mask[2] = {0ull, 0ull};
+                std::vector<uint8_t> split_rodata;
+                nvair::FixedCbufReads split_reads {};
+                nak_shader_bin *alt = compile_candidate(split_cand,
+                                                        primary_pol,
+                                                        split_reads,
+                                                        false,
+                                                        nullptr,
+                                                        &split_frame,
+                                                        &split_root_buf_used,
+                                                        &split_accesses,
+                                                        true,
+                                                        split_same_pixel_tex_mask,
+                                                        &split_rodata,
+                                                        &split_uses_base_draw);
+                const bool accept_split =
+                    alt && split_frame && alt->info.slm_size == 0u &&
+                    alt->info.num_spills_to_mem <= bin->info.num_spills_to_mem &&
+                    alt->info.crs_size <= bin->info.crs_size && alt->code_size <= 32768u &&
+                    (smem_scratch_per_thread
+                         ? (resident_warps(alt, split_frame) > original_warps)
+                         : (alt->info.num_spills_to_mem == 0u &&
+                            resident_warps(alt, split_frame) >= bin->info.max_warps_per_sm));
+                if (accept_split) {
+                    std::swap(bin, alt);
+                    reads = split_reads;
+                    smem_scratch_per_thread = split_frame;
+                    root_buf_used_mask = split_root_buf_used;
+                    uses_base_draw = split_uses_base_draw;
+                    chosen_rodata = std::move(split_rodata);
+                    same_pixel_tex_mask[0] = split_same_pixel_tex_mask[0];
+                    same_pixel_tex_mask[1] = split_same_pixel_tex_mask[1];
+                    prefer_unsplit_single_warp = block_limited;
 #ifdef DEBUG
-                if (opts && opts->dump_nir) {
-                    nir_dump += "\nprivate_stack_split_accesses=" + std::to_string(split_accesses) + "\n";
-                }
+                    if (opts && opts->dump_nir) {
+                        nir_dump += "\nprivate_stack_split_accesses=" + std::to_string(split_accesses) + "\n";
+                    }
 #endif
-            }
-            if (alt) {
-                nak_shader_bin_destroy(alt);
+                }
+                if (alt) {
+                    nak_shader_bin_destroy(alt);
+                }
             }
         }
     }
@@ -1115,7 +2392,7 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
     if (bin->asm_str) {
         h->asm_str = bin->asm_str;
     }
-    h->rodata = std::move(rodata);
+    h->rodata = std::move(chosen_rodata);
     h->nir_str = std::move(nir_dump);
 
     nak_shader_bin_destroy(bin);
@@ -1130,12 +2407,31 @@ NVAirStatus compile_bitcode_impl(NVAirCompiler *compiler,
     h->pub.cache_hit = false;
     h->pub.matrix_usage = requires_matrix ? NVAIR_MATRIX_REQUIRED : NVAIR_MATRIX_NONE;
     reads.apply(refl);
+    uint8_t only_bits = 0u;
+    const uint32_t n_cb = refl.num_hw_cbufs > NV_MAX_HW_CBUFS ? NV_MAX_HW_CBUFS : refl.num_hw_cbufs;
+    for (uint32_t k = 0u; k < n_cb; ++k) {
+        const uint32_t slot = refl.hw_cbuf_slots[k];
+        if (slot < NV_ROOT_CBUF_MAX_BUFFERS && (root_buf_used_mask & (1u << slot)) == 0u) {
+            only_bits |= static_cast<uint8_t>(1u << k);
+        }
+    }
+    refl.hw_cbuf_only_bits = only_bits;
+    refl.same_pixel_tex_mask[0] = same_pixel_tex_mask[0];
+    refl.same_pixel_tex_mask[1] = same_pixel_tex_mask[1];
+    refl.uses_base_draw = uses_base_draw;
     h->pub.reflection = refl;
 
-    if (opts && opts->cache_dir && opts->cache_dir[0] && !opts->skip_cache) {
-        nvair::CacheRecord rec;
-        nvair::populate_cache_record(h->pub, rec);
-        nvair::cache_store_record(opts->cache_dir, cache_key, rec);
+    const bool store_disk_cache = opts && opts->cache_dir && opts->cache_dir[0] && !opts->skip_cache;
+    const bool cacheable = !opts || !opts->dump_asm || h->pub.asm_str;
+    if (cacheable && (want_mem_cache || store_disk_cache)) {
+        auto rec = std::make_shared<nvair::CacheRecord>();
+        nvair::populate_cache_record(h->pub, *rec);
+        if (want_mem_cache) {
+            nvair::cache_mem_insert(cache_key, rec);
+        }
+        if (store_disk_cache) {
+            nvair::cache_store_record_async(opts->cache_dir, cache_key, rec);
+        }
     }
 
     *out_result = &h->pub;
@@ -1208,7 +2504,10 @@ NVAirStatus nvair_metallib_list(
     }
     std::vector<nvair::MetallibSlice> slices;
     std::string err;
-    const NVAirStatus st = nvair::parse_metallib_container(static_cast<const uint8_t *>(data), size, slices, err);
+    // Embedded HASH tags are still copied by parse_metallib_container(); skip expensive full-library SHA-256 fallback.
+    constexpr bool compute_hashes = false;
+    const NVAirStatus st =
+        nvair::parse_metallib_container(static_cast<const uint8_t *>(data), size, slices, err, compute_hashes);
     if (st != NVAIR_OK) {
         *out_total_count = 0;
         return st;
@@ -1276,6 +2575,9 @@ NVAirStatus nvair_compute_cache_key(NVAirCompiler *compiler,
                                     const NVAirCompileOptions *options,
                                     uint8_t out_key[32]) {
     if (!compiler || !payload || payload_size < 4 || !out_key) {
+        return NVAIR_ERR_INVALID_ARG;
+    }
+    if (options && (bool(options->raytracing_runtime) != bool(options->raytracing_runtime_size))) {
         return NVAIR_ERR_INVALID_ARG;
     }
     const auto *bytes = static_cast<const uint8_t *>(payload);
@@ -1354,7 +2656,7 @@ NVAirStatus nvair_result_deserialize(
         return NVAIR_ERR_UNSUPPORTED_SM;
     }
     auto *h = new nvair::ResultHolder();
-    nvair::fill_pub_from_cache(h, rec, key);
+    nvair::fill_pub_from_cache(h, std::move(rec), key);
     *out_result = &h->pub;
     return NVAIR_OK;
 }
@@ -1405,7 +2707,7 @@ NVAirStatus nvair_fill_qmd(const NVAirCompiler *compiler,
                            const NVAirQmdDesc *desc,
                            void *qmd_out,
                            size_t qmd_size) {
-    if (!compiler || !result || !desc || !qmd_out) {
+    if (!compiler || !result || !desc || !qmd_out || reinterpret_cast<uintptr_t>(qmd_out) % alignof(uint32_t)) {
         return NVAIR_ERR_INVALID_ARG;
     }
     if (result->stage != NVAIR_STAGE_COMPUTE) {
@@ -1458,7 +2760,13 @@ NVAirStatus nvair_fill_qmd(const NVAirCompiler *compiler,
         return qst;
     }
 
-    nak_fill_qmd(&compiler->dev, &info, &qi, qmd_out, qmd_size);
+    if (qmd_size <= NVAIR_MAX_QMD_SIZE) {
+        alignas(64) uint8_t local_qmd[NVAIR_MAX_QMD_SIZE];
+        nak_fill_qmd(&compiler->dev, &info, &qi, local_qmd, qmd_size);
+        std::memcpy(qmd_out, local_qmd, qmd_size);
+    } else {
+        nak_fill_qmd(&compiler->dev, &info, &qi, qmd_out, qmd_size);
+    }
     return NVAIR_OK;
 }
 
@@ -1545,5 +2853,530 @@ void nvair_arg_buffer_reflection_destroy(NVAirArgBufferReflection *refl) {
     delete[] refl->layouts;
     delete[] refl->slots;
     delete refl;
+}
+
+static void strip_type_qualifiers(std::string &s) {
+    auto trim = [&]() {
+        while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) {
+            s.erase(s.begin());
+        }
+        while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '&' || s.back() == '*')) {
+            s.pop_back();
+        }
+    };
+    trim();
+    static const char *const kPrefixes[] {"const ", "struct.", "class.", "struct ", "class ", "thread ", "device ", "constant ", "threadgroup "};
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (const char *p : kPrefixes) {
+            const size_t n = std::strlen(p);
+            if (s.size() > n && s.compare(0, n, p) == 0) {
+                s.erase(0, n);
+                trim();
+                changed = true;
+            }
+        }
+    }
+}
+
+static bool apply_type_name_to_stitch_param(const std::string &raw_name, NVAirStitchableParam &out) {
+    if (raw_name.empty()) {
+        return false;
+    }
+    std::string t = raw_name;
+    strip_type_qualifiers(t);
+    if (t.empty()) {
+        return false;
+    }
+    struct TypeMapEntry {
+        const char *name;
+        uint32_t dt;
+    };
+    static const TypeMapEntry kMap[] {
+        {"void", 0u},
+        {"float", 3u},   {"float2", 4u},   {"float3", 5u},   {"float4", 6u},
+        {"float2x2", 7u}, {"float2x3", 8u}, {"float2x4", 9u},
+        {"float3x2", 10u}, {"float3x3", 11u}, {"float3x4", 12u},
+        {"float4x2", 13u}, {"float4x3", 14u}, {"float4x4", 15u},
+        {"half", 16u},   {"half2", 17u},   {"half3", 18u},   {"half4", 19u},
+        {"half2x2", 20u}, {"half2x3", 21u}, {"half2x4", 22u},
+        {"half3x2", 23u}, {"half3x3", 24u}, {"half3x4", 25u},
+        {"half4x2", 26u}, {"half4x3", 27u}, {"half4x4", 28u},
+        {"int", 29u},    {"int2", 30u},    {"int3", 31u},    {"int4", 32u},
+        {"uint", 33u},   {"uint2", 34u},   {"uint3", 35u},   {"uint4", 36u},
+        {"short", 37u},  {"short2", 38u},  {"short3", 39u},  {"short4", 40u},
+        {"ushort", 41u}, {"ushort2", 42u}, {"ushort3", 43u}, {"ushort4", 44u},
+        {"char", 45u},   {"char2", 46u},   {"char3", 47u},   {"char4", 48u},
+        {"uchar", 49u},  {"uchar2", 50u},  {"uchar3", 51u},  {"uchar4", 52u},
+        {"bool", 53u},   {"bool2", 54u},   {"bool3", 55u},   {"bool4", 56u},
+        {"sampler", 59u},
+        {"long", 103u},  {"long2", 104u},  {"long3", 105u},  {"long4", 106u},
+        {"ulong", 107u}, {"ulong2", 108u}, {"ulong3", 109u}, {"ulong4", 110u},
+        {"bfloat", 121u}, {"bfloat2", 122u}, {"bfloat3", 123u}, {"bfloat4", 124u},
+    };
+    for (const auto &e : kMap) {
+        if (t == e.name) {
+            out.data_type = e.dt;
+            out.struct_name[0] = '\0';
+            return true;
+        }
+    }
+    if (t.rfind("texture", 0) == 0 || t.rfind("depth", 0) == 0) {
+        out.data_type = 58u;
+        out.is_depth_texture = (t.rfind("depth", 0) == 0);
+        out.tex_data_type = (t.find("half") != std::string::npos) ? 16u
+                            : (t.find("uint") != std::string::npos) ? 33u
+                            : (t.find("int") != std::string::npos) ? 29u
+                            : 3u;
+        if (t.find("cube_array") != std::string::npos) {
+            out.tex_type = 6u;
+        } else if (t.find("cube") != std::string::npos) {
+            out.tex_type = 5u;
+        } else if (t.find("3d") != std::string::npos) {
+            out.tex_type = 7u;
+        } else if (t.find("2d_ms_array") != std::string::npos) {
+            out.tex_type = 8u;
+        } else if (t.find("2d_ms") != std::string::npos) {
+            out.tex_type = 4u;
+        } else if (t.find("2d_array") != std::string::npos) {
+            out.tex_type = 3u;
+        } else if (t.find("1d_array") != std::string::npos) {
+            out.tex_type = 1u;
+        } else if (t.find("1d") != std::string::npos) {
+            out.tex_type = 0u;
+        } else if (t.find("buffer") != std::string::npos) {
+            out.tex_type = 9u;
+        } else {
+            out.tex_type = 2u;
+        }
+        return true;
+    }
+    out.data_type = 1u; // MTLDataTypeStruct
+    std::snprintf(out.struct_name, sizeof(out.struct_name), "%s", t.c_str());
+    return true;
+}
+
+static void fill_stitch_param_from_air_type(const nvair::AirModule &mod, uint32_t ty_id, NVAirStitchableParam &out) {
+    if (ty_id >= mod.types.size()) {
+        return;
+    }
+    const nvair::AirType &t = mod.types[ty_id];
+    auto map_scalar = [](nvair::TypeKind k, uint32_t bits, uint32_t vec_n) -> uint32_t {
+        const uint32_t off = (vec_n >= 2u && vec_n <= 4u) ? (vec_n - 1u) : 0u;
+        if (k == nvair::TypeKind::Float) {
+            return 3u + off;
+        }
+        if (k == nvair::TypeKind::Half) {
+            return 16u + off;
+        }
+        if (k == nvair::TypeKind::BFloat) {
+            return 121u + off;
+        }
+        if (k == nvair::TypeKind::Integer) {
+            if (bits == 1u) return 53u + off;
+            if (bits == 8u) return 45u + off;
+            if (bits == 16u) return 37u + off;
+            if (bits == 64u) return 103u + off;
+            return 29u + off;
+        }
+        return 0u;
+    };
+    switch (t.kind) {
+    case nvair::TypeKind::Void:
+        out.data_type = 0u;
+        break;
+    case nvair::TypeKind::Float:
+    case nvair::TypeKind::Half:
+    case nvair::TypeKind::BFloat:
+    case nvair::TypeKind::Integer:
+        out.data_type = map_scalar(t.kind, t.bit_width, 1u);
+        break;
+    case nvair::TypeKind::Vector:
+        if (t.elem_type < mod.types.size()) {
+            const nvair::AirType &et = mod.types[t.elem_type];
+            out.data_type = map_scalar(et.kind, et.bit_width, static_cast<uint32_t>(t.num_elems));
+        }
+        break;
+    case nvair::TypeKind::Struct: {
+        out.data_type = 1u;
+        if (!t.name.empty()) {
+            std::string sn = t.name;
+            strip_type_qualifiers(sn);
+            std::snprintf(out.struct_name, sizeof(out.struct_name), "%s", sn.c_str());
+        }
+        break;
+    }
+    case nvair::TypeKind::Pointer:
+    case nvair::TypeKind::OpaquePointer: {
+        out.addr_space = t.addrspace;
+        if (t.kind == nvair::TypeKind::Pointer && t.elem_type < mod.types.size()) {
+            const nvair::AirType &et = mod.types[t.elem_type];
+            if (et.kind == nvair::TypeKind::Struct && !et.name.empty()) {
+                std::string sn = et.name;
+                strip_type_qualifiers(sn);
+                if (sn.find("texture") != std::string::npos || sn.find("depth") != std::string::npos) {
+                    apply_type_name_to_stitch_param(sn, out);
+                    return;
+                }
+                if (sn.find("sampler") != std::string::npos && sn.find("coreimage") == std::string::npos) {
+                    out.data_type = 59u;
+                    return;
+                }
+                if (t.addrspace == 0u) {
+                    out.data_type = 1u;
+                    std::snprintf(out.struct_name, sizeof(out.struct_name), "%s", sn.c_str());
+                    return;
+                }
+            }
+        }
+        out.data_type = 60u; // MTLDataTypePointer
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+static const nvair::AirMetadata *stitch_md_1based(const nvair::AirModule &mod, uint32_t ref) {
+    if (ref == 0u || ref > mod.metadata.size()) {
+        return nullptr;
+    }
+    return &mod.metadata[ref - 1u];
+}
+
+static const nvair::AirMetadata *stitch_md_0based(const nvair::AirModule &mod, uint32_t ref) {
+    if (ref >= mod.metadata.size()) {
+        return nullptr;
+    }
+    return &mod.metadata[ref];
+}
+
+static bool stitch_md_str(const nvair::AirModule &mod, uint32_t ref_1based, std::string &out) {
+    const nvair::AirMetadata *m = stitch_md_1based(mod, ref_1based);
+    if (!m || m->kind != nvair::MdKind::String) {
+        return false;
+    }
+    out = m->str;
+    return true;
+}
+
+static bool stitch_md_u64(const nvair::AirModule &mod, uint32_t ref_1based, uint64_t &out) {
+    const nvair::AirMetadata *m = stitch_md_1based(mod, ref_1based);
+    if (!m || m->kind != nvair::MdKind::Value) {
+        return false;
+    }
+    const nvair::AirValue *v = nvair::get_value(mod, nullptr, m->value_id);
+    if (!v) {
+        return false;
+    }
+    if (v->kind == nvair::ValueKind::ConstInt) {
+        out = v->int_val;
+        return true;
+    }
+    if (v->kind == nvair::ValueKind::ConstNull) {
+        out = 0ull;
+        return true;
+    }
+    return false;
+}
+
+static void overlay_stitch_tuple_md(const nvair::AirModule &mod,
+                                    const nvair::AirMetadata &tup,
+                                    NVAirStitchableParam &out) {
+    for (size_t i = 0; i < tup.operands.size(); ++i) {
+        std::string tag;
+        if (!stitch_md_str(mod, tup.operands[i], tag)) {
+            continue;
+        }
+        if (tag == "air.arg_name" && i + 1 < tup.operands.size()) {
+            std::string nm;
+            if (stitch_md_str(mod, tup.operands[i + 1], nm) && !nm.empty()) {
+                std::snprintf(out.name, sizeof(out.name), "%s", nm.c_str());
+                ++i;
+            }
+        } else if (tag == "air.arg_type_name" && i + 1 < tup.operands.size()) {
+            std::string tn;
+            if (stitch_md_str(mod, tup.operands[i + 1], tn) && !tn.empty()) {
+                apply_type_name_to_stitch_param(tn, out);
+                ++i;
+            }
+        } else if (tag == "air.struct_type" && i + 1 < tup.operands.size()) {
+            std::string sn;
+            if (stitch_md_str(mod, tup.operands[i + 1], sn) && !sn.empty()) {
+                out.data_type = 1u;
+                std::snprintf(out.struct_name, sizeof(out.struct_name), "%s", sn.c_str());
+                ++i;
+            }
+        } else if (tag == "air.read") {
+            out.access = 0u;
+            out.tex_access = 1u;
+        } else if (tag == "air.read_write") {
+            out.access = 1u;
+            out.tex_access = 3u;
+        } else if (tag == "air.write") {
+            out.access = 2u;
+            out.tex_access = 2u;
+        } else if (tag == "air.sample") {
+            out.access = 0u;
+            out.tex_access = 0u;
+        }
+    }
+}
+
+static void extract_stitch_type_recursive(const nvair::AirModule &mod,
+                                          uint32_t ref_1based,
+                                          NVAirStitchableParam &out,
+                                          int depth) {
+    if (depth > 8) {
+        return;
+    }
+    const nvair::AirMetadata *m = stitch_md_1based(mod, ref_1based);
+    if (!m || m->kind != nvair::MdKind::Tuple || m->operands.empty()) {
+        return;
+    }
+    overlay_stitch_tuple_md(mod, *m, out);
+    std::string head;
+    if (stitch_md_str(mod, m->operands[0], head)) {
+        if (head == "air.struct_type") {
+            for (size_t i = 1; i < m->operands.size(); ++i) {
+                std::string sn;
+                if (stitch_md_str(mod, m->operands[i], sn) && !sn.empty()) {
+                    out.data_type = 1u;
+                    std::snprintf(out.struct_name, sizeof(out.struct_name), "%s", sn.c_str());
+                    return;
+                }
+            }
+            return;
+        }
+        if (head == "air.record_field") {
+            return;
+        }
+    }
+    for (uint32_t op : m->operands) {
+        extract_stitch_type_recursive(mod, op, out, depth + 1);
+    }
+}
+
+static void apply_stitching_info_tuple(const nvair::AirModule &mod,
+                                       const nvair::AirMetadata &ex,
+                                       NVAirStitchableReflection &refl) {
+    if (ex.operands.size() >= 2) {
+        const nvair::AirMetadata *ret_md = stitch_md_1based(mod, ex.operands[1]);
+        std::string rhead;
+        if (ret_md && ret_md->kind == nvair::MdKind::Tuple && !ret_md->operands.empty() &&
+            stitch_md_str(mod, ret_md->operands[0], rhead) && rhead == "air.stitching_type") {
+            extract_stitch_type_recursive(mod, ex.operands[1], refl.return_type, 0);
+        }
+    }
+    uint32_t arg_cursor = 0u;
+    std::function<void(const nvair::AirMetadata &, int)> walk = [&](const nvair::AirMetadata &node, int depth) {
+        if (depth > 6) {
+            return;
+        }
+        std::string head;
+        if (!node.operands.empty() && stitch_md_str(mod, node.operands[0], head)) {
+            if (head == "air.stitching_argument") {
+                uint32_t target_idx = arg_cursor;
+                uint64_t explicit_idx = 0;
+                if (node.operands.size() >= 2 && stitch_md_u64(mod, node.operands[1], explicit_idx) &&
+                    explicit_idx < NVAIR_MAX_STITCHABLE_ARGS) {
+                    target_idx = static_cast<uint32_t>(explicit_idx);
+                }
+                if (target_idx < refl.num_args) {
+                    for (size_t m = 1; m < node.operands.size(); ++m) {
+                        std::string aname;
+                        if (stitch_md_str(mod, node.operands[m], aname) && !aname.empty() &&
+                            aname.rfind("air.", 0) != 0) {
+                            std::snprintf(refl.args[target_idx].name, sizeof(refl.args[target_idx].name), "%s", aname.c_str());
+                        } else {
+                            extract_stitch_type_recursive(mod, node.operands[m], refl.args[target_idx], 0);
+                        }
+                    }
+                }
+                ++arg_cursor;
+                return;
+            }
+            if (head == "air.stitching_type" || head == "air.struct_type") {
+                return;
+            }
+        }
+        for (uint32_t op : node.operands) {
+            const nvair::AirMetadata *ch = stitch_md_1based(mod, op);
+            if (ch && ch->kind == nvair::MdKind::Tuple) {
+                walk(*ch, depth + 1);
+            }
+        }
+    };
+    walk(ex, 0);
+}
+
+NVAirStatus nvair_reflect_stitchable_function(const void *data,
+                                              size_t size,
+                                              bool is_metallib,
+                                              const char *entry_name,
+                                              NVAirStitchableReflection *out_reflection) {
+    if (!data || size == 0 || !out_reflection) {
+        return NVAIR_ERR_INVALID_ARG;
+    }
+    std::memset(out_reflection, 0, sizeof(*out_reflection));
+
+    const uint8_t *bytes = static_cast<const uint8_t *>(data);
+    const uint8_t *bc_ptr = bytes;
+    size_t bc_size = size;
+    std::string err;
+
+    if (is_metallib || (size >= 4 && std::memcmp(bytes, "MTLB", 4) == 0)) {
+        std::vector<nvair::MetallibSlice> slices;
+        NVAirStatus st = nvair::parse_metallib_container(bytes, size, slices, err);
+        if (st != NVAIR_OK) {
+            return st;
+        }
+        const nvair::MetallibSlice *chosen = nullptr;
+        for (const auto &s : slices) {
+            if (!entry_name || entry_name[0] == '\0' || std::strcmp(s.entry.name, entry_name) == 0) {
+                chosen = &s;
+                break;
+            }
+        }
+        if (!chosen) {
+            return NVAIR_ERR_ENTRY_NOT_FOUND;
+        }
+        bc_ptr = chosen->bitcode_ptr;
+        bc_size = chosen->bitcode_size;
+    }
+
+    nvair::AirModule mod;
+    NVAirStatus st = nvair::parse_llvm_bitcode(bc_ptr, bc_size, mod, err);
+    if (st != NVAIR_OK) {
+        return st;
+    }
+
+    uint32_t fn_idx = nvair::kInvalidId;
+    if (entry_name && entry_name[0] != '\0') {
+        fn_idx = mod.find_function(entry_name);
+    }
+    if (fn_idx == nvair::kInvalidId) {
+        for (uint32_t fi = 0; fi < mod.functions.size(); ++fi) {
+            const auto &f = mod.functions[fi];
+            if (f.is_declaration) {
+                continue;
+            }
+            if (f.name.rfind("_ZN5metal", 0) == 0 || f.name.rfind("air.", 0) == 0 || f.name.rfind("llvm.", 0) == 0) {
+                continue;
+            }
+            fn_idx = fi;
+            break;
+        }
+    }
+    if (fn_idx >= mod.functions.size()) {
+        return NVAIR_ERR_ENTRY_NOT_FOUND;
+    }
+
+    const nvair::AirFunction &fn = mod.functions[fn_idx];
+    if (fn.func_type_id < mod.types.size()) {
+        const nvair::AirType &ft = mod.types[fn.func_type_id];
+        fill_stitch_param_from_air_type(mod, ft.ret_type, out_reflection->return_type);
+        std::snprintf(out_reflection->return_type.name, sizeof(out_reflection->return_type.name), "return");
+    }
+
+    const uint32_t nargs = static_cast<uint32_t>(std::min<size_t>(fn.arg_vals.size(), NVAIR_MAX_STITCHABLE_ARGS));
+    out_reflection->num_args = nargs;
+    for (uint32_t ai = 0; ai < nargs; ++ai) {
+        NVAirStitchableParam &ap = out_reflection->args[ai];
+        ap.index = ai;
+        const nvair::AirValue *av = nvair::get_value(mod, &fn, fn.arg_vals[ai]);
+        if (av) {
+            if (!av->name.empty()) {
+                std::snprintf(ap.name, sizeof(ap.name), "%s", av->name.c_str());
+            } else {
+                std::snprintf(ap.name, sizeof(ap.name), "arg%u", ai);
+            }
+            fill_stitch_param_from_air_type(mod, av->type_id, ap);
+        } else {
+            std::snprintf(ap.name, sizeof(ap.name), "arg%u", ai);
+        }
+    }
+
+    static const char *const kMetaKeys[] {"air.visible", "air.stitchable", "air.kernel", "air.fragment", "air.vertex"};
+    for (const char *mk : kMetaKeys) {
+        auto mit = mod.named_metadata.find(mk);
+        if (mit == mod.named_metadata.end()) {
+            continue;
+        }
+        for (uint32_t md_id : mit->second) {
+            const nvair::AirMetadata *em = stitch_md_0based(mod, md_id);
+            if (!em || em->kind != nvair::MdKind::Tuple || em->operands.empty()) {
+                continue;
+            }
+            const nvair::AirMetadata *fm = stitch_md_1based(mod, em->operands[0]);
+            if (!fm || fm->kind != nvair::MdKind::Value) {
+                continue;
+            }
+            const nvair::AirValue *fv = nvair::get_value(mod, nullptr, fm->value_id);
+            if (!fv || fv->kind != nvair::ValueKind::Function || fv->func_index != fn_idx) {
+                continue;
+            }
+            if (em->operands.size() > 1) {
+                const nvair::AirMetadata *olist = stitch_md_1based(mod, em->operands[1]);
+                if (olist && olist->kind == nvair::MdKind::Tuple && !olist->operands.empty()) {
+                    const nvair::AirMetadata *ot = stitch_md_1based(mod, olist->operands[0]);
+                    if (ot && ot->kind == nvair::MdKind::Tuple) {
+                        overlay_stitch_tuple_md(mod, *ot, out_reflection->return_type);
+                    }
+                }
+            }
+            if (em->operands.size() > 2) {
+                const nvair::AirMetadata *ilist = stitch_md_1based(mod, em->operands[2]);
+                if (ilist && ilist->kind == nvair::MdKind::Tuple) {
+                    const uint32_t m_nargs = static_cast<uint32_t>(
+                        std::min<size_t>(ilist->operands.size(), NVAIR_MAX_STITCHABLE_ARGS));
+                    if (m_nargs > out_reflection->num_args) {
+                        out_reflection->num_args = m_nargs;
+                    }
+                    for (uint32_t ai = 0; ai < m_nargs; ++ai) {
+                        const nvair::AirMetadata *at = stitch_md_1based(mod, ilist->operands[ai]);
+                        if (!at || at->kind != nvair::MdKind::Tuple) {
+                            continue;
+                        }
+                        uint32_t target_idx = ai;
+                        uint64_t explicit_idx = 0;
+                        if (!at->operands.empty() && stitch_md_u64(mod, at->operands[0], explicit_idx) &&
+                            explicit_idx < NVAIR_MAX_STITCHABLE_ARGS) {
+                            target_idx = static_cast<uint32_t>(explicit_idx);
+                        }
+                        out_reflection->args[target_idx].index = target_idx;
+                        overlay_stitch_tuple_md(mod, *at, out_reflection->args[target_idx]);
+                    }
+                }
+            }
+            bool applied_stitch_info = false;
+            for (size_t k = 3; k < em->operands.size(); ++k) {
+                const nvair::AirMetadata *ex = stitch_md_1based(mod, em->operands[k]);
+                if (!ex || ex->kind != nvair::MdKind::Tuple || ex->operands.empty()) {
+                    continue;
+                }
+                std::string tag;
+                if (stitch_md_str(mod, ex->operands[0], tag) && tag == "air.stitching_info") {
+                    apply_stitching_info_tuple(mod, *ex, *out_reflection);
+                    applied_stitch_info = true;
+                }
+            }
+            if (!applied_stitch_info) {
+                for (const auto &md_node : mod.metadata) {
+                    if (md_node.kind != nvair::MdKind::Tuple || md_node.operands.empty()) {
+                        continue;
+                    }
+                    std::string tag;
+                    if (stitch_md_str(mod, md_node.operands[0], tag) && tag == "air.stitching_info") {
+                        apply_stitching_info_tuple(mod, md_node, *out_reflection);
+                        break;
+                    }
+                }
+            }
+            return NVAIR_OK;
+        }
+    }
+    return NVAIR_OK;
 }
 }

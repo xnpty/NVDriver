@@ -10,6 +10,11 @@
 
 #include <stdint.h>
 
+enum { NV_VRAM_SUBALLOC_MAX_BYTES = 512U << 10 };
+
+// Fragment banks 0 through 7 belong to the shader root and promoted uniform buffers.
+enum { NV_FRAGMENT_INTERLOCK_CBUF_INDEX = 8 };
+
 typedef struct NVGpuProfile {
     uint8_t sm;
     uint16_t chipset;
