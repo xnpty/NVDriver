@@ -526,13 +526,13 @@ static uint64_t addressAtOffset(uint64_t base, NSUInteger offset) {
     }
     BOOL isPrivate = (sm == MTLStorageModePrivate);
     BOOL isManaged = (sm == MTLStorageModeManaged);
-    BOOL useVidMem = isPrivate || isManaged;
+    BOOL useVidMem = isPrivate || (isManaged && !nvmtl_is_macos27_windowserver());
 
     const NSUInteger alignedLen = isPrivate && !noCopy ? privateVramSize(length, false) : pageAlign4K(length);
     if (!alignedLen)
         return nil;
     NVAccelNewResourceArgs args {};
-    const BOOL constants = isManaged && !noCopy && length <= NV_HW_CBUF_MAX_BYTES;
+    const BOOL constants = useVidMem && isManaged && !noCopy && length <= NV_HW_CBUF_MAX_BYTES;
     if (constants) {
         args.nvMagic = kNVResArgsMagic;
         args.nvFlags = kNVResFlagManagedConstants;
@@ -2768,7 +2768,7 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     const MTLStorageMode sm = descriptor.storageMode;
     const BOOL isPrivate = (sm == MTLStorageModePrivate);
     const BOOL isManaged = (sm == MTLStorageModeManaged);
-    const BOOL useVidMem = (isPrivate || isManaged);
+    const BOOL useVidMem = isPrivate || (isManaged && !nvmtl_is_macos27_windowserver());
     const NSUInteger alignedSize = static_cast<NSUInteger>(pageAlign4K(static_cast<uint64_t>(descriptor.size)));
 
     IOAccelNewResourceArgs args {};

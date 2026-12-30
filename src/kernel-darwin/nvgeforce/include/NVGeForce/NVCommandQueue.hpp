@@ -300,7 +300,8 @@ private:
                                  uint32_t count,
                                  uint32_t generation,
                                  uint32_t &submitted,
-                                 const SubmitContext &submit);
+                                 const SubmitContext &submit,
+                                 bool forceSyncFirst = false);
     IOReturn appendGpfifoLocked(uint64_t gpuVa, uint32_t dwordCount, bool sync, const SubmitContext &submit);
     IOReturn emitPrologueAndBarrierLocked(const vendevtBarrierRec *barrier,
                                           bool needSysmemRead,
@@ -309,7 +310,8 @@ private:
                                           uint32_t submitFlags,
                                           int32_t startTsSlot,
                                           uint32_t startTsTag,
-                                          const SubmitContext &submit);
+                                          const SubmitContext &submit,
+                                          bool *outNeedSyncNext = nullptr);
     void recordOwnStampFenceLocked(uint32_t stampValue);
     bool validBarrier(const vendevtBarrierRec *barrier) const;
     uint64_t resolveStampGpuVa(int stampIndex) const;

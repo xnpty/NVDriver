@@ -43,6 +43,8 @@
 @class NVMTLFunctionHandle;
 @class NVMTLVisibleFunctionTable;
 @class NVMTLDynamicLibrary;
+
+bool nvmtl_is_macos27_windowserver(void);
 @class NVMTLLibrary;
 @class NVMTLFunction;
 @class NVMTLRenderPipelineState;

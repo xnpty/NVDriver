@@ -985,6 +985,8 @@ bool nvmtl_emit_render_to_compute_barrier(const NVMTLDeviceInfo *dev, NVMTLPushB
 
 bool nvmtl_emit_copy_to_render_barrier(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb, bool inval_const);
 
+bool nvmtl_emit_cbuf_copy_sync(const NVMTLDeviceInfo *dev, NVMTLPushBuf *pb);
+
 bool nvmtl_emit_render_stage_barrier(const NVMTLDeviceInfo *dev,
                                      NVMTLPushBuf *pb,
                                      uint32_t after_stages,

@@ -420,6 +420,7 @@ static bool supportsRejectionCallbacks() {
                            scratch:(const NVMTLSlmAllocation &)slm
                 usedGraphicsEngine:(BOOL)usedGraphicsEngine
                  usedComputeEngine:(BOOL)usedComputeEngine
+                    needSysmemRead:(BOOL)needSysmemRead
                       outInitEntry:(NVMTLGpfifoWireEntry *_Nullable)outInitEntry
                           outEntry:(NVMTLGpfifoWireEntry *)outEntry {
     if (!outEntry || !slice.valid || !slice.cpuPtr || slice.gpuVa == 0u) {
@@ -502,9 +503,12 @@ static bool supportsRejectionCallbacks() {
     if (needTsc)
         state.tsc = NVMTLChannelField {devTscGen, candidate.sequence, true};
     if (dw > 0u) {
+        // Stall PBDMA fetch of the user pushbuffer behind kernel prologue L2_SYSMEM_INVALIDATE /
+        // SET_OBJECT / cache invalidations whenever sysmem slabs, init, SLM, or descriptor gens apply.
+        const bool needSync = needInit || needSysmemRead || needIcache || needTic || needTsc || (slm.buffer != nil);
         outEntry->gpu_va = slice.gpuVa;
         outEntry->dword_count = static_cast<uint32_t>(dw);
-        outEntry->flags = 0u;
+        outEntry->flags = needSync ? NVMTL_GPFIFO_FLAG_SYNC : 0u;
     } else {
         *outEntry = NVMTLGpfifoWireEntry {};
     }
@@ -2878,9 +2882,18 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
         for (const auto &packet : _generation->packets) {
             if (packet.type == NVMTL_KERNEL_CMD_REQUIRE_PTE_KINDS)
                 _generation->requiresPteAdmission = true;
-            if (packet.type != NVMTL_KERNEL_CMD_GPFIFO_SUBMIT || !packet.prologue.valid)
+            if (packet.type != NVMTL_KERNEL_CMD_GPFIFO_SUBMIT)
                 continue;
             uint8_t *firstEntry = start + packet.offset + sizeof(NVMTLPacketPrefix);
+            if (!packet.prologue.valid) {
+                if (_generation->needSysmemRead) {
+                    NVMTLGpfifoWireEntry entry {};
+                    memcpy(&entry, firstEntry, sizeof(entry));
+                    entry.flags |= NVMTL_GPFIFO_FLAG_SYNC;
+                    entries.push_back({firstEntry, entry});
+                }
+                continue;
+            }
             NVMTLGpfifoWireEntry initEntry {};
             NVMTLGpfifoWireEntry entry {};
             if (packet.selectsRenderTemplates) {
@@ -2894,6 +2907,7 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
                                            scratch:packet.slm
                                 usedGraphicsEngine:_generation->usedGraphicsEngine
                                  usedComputeEngine:_generation->usedComputeEngine
+                                    needSysmemRead:_generation->needSysmemRead
                                       outInitEntry:(packet.hasInitSlot ? &initEntry : nullptr)
                                           outEntry:&entry]) {
                 return NO;
@@ -2902,8 +2916,22 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
             if (packet.hasInitSlot) {
                 entries.push_back({firstEntry, initEntry});
                 entries.push_back({firstEntry + sizeof(NVMTLGpfifoWireEntry), entry});
+                if (!initEntry.dword_count && !entry.dword_count && _generation->needSysmemRead && packet.operand > 2u) {
+                    uint8_t *payloadEntry = firstEntry + 2u * sizeof(NVMTLGpfifoWireEntry);
+                    NVMTLGpfifoWireEntry pEntry {};
+                    memcpy(&pEntry, payloadEntry, sizeof(pEntry));
+                    pEntry.flags |= NVMTL_GPFIFO_FLAG_SYNC;
+                    entries.push_back({payloadEntry, pEntry});
+                }
             } else {
                 entries.push_back({firstEntry, entry});
+                if (!entry.dword_count && _generation->needSysmemRead && packet.operand > 1u) {
+                    uint8_t *payloadEntry = firstEntry + sizeof(NVMTLGpfifoWireEntry);
+                    NVMTLGpfifoWireEntry pEntry {};
+                    memcpy(&pEntry, payloadEntry, sizeof(pEntry));
+                    pEntry.flags |= NVMTL_GPFIFO_FLAG_SYNC;
+                    entries.push_back({payloadEntry, pEntry});
+                }
             }
         }
 
@@ -2911,7 +2939,6 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
         if (_generation->usedFragmentInterlock)
             submitFlags |= NVMTL_SUBMIT_FLAG_FRAGMENT_INTERLOCK;
         if (_generation->needSysmemRead) {
-            // The kernel orders the segment invalidate. Only GPU-generated indirect pushes need an extra fetch wait.
             submitFlags |= NVMTL_SUBMIT_FLAG_SYSMEM_READ;
         }
         if (_generation->needSysmemWrite) {
@@ -2921,21 +2948,24 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
             return NO;
         static constexpr uint64_t kInlineSmallBlitMaxBytes = 1ULL << 20;
         const auto &channel = candidate.usedGraphics ? candidate.graphics : candidate.compute;
+        const BOOL wsForceInlineBlit = nvmtl_is_macos27_windowserver() && !queue.isAsyncCopyQueue;
+        const BOOL channelReady = channel.init.matches(generation);
         const BOOL inlineSmallBlit = !queue.isAsyncCopyQueue &&
                                      !_generation->usedNonCopyEngine() &&
                                      _generation->hasEncodedWork &&
-                                     channel.init.matches(generation) &&
-                                     _generation->blitByteVolume < kInlineSmallBlitMaxBytes;
+                                     (wsForceInlineBlit || (channelReady && _generation->blitByteVolume < kInlineSmallBlitMaxBytes));
         if (!_generation->usedNonCopyEngine() &&
             (queue.isAsyncCopyQueue || (_generation->hasEncodedWork && !inlineSmallBlit))) {
             submitFlags |= NVMTL_SUBMIT_FLAG_ASYNC_COPY;
-        } else if (_generation->usedNonCopyEngine() || inlineSmallBlit) {
+        } else if (_generation->usedNonCopyEngine()) {
             if (!candidate.usedGraphics)
                 submitFlags |= NVMTL_SUBMIT_FLAG_COMPUTE_ONLY;
-            else if (!inlineSmallBlit && _generation->usedGraphicsEngine && !_generation->usedComputeEngine)
+            else if (_generation->usedGraphicsEngine && !_generation->usedComputeEngine)
                 submitFlags |= NVMTL_SUBMIT_FLAG_NO_COMPUTE;
-            submitFlags |= inlineSmallBlit || channel.submittedSequence ? NVMTL_SUBMIT_FLAG_REUSE_CHANNEL
-                                                                        : NVMTL_SUBMIT_FLAG_INIT_CHANNEL;
+            submitFlags |= channel.submittedSequence ? NVMTL_SUBMIT_FLAG_REUSE_CHANNEL
+                                                     : NVMTL_SUBMIT_FLAG_INIT_CHANNEL;
+        } else if (inlineSmallBlit && channelReady) {
+            submitFlags |= NVMTL_SUBMIT_FLAG_REUSE_CHANNEL;
         }
 
         for (const auto &record : _generation->sealedSegments) {
@@ -3204,6 +3234,10 @@ static bool hasPushSpace(const NVMTLPushBuf *pb, size_t dwords) {
     [self invalidateAllRtSnapshots];
     _generation->hasEncodedWork = YES;
     [self markUsedComputeEngine];
+    if (nvmtl_is_macos27_windowserver()) {
+        // Keep macOS 27 WindowServer compute passes on the single GR channel.
+        _generation->usedGraphicsEngine = YES;
+    }
     _generation->lastEncoderKind = NVMTLEncoderKind::Compute;
     return YES;
 }

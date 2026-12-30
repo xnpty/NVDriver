@@ -913,7 +913,8 @@ IOReturn NVChannel::appendEntriesLocked(const NVGpfifoWireEntry *entries,
                                         uint32_t count,
                                         uint32_t generation,
                                         uint32_t &submitted,
-                                        const SubmitContext &submit) {
+                                        const SubmitContext &submit,
+                                        bool forceSyncFirst) {
     const bool zcull = _chanInfo.zcullReady && *_chanInfo.zcullReady;
     const uint32_t maxSlotsPerEntry = _chanInfo.extendedBaseSupported ? 2U : 1U;
     const uint32_t mask = _chanInfo.gpfifoEntries - 1U;
@@ -936,7 +937,8 @@ IOReturn NVChannel::appendEntriesLocked(const NVGpfifoWireEntry *entries,
             const auto &entry = entries[i++];
             if (!entry.gpuVa || !entry.dwordCount || (!zcull && (entry.flags & kNVGpfifoOptionalZcull)))
                 continue;
-            const auto rc = appendGpfifoLocked(entry.gpuVa, entry.dwordCount, (entry.flags & kNVGpfifoSync) != 0, submit);
+            const bool sync = ((entry.flags & kNVGpfifoSync) != 0) || (forceSyncFirst && submitted == 0);
+            const auto rc = appendGpfifoLocked(entry.gpuVa, entry.dwordCount, sync, submit);
             if (rc != kIOReturnSuccess)
                 return rc;
             ++submitted;
@@ -972,7 +974,8 @@ IOReturn NVChannel::appendEntriesLocked(const NVGpfifoWireEntry *entries,
 
         for (uint32_t j = i; j <= chainEnd; ++j) {
             const auto &entry = entries[j];
-            writeGpfifoNoWaitLocked(entry.gpuVa, entry.dwordCount, (entry.flags & kNVGpfifoSync) != 0);
+            const bool sync = ((entry.flags & kNVGpfifoSync) != 0) || (forceSyncFirst && submitted == 0);
+            writeGpfifoNoWaitLocked(entry.gpuVa, entry.dwordCount, sync);
             ++submitted;
         }
         i = chainEnd + 1U;
@@ -1234,7 +1237,11 @@ IOReturn NVChannel::emitPrologueAndBarrierLocked(const vendevtBarrierRec *barrie
                                                  uint32_t submitFlags,
                                                  int32_t startTsSlot,
                                                  uint32_t startTsTag,
-                                                 const SubmitContext &submit) {
+                                                 const SubmitContext &submit,
+                                                 bool *outNeedSyncNext) {
+    if (outNeedSyncNext) {
+        *outNeedSyncNext = false;
+    }
     if (_rmChannel == nullptr ||
         _accel == nullptr ||
         _chanInfo.pushbufCpuAddr == nullptr ||
@@ -1355,10 +1362,16 @@ IOReturn NVChannel::emitPrologueAndBarrierLocked(const vendevtBarrierRec *barrie
 
     IOReturn rc = kIOReturnSuccess;
     if (n > 0) {
+        const bool needSync = (invalidate || deferredCompute || needSysmemRead || boundSubch || bindInterlock);
         const uint64_t segGpuVa = _chanInfo.pushbufGpuVa + static_cast<uint64_t>(startDword) * sizeof(uint32_t);
-        rc = appendGpfifoLocked(
-            segGpuVa, n, (invalidate || deferredCompute || needSysmemRead || boundSubch || bindInterlock), submit);
+        rc = appendGpfifoLocked(segGpuVa, n, needSync, submit);
         if (rc == kIOReturnSuccess) {
+            if (outNeedSyncNext && needSync) {
+                // GP_ENTRY1_SYNC_WAIT stalls fetching the entry it is set on, not the following entry.
+                // Force SYNC_WAIT on the first user GPFIFO entry so PBDMA cannot prefetch sysmem
+                // pushbuffers from stale GPU L2 lines before L2_SYSMEM_INVALIDATE / SET_OBJECT retires.
+                *outNeedSyncNext = true;
+            }
             _pbPutTotal = baseTotal + static_cast<uint64_t>(n);
             if (bindInterlock) {
                 _interlockInitialized = true;
@@ -1424,6 +1437,7 @@ IOReturn NVChannel::submitGpfifoWithPrologue(const NVGpfifoWireEntry *entries,
     const uint32_t startGen = _resetGeneration;
     IOReturn rc = kIOReturnSuccess;
     const uint32_t startPut = _gpPut;
+    bool needSyncNext = false;
     if (emitPrologue ||
         (interlock && !_interlockBound) ||
         (needsComputeInvalidate() && !(submitFlags & kNVSubmitFlagNoCompute))) {
@@ -1434,7 +1448,8 @@ IOReturn NVChannel::submitGpfifoWithPrologue(const NVGpfifoWireEntry *entries,
                                           submitFlags,
                                           startTsSlot,
                                           startTsTag,
-                                          submit);
+                                          submit,
+                                          &needSyncNext);
         if (rc != kIOReturnSuccess) {
             IOLockUnlock(_ringLock);
             IOLockUnlock(_submitLock);
@@ -1442,7 +1457,7 @@ IOReturn NVChannel::submitGpfifoWithPrologue(const NVGpfifoWireEntry *entries,
         }
     }
     uint32_t submitted = 0;
-    rc = appendEntriesLocked(entries, count, startGen, submitted, submit);
+    rc = appendEntriesLocked(entries, count, startGen, submitted, submit, needSyncNext);
     if (fence && _resetGeneration == startGen && (submitted || _gpPut != startPut)) {
         trackSubmissionLocked(fence);
     }

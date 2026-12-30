@@ -444,26 +444,56 @@ static bool nvmtl_try_set_ca_backdrop_scale_unity() {
     constexpr uint32_t kCADebugValueBackdropScale = 3u;
     auto getVal = reinterpret_cast<float (*)(uint32_t)>(dlsym(qc, "CAGetDebugValueFloat"));
     auto setVal = reinterpret_cast<void (*)(uint32_t, float)>(dlsym(qc, "CASetDebugValueFloat"));
-    if (!getVal || !setVal) {
-        return true;
-    }
-    if (getVal(kCADebugValueBackdropScale) == 0.0f) {
+    if (getVal && setVal && getVal(kCADebugValueBackdropScale) == 0.0f) {
         setVal(kCADebugValueBackdropScale, 1.0f);
+    }
+    const NSOperatingSystemVersion os = NSProcessInfo.processInfo.operatingSystemVersion;
+    if (os.majorVersion >= 27) {
+        const char *caEnv = getenv("NVMTL_CA_GLASS_OPTS");
+        if (!(caEnv && caEnv[0] == '0')) {
+            auto setOpt = reinterpret_cast<void (*)(uint32_t, bool)>(dlsym(qc, "CASetDebugOption"));
+            if (setOpt) {
+                // Avoid Apple Silicon imageblock backdrop compute kernels (279) and stale
+                // Liquid Glass SDF interframe cache (240) without stalling WindowServer.
+                setOpt(279u, true);
+                setOpt(240u, true);
+            }
+        }
     }
     return true;
 }
 
+static bool nvmtl_is_glass_ui_process(const char *prog) {
+    if (!prog) {
+        return false;
+    }
+    return strcmp(prog, "WindowServer") == 0 ||
+           strcmp(prog, "ControlCenter") == 0 ||
+           strcmp(prog, "MenuBarAgent") == 0 ||
+           strcmp(prog, "Dock") == 0 ||
+           strcmp(prog, "NotificationCenter") == 0 ||
+           strcmp(prog, "SystemUIServer") == 0 ||
+           strcmp(prog, "Spotlight") == 0 ||
+           strcmp(prog, "WindowManager") == 0;
+}
+
 static void nvmtl_windowserver_configure_backdrop_scale() {
     const char *prog = getprogname();
-    if (!prog || strcmp(prog, "WindowServer") != 0) {
-        return;
-    }
-    const char *env = getenv("NVMTL_BACKDROP_SCALE_WORKAROUND");
-    if (env && strcmp(env, "0") == 0) {
+    if (!prog) {
         return;
     }
     const NSOperatingSystemVersion os = NSProcessInfo.processInfo.operatingSystemVersion;
     if (os.majorVersion < 26) {
+        return;
+    }
+    if (os.majorVersion == 26 && strcmp(prog, "WindowServer") != 0) {
+        return;
+    }
+    if (os.majorVersion >= 27 && !nvmtl_is_glass_ui_process(prog)) {
+        return;
+    }
+    const char *env = getenv("NVMTL_BACKDROP_SCALE_WORKAROUND");
+    if (env && strcmp(env, "0") == 0) {
         return;
     }
     static dispatch_once_t once;
@@ -474,6 +504,22 @@ static void nvmtl_windowserver_configure_backdrop_scale() {
             });
         }
     });
+}
+
+bool nvmtl_is_macos27_windowserver(void) {
+    static const bool sIsMac27Ws = []() -> bool {
+        const char *prog = getprogname();
+        if (!prog || strcmp(prog, "WindowServer") != 0) {
+            return false;
+        }
+        const char *env = getenv("NVMTL_MAC27_WS_FIX");
+        if (env && env[0] == '0') {
+            return false;
+        }
+        const NSOperatingSystemVersion os = NSProcessInfo.processInfo.operatingSystemVersion;
+        return os.majorVersion >= 27;
+    }();
+    return sIsMac27Ws;
 }
 
 static std::string readIORegString(io_service_t port, CFStringRef key, const char *fallback) {
@@ -692,6 +738,8 @@ struct NVMTLAddressRange {
     BOOL _activeShaderIsPrivate;
     std::mutex _shaderUploadLock;
     NVMTLCommandQueue *_shaderUploadQueue;
+    std::mutex _wsSharedQueueLock;
+    NVMTLCommandQueue *_wsSharedQueue;
     std::atomic<uint64_t> _shaderSlabGeneration;
     uint32_t _linearClampTscSlot;
     std::mutex _transientPoolLock;
@@ -3542,11 +3590,23 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 }
 #pragma clang diagnostic pop
 
+- (nullable id<MTLCommandQueue>)sharedWindowServerQueueWithMaxCount:(NSUInteger)maxCount {
+    std::lock_guard<std::mutex> lock(_wsSharedQueueLock);
+    if (!_wsSharedQueue) {
+        const NSUInteger cap = (maxCount > 256u) ? maxCount : 256u;
+        _wsSharedQueue = [[NVMTLCommandQueue alloc] initWithDevice:self maxCommandBufferCount:cap];
+    }
+    return static_cast<id<MTLCommandQueue>>(_wsSharedQueue);
+}
+
 - (nullable id<MTLCommandQueue>)newCommandQueue {
     return [self newCommandQueueWithMaxCommandBufferCount:64u];
 }
 
 - (nullable id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)maxCommandBufferCount {
+    if (nvmtl_is_macos27_windowserver()) {
+        return [self sharedWindowServerQueueWithMaxCount:maxCommandBufferCount];
+    }
     return static_cast<id<MTLCommandQueue>>([[NVMTLCommandQueue alloc]
                initWithDevice:self
         maxCommandBufferCount:(maxCommandBufferCount ? maxCommandBufferCount : 64u)]);
@@ -3554,6 +3614,10 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 
 - (nullable id<MTLCommandQueue>)newCommandQueueWithDescriptor:(MTLCommandQueueDescriptor *)descriptor
     API_AVAILABLE(macos(15.0)) {
+    if (nvmtl_is_macos27_windowserver()) {
+        const NSUInteger count = descriptor ? descriptor.maxCommandBufferCount : 64u;
+        return [self sharedWindowServerQueueWithMaxCount:count];
+    }
     return static_cast<id<MTLCommandQueue>>([[NVMTLCommandQueue alloc] initWithDevice:self descriptor:descriptor]);
 }
 
@@ -3572,6 +3636,7 @@ static bool copySurfaceRows(IOSurfaceRef surface,
                                              bytes:(nullable const void *)pointer {
     const MTLResourceOptions placement = options & (MTLResourceStorageModeMask | MTLResourceCPUCacheModeMask);
     if (placement == (MTLResourceStorageModeManaged | MTLResourceCPUCacheModeWriteCombined) &&
+        !nvmtl_is_macos27_windowserver() &&
         length <= NV_HW_CBUF_MAX_BYTES) {
         NVMTLBuffer *buffer = [[NVMTLBuffer alloc] initBar1VramWithDevice:self
                                                                    length:length
