@@ -149,7 +149,17 @@ public:
     void init(NVRMOpenAdapter *adapter, uint32_t index, IOLock *gate);
     void destroy();
     bool internal() const { return _internalPanel; }
-    bool probe(bool internal, NvKmsKapiDisplay display, NvKmsConnectorSignalFormat signal, uint32_t &percent);
+    bool hasBacklight() const { return _hasBacklight; }
+    void markRestorePending() {
+        if (_hasBacklight) {
+            _restorePending = true;
+        }
+    }
+    bool probe(bool internal,
+               NvKmsKapiDisplay display,
+               NvKmsConnectorSignalFormat signal,
+               uint32_t &percent,
+               bool preserveOnFailure = false);
     bool applyPanel(bool internal, bool hasBacklight, uint32_t percent, bool newSink, IOService *&retired);
     void setOutput(NvKmsKapiDisplay display, bool restore);
     void publishHandler(IOService *provider, IOService *retired = nullptr);
@@ -212,6 +222,12 @@ public:
                Scan scan = Scan::All);
     Delta applySnapshot(const NVDisplayTopologySnapshot &snapshot, bool hotplug = false);
     static void clearAssignment(NVRMOpenAdapter *adapter, uint32_t headIndex);
+    static void restoreAssignment(NVRMOpenAdapter *adapter,
+                                  uint32_t headIndex,
+                                  NvKmsKapiDisplay display,
+                                  uint32_t portId,
+                                  NvKmsConnectorSignalFormat signal,
+                                  bool internal);
     const OSSymbol *copyPreferenceKey(IOPCIDevice *pci) const;
     bool copyEdidBlock(uint32_t blockIndex, uint8_t outBlock[128]) const;
     void registerConnectInterrupt(IOFBInterruptProc proc, OSObject *target, void *ref, void **interruptRef);
@@ -284,7 +300,7 @@ private:
 
 class NVDisplayHeadController {
 public:
-    bool init(NVRMOpenAdapter *adapter, uint32_t headIndex);
+    bool init(NVRMOpenAdapter *adapter, uint32_t headIndex, OSObject *owner = nullptr);
     void destroy();
     void probeBootConsole();
     bool ownsBootConsole() const { return _headIndex == 0 && _adapter && _adapter->ownsBootConsole; }
@@ -293,6 +309,11 @@ public:
     void prepareOfflineRange();
     void detachRanges(IODeviceMemory *&boot, IODeviceMemory *&offline);
     void onSinkReset();
+    void onSystemWake() {
+        if (_gammaCount > 0U) {
+            _gammaDirty = true;
+        }
+    }
     void syncFallbackAndDefaultSelection(NVDisplayModeCatalog &catalog);
     const NVDisplayModeEntry *current() const {
         return modeId() == NVDisplayModeCatalog::kOfflineModeId ? nullptr : &_selected.mode;
@@ -323,6 +344,7 @@ public:
     uint32_t cursorDimension() const;
     IOReturn setCursorImage(uint32_t cursorDim, const uint8_t *staging, uint32_t width, uint32_t height);
     IOReturn setCursorState(SInt32 x, SInt32 y, bool visible);
+    void drainCursorWorker();
     IOReturn replay(NVDisplaySink sink, NVHeadTeardownHandles &td);
     bool disable(NVHeadTeardownHandles &td, bool blank = false);
     void releaseTeardown(const NVHeadTeardownHandles &td);
@@ -387,6 +409,20 @@ private:
     bool _limitedRange = false;
     uint32_t _colorBpc = 8U;
     uint16_t _pixelEncoding = kIOPixelEncodingRGB444;
+    OSObject *_owner = nullptr;
+    IOSimpleLock *_cursorLock = nullptr;
+    thread_call_t _cursorCall = nullptr;
+    bool _cursorStopping = false;
+    bool _cursorQueued = false;
+    uint32_t _cursorInFlight = 0U;
+    bool _pendingCursorDirty = false;
+    NvS16 _pendingCursorX = 0;
+    NvS16 _pendingCursorY = 0;
+    bool _pendingCursorVisible = false;
+    uint64_t _pendingCursorSeq = 0ULL;
+    uint64_t _committedCursorSeq = 0ULL;
+    static void cursorCommitTrampoline(thread_call_param_t p0, thread_call_param_t p1);
+    void cursorCommitWorker();
 };
 
 // CoreDisplay identifies the GPU vendor from the IOFramebuffer class name.
@@ -414,7 +450,8 @@ private:
     void refreshDisplayState(NvKmsKapiDisplay filterDisplay,
                              bool notifyListeners,
                              bool forceNotify = false,
-                             Scan scan = Scan::All);
+                             Scan scan = Scan::All,
+                             bool systemWake = false);
     void stopControllers();
     IOReturn replayHead();
     void finishTransition(const NVHeadTeardownHandles &td);

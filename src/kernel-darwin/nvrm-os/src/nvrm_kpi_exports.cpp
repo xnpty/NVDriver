@@ -38,7 +38,8 @@ NVRM_EXPORT IOReturn nvrm_kpi_get_gpu_info(NVRMOpenAdapter *adapter, NVRMGpuInfo
 }
 
 NVRM_EXPORT IOReturn nvrm_kpi_rmapi_op(NVRMOpenAdapter *adapter, void *opsCmd) {
-    if (adapter == nullptr || opsCmd == nullptr || !adapter->rmAdapterInit) {
+    if (adapter == nullptr || opsCmd == nullptr || !adapter->rmAdapterInit ||
+        __atomic_load_n(&adapter->suspended, __ATOMIC_ACQUIRE)) {
         return kIOReturnNotReady;
     }
     rm_kernel_rmapi_op(nullptr, opsCmd);
@@ -132,7 +133,14 @@ NVRM_EXPORT void nvrm_kpi_channel_free(NVRMOpenAdapter *adapter, NVRMChannelHand
 }
 
 NVRM_EXPORT void nvrm_kpi_channel_kick_doorbell(NVRMOpenAdapter *adapter, NVRMChannelHandle *channel, uint32_t gpPut) {
-    NVRMOpenRegistry::rmChannelKickDoorbell(adapter, channel, gpPut);
+    NVRMOpenRegistry::rmChannelKickDoorbellEx(adapter, channel, gpPut, true);
+}
+
+NVRM_EXPORT void nvrm_kpi_channel_kick_doorbell_ex(NVRMOpenAdapter *adapter,
+                                                   NVRMChannelHandle *channel,
+                                                   uint32_t gpPut,
+                                                   bool flushBar1) {
+    NVRMOpenRegistry::rmChannelKickDoorbellEx(adapter, channel, gpPut, flushBar1);
 }
 
 NVRM_EXPORT IOReturn nvrm_kpi_channel_reset(NVRMOpenAdapter *adapter,

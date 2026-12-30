@@ -261,17 +261,86 @@ void nvkms_call_rm(void *ops) {
     }
 }
 
+struct NvkmsAllocCacheSlot {
+    void *ptr;
+    size_t size;
+};
+
+static constexpr uint32_t kNvkmsAllocCacheSlots = 2U;
+static constexpr size_t kNvkmsAllocCacheMinBytes = 4096U;
+static constexpr size_t kNvkmsAllocCacheMaxBytes = 32768U;
+static IOSimpleLock *gNvkmsAllocCacheLock = nullptr;
+static NvkmsAllocCacheSlot gNvkmsAllocCache[kNvkmsAllocCacheSlots] {};
+static bool gNvkmsAllocCacheClosing = false;
+static uint32_t gNvkmsAllocCacheVictim = 0U;
+
 void *nvkms_alloc(size_t size, NvBool zero) {
     if (size == 0) {
         return nullptr;
+    }
+    IOSimpleLock *cacheLock = __atomic_load_n(&gNvkmsAllocCacheLock, __ATOMIC_ACQUIRE);
+    if (size >= kNvkmsAllocCacheMinBytes && size <= kNvkmsAllocCacheMaxBytes && cacheLock != nullptr) {
+        void *cached = nullptr;
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(cacheLock);
+        if (!gNvkmsAllocCacheClosing) {
+            for (uint32_t i = 0; i < kNvkmsAllocCacheSlots; ++i) {
+                if (gNvkmsAllocCache[i].ptr != nullptr && gNvkmsAllocCache[i].size == size) {
+                    cached = gNvkmsAllocCache[i].ptr;
+                    gNvkmsAllocCache[i].ptr = nullptr;
+                    gNvkmsAllocCache[i].size = 0;
+                    break;
+                }
+            }
+        }
+        IOSimpleLockUnlockEnableInterrupt(cacheLock, s);
+        if (cached != nullptr) {
+            if (zero) {
+                memset(cached, 0, size);
+            }
+            return cached;
+        }
     }
     return zero ? IOMallocZero(static_cast<vm_size_t>(size)) : IOMalloc(static_cast<vm_size_t>(size));
 }
 
 void nvkms_free(void *ptr, size_t size) {
-    if (ptr != nullptr && size > 0) {
-        IOFree(ptr, static_cast<vm_size_t>(size));
+    if (ptr == nullptr || size == 0) {
+        return;
     }
+    IOSimpleLock *cacheLock = __atomic_load_n(&gNvkmsAllocCacheLock, __ATOMIC_ACQUIRE);
+    if (size >= kNvkmsAllocCacheMinBytes && size <= kNvkmsAllocCacheMaxBytes && cacheLock != nullptr) {
+        bool stored = false;
+        void *evictPtr = nullptr;
+        size_t evictSize = 0;
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(cacheLock);
+        if (!gNvkmsAllocCacheClosing) {
+            for (uint32_t i = 0; i < kNvkmsAllocCacheSlots; ++i) {
+                if (gNvkmsAllocCache[i].ptr == nullptr) {
+                    gNvkmsAllocCache[i].ptr = ptr;
+                    gNvkmsAllocCache[i].size = size;
+                    stored = true;
+                    break;
+                }
+            }
+            if (!stored) {
+                const uint32_t v = gNvkmsAllocCacheVictim % kNvkmsAllocCacheSlots;
+                evictPtr = gNvkmsAllocCache[v].ptr;
+                evictSize = gNvkmsAllocCache[v].size;
+                gNvkmsAllocCache[v].ptr = ptr;
+                gNvkmsAllocCache[v].size = size;
+                gNvkmsAllocCacheVictim = (v + 1U) % kNvkmsAllocCacheSlots;
+                stored = true;
+            }
+        }
+        IOSimpleLockUnlockEnableInterrupt(cacheLock, s);
+        if (evictPtr != nullptr && evictSize > 0) {
+            IOFree(evictPtr, static_cast<vm_size_t>(evictSize));
+        }
+        if (stored) {
+            return;
+        }
+    }
+    IOFree(ptr, static_cast<vm_size_t>(size));
 }
 
 void *nvkms_memset(void *ptr, NvU8 c, size_t size) { return memset(ptr, static_cast<int>(c), size); }
@@ -450,6 +519,20 @@ void stopNvkmsEvents(struct NvKmsKapiDevice *device) {
 }
 
 void initKernelKapiCopyin() {
+    IOSimpleLock *cacheLock = __atomic_load_n(&gNvkmsAllocCacheLock, __ATOMIC_ACQUIRE);
+    if (cacheLock == nullptr) {
+        cacheLock = IOSimpleLockAlloc();
+        memset(gNvkmsAllocCache, 0, sizeof(gNvkmsAllocCache));
+        gNvkmsAllocCacheClosing = false;
+        gNvkmsAllocCacheVictim = 0U;
+        __atomic_store_n(&gNvkmsAllocCacheLock, cacheLock, __ATOMIC_RELEASE);
+    } else {
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(cacheLock);
+        gNvkmsAllocCacheClosing = false;
+        gNvkmsAllocCacheVictim = 0U;
+        IOSimpleLockUnlockEnableInterrupt(cacheLock, s);
+    }
+
     if (gCopyinLock == nullptr) {
         gCopyinLock = IOSimpleLockAlloc();
     }
@@ -502,6 +585,21 @@ void shutdownKernelKapiCopyin() {
     gDeferredCount = 0;
     gDeferredDraining = false;
     gDeferredClosing = false;
+
+    if (IOSimpleLock *cacheLock = __atomic_load_n(&gNvkmsAllocCacheLock, __ATOMIC_ACQUIRE)) {
+        NvkmsAllocCacheSlot drained[kNvkmsAllocCacheSlots] {};
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(cacheLock);
+        gNvkmsAllocCacheClosing = true;
+        memcpy(drained, gNvkmsAllocCache, sizeof(drained));
+        memset(gNvkmsAllocCache, 0, sizeof(gNvkmsAllocCache));
+        IOSimpleLockUnlockEnableInterrupt(cacheLock, s);
+        // Keep gNvkmsAllocCacheLock alive because nvkms_alloc/nvkms_free load it lock-free before locking.
+        for (uint32_t i = 0; i < kNvkmsAllocCacheSlots; ++i) {
+            if (drained[i].ptr != nullptr && drained[i].size > 0) {
+                IOFree(drained[i].ptr, static_cast<vm_size_t>(drained[i].size));
+            }
+        }
+    }
 
     if (gCopyinLock != nullptr) {
         IOSimpleLockFree(gCopyinLock);
@@ -907,7 +1005,7 @@ public:
     NVBacklightOperation &operator=(const NVBacklightOperation &) = delete;
 
     void reset(uint32_t head);
-    bool probe(NvKmsKapiDisplay display, uint32_t head, bool isDp, uint32_t &percent);
+    bool probe(NvKmsKapiDisplay display, uint32_t head, bool isDp, uint32_t &percent, bool preserveOnFailure);
     bool set(NvKmsKapiDisplay display, uint32_t percent, bool restore);
 
 private:
@@ -1024,8 +1122,8 @@ static bool probeEdpAuxBacklight(NVRMOpenAdapter *adapter, NVRMBacklightState &p
     const uint8_t mode = regs[1] & 3U;
     const bool resume = old.backend == kNVRMBacklightEdpAux && old.display == state.display;
     state.edpAuxMode = mode == 3U || (resume && old.edpAuxMode == 3U) ? 3U : 2U;
-    if (mode < 2U) {
-        // Preload AUX brightness before leaving PWM mode so switching does not blank the panel.
+    if (mode < 2U || (resume && !value && old.lastPercent != 0U)) {
+        // Preload AUX brightness when leaving PWM mode or when the TCON zeroed DPCD 0x722 across S3.
         uint32_t preload = raw;
         if (resume || !value) {
             state.lastPercent = resume ? old.lastPercent : 80U;
@@ -1056,7 +1154,8 @@ static bool setEdpAuxBacklight(NVRMOpenAdapter *adapter,
             return false;
         }
     }
-    if ((!restore || readEdpLevel(state, regs + 2) != raw) && !writeEdpLevel(adapter, state, raw)) {
+    // Always re-write DPCD brightness on restore; readback can be cached or contain unmasked shift bits after S3.
+    if (!writeEdpLevel(adapter, state, raw)) {
         return false;
     }
     if (!restore && !updateEnable) {
@@ -1193,27 +1292,36 @@ bool NVBacklightOperation::selectBackend(NVRMBacklightState &candidate, bool isD
            Result::Ready;
 }
 
-bool NVBacklightOperation::probe(NvKmsKapiDisplay display, uint32_t head, bool isDp, uint32_t &percent) {
+bool NVBacklightOperation::probe(
+    NvKmsKapiDisplay display, uint32_t head, bool isDp, uint32_t &percent, bool preserveOnFailure) {
     NVRMBacklightState candidate {};
     candidate.display = display;
     candidate.head = head;
     const bool ready = selectBackend(candidate, isDp);
-    reset(NVKMS_KAPI_MAX_HEADS);
     if (!ready || __atomic_load_n(&_adapter->suspended, __ATOMIC_ACQUIRE)) {
         releaseBacklight(candidate);
+        if (!preserveOnFailure || _adapter->backlight.display != display || _adapter->backlight.head != head ||
+            _adapter->backlight.backend == kNVRMBacklightNone) {
+            reset(NVKMS_KAPI_MAX_HEADS);
+        }
         return false;
     }
+    reset(NVKMS_KAPI_MAX_HEADS);
     _adapter->backlight = candidate;
     percent = candidate.lastPercent;
     return true;
 }
 
-bool nvkmsProbeBacklight(
-    NVRMOpenAdapter *adapter, NvKmsKapiDisplay display, uint32_t head, bool isDp, uint32_t *percent) {
+bool nvkmsProbeBacklight(NVRMOpenAdapter *adapter,
+                         NvKmsKapiDisplay display,
+                         uint32_t head,
+                         bool isDp,
+                         uint32_t *percent,
+                         bool preserveOnFailure) {
     if (!adapter || !adapter->backlightLock || !display || !percent || head >= NVKMS_KAPI_MAX_HEADS) {
         return false;
     }
-    return NVBacklightOperation(adapter).probe(display, head, isDp, *percent);
+    return NVBacklightOperation(adapter).probe(display, head, isDp, *percent, preserveOnFailure);
 }
 
 static bool setNvkmsBacklightLocked(NVRMOpenAdapter *adapter,
@@ -1231,9 +1339,7 @@ static bool setNvkmsBacklightLocked(NVRMOpenAdapter *adapter,
             current > 100) {
             return false;
         }
-        if (current == percent) {
-            return true;
-        }
+        // Always re-apply on restore; RM/GSP/EC can report cached brightness while hardware PWM reset across S3.
     }
     return displayIoctlLocked(adapter, NVKMS_IOCTL_SET_DPY_ATTRIBUTE, params);
 }
@@ -1301,7 +1407,35 @@ int nvkms_copyin(void *kptr, NvU64 uaddr, size_t n) {
 
 int nvkms_copyout(NvU64 uaddr, const void *kptr, size_t n) { return copyout(kptr, static_cast<user_addr_t>(uaddr), n); }
 
-void nvkms_yield(void) { os_schedule(); }
+void nvkms_yield(void) {
+    if (os_semaphore_may_sleep() == NV_FALSE) {
+        IODelay(1);
+        return;
+    }
+    // Upstream Linux nvkms_yield() calls schedule() rather than sleeping a full tick.
+    // Spin briefly for transient EVO pushbuffer drains, then back off with bounded sleeps
+    // so vblank/hang waits do not burn CPU while avoiding 1-2 ms IOSleep(1) stalls on wrap.
+    static uint8_t sYieldWaitEvent = 0;
+    static uint64_t sLastYieldNs = 0;
+    static uint32_t sYieldStreak = 0;
+    const uint64_t nowNs = os_get_monotonic_time_ns();
+    const uint64_t prevNs = __atomic_exchange_n(&sLastYieldNs, nowNs, __ATOMIC_RELAXED);
+    const uint32_t streak =
+        (nowNs >= prevNs && (nowNs - prevNs) < 2000000ULL) ? __atomic_add_fetch(&sYieldStreak, 1U, __ATOMIC_RELAXED) : 0U;
+    if (streak == 0U) {
+        __atomic_store_n(&sYieldStreak, 0U, __ATOMIC_RELAXED);
+    }
+    if (streak < 16U) {
+        IODelay(2);
+        return;
+    }
+    const uint32_t delayUs = (streak < 64U) ? 50U : ((streak < 256U) ? 250U : 1000U);
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(delayUs, kMicrosecondScale, &deadline);
+    if (assert_wait_deadline(&sYieldWaitEvent, THREAD_UNINT, deadline) == THREAD_WAITING) {
+        thread_block(THREAD_CONTINUE_NULL);
+    }
+}
 
 void nvkms_dump_stack(void) { os_dump_stack(); }
 
