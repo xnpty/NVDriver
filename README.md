@@ -8,7 +8,7 @@
 
 [![macOS](https://img.shields.io/badge/macOS-13%20Ventura%20%E2%86%92%2026%20Tahoe-111827?style=flat-square&logo=apple&logoColor=white)](#compatibility)
 [![GPUs](https://img.shields.io/badge/NVIDIA-Turing%20%7C%20Ampere%20%7C%20Ada%20%7C%20Blackwell-76B900?style=flat-square&logo=nvidia&logoColor=white)](#compatibility)
-[![APIs](https://img.shields.io/badge/APIs-Metal%20%7C%20Vulkan%201.4%20(NVK)%20%7C%20OpenGL%204.6%20(Zink)%20%7C%20NVDEC%2FNVENC-2563EB?style=flat-square)](#architecture)
+[![APIs](https://img.shields.io/badge/APIs-Metal%20%7C%20Vulkan%201.4%20(NVK)%20%7C%20OpenGL%204.6%20(Zink)%20%7C%20AV1%20HW%20Decode-2563EB?style=flat-square)](#architecture)
 [![Upstream](https://img.shields.io/badge/Upstream-lzhoang2801%2FNVDriver-4B5563?style=flat-square&logo=github)](https://github.com/lzhoang2801/NVDriver)
 
 </div>
@@ -18,7 +18,7 @@
 > [!NOTE]
 > NVDriver is under active development. Always keep a working macOS recovery path and backup EFI available before installing kernel extensions.
 
-This repository is the [`xnpty`](https://github.com/xnpty/NVDriver) maintained fork of [`lzhoang2801/NVDriver`](https://github.com/lzhoang2801/NVDriver). Its `master` branch combines upstream `master` with verified, universal macOS 13–26+ stability fixes, throughput optimizations, Tensor Core MPS acceleration, and a native **Vulkan 1.4 (`Mesa NVK`) + OpenGL 4.6 (`Mesa Zink` / `CGL`)** stack — while keeping the `mesa/` and `open-gpu-kernel-modules/` submodules **100% clean** via staged out-of-tree patches.
+This repository is the [`xnpty`](https://github.com/xnpty/NVDriver) maintained fork of [`lzhoang2801/NVDriver`](https://github.com/lzhoang2801/NVDriver). Its `master` branch combines upstream `master` with verified, universal macOS 13–26+ stability fixes, throughput optimizations, **native AV1 hardware decoding (`NVDEC` + `AppleAVD` VideoToolbox bridge)**, Tensor Core MPS acceleration, and a native **Vulkan 1.4 (`Mesa NVK`) + OpenGL 4.6 (`Mesa Zink` / `CGL`)** stack — while keeping the `mesa/` and `open-gpu-kernel-modules/` submodules **100% clean** via staged out-of-tree patches.
 
 ---
 
@@ -30,19 +30,19 @@ flowchart TB
         A1["Metal & CoreML / MPS"]
         A2["Vulkan 1.4 / DXVK / vkd3d"]
         A3["OpenGL 4.6 / SDL / Minecraft"]
-        A4["VideoToolbox / AppleGVA / AirPlay"]
+        A4["VideoToolbox / AppleGVA / Safari / Chromium / AirPlay"]
     end
 
     subgraph Userspace["Userspace Drivers"]
         U1["NVMTLDriver.bundle<br/>AIR → NIR → NAK • BAR1 Shaders • Tensor GEMM"]
         U2["Mesa NVK 1.4 + Zero-Copy IOSurface WSI<br/>nvkmd_darwin"]
         U3["Mesa Zink + CGL Interposer"]
-        U4["NVVADriver.bundle<br/>NVDEC / NVENC"]
+        U4["NVVADriver.bundle & AppleAVD Bridge<br/>AV1 / HEVC / H.264 / VP9"]
     end
 
     subgraph Kernel["macOS Kernel Extensions"]
-        K1["Apple IOAcceleratorFamily2"]
-        K2["NVGeForce.kext<br/>NVSharedUserClient ABI v2 • Warm VASpace Pool • Paging • H.264/HEVC/VP9"]
+        K1["Apple IOAcceleratorFamily2 & AppleAVD"]
+        K2["NVGeForce.kext<br/>NVSharedUserClient ABI v2 • Warm VASpace Pool • NVDEC AV1/H.264/HEVC/VP9 • NVAppleAVD"]
         K3["NVRMOpen.kext<br/>NVRMOpenKPI v20 • P0 Perf Boost • TGP Bridge • NVKMS Alloc Cache"]
         K4["Unmodified OGKM / GSP-RM + Out-of-Tree Patches"]
     end
@@ -61,10 +61,10 @@ flowchart TB
 | Module | Path | Responsibilities |
 |---|---|---|
 | **NVRMOpen** | `src/kernel-darwin/nvrm-os` | GSP-RM core, PCI/ReBAR management, firmware loader, 6 out-of-tree OGKM stability/display patches, Dekker-locked RM P0 Perf Boost, opt-in notebook TGP bridge (`nvrmtgp=1`), and `gNvkmsAllocCache` |
-| **NVGeForce** | `src/kernel-darwin/nvgeforce` | Darwin `IOGraphicsAccelerator2` implementation, command queues, VRAM/GART paging, 4-slot warm user VASpace pool, `NVSharedUserClient` ABI v2, and H.264 LTR/MMCO video decoder fixes |
+| **NVGeForce** | `src/kernel-darwin/nvgeforce` | Darwin `IOGraphicsAccelerator2` implementation, command queues, VRAM/GART paging, 4-slot warm user VASpace pool, `NVSharedUserClient` ABI v2, H.264 LTR/MMCO fixes, **NVDEC `0xC7B0`/`0xC9B0` AV1 decoder**, and **`NVAppleAVD`** native VideoToolbox AV1 bridge |
 | **NVMTLDriver** | `src/userspace/nvmtl` | Metal userspace plugin, tiered direct BAR1 WC shader slabs on ReBAR GPUs, macOS 26+ `CA_BACKDROP_SCALE=1` fix, single-pass metallib enumeration, and Tensor Core (HMMA) MPS GEMM accelerator |
 | **NVAir2Nak** | `src/userspace/nvair2nir` | AIR → NIR → NAK compiler pipeline with 7 out-of-tree Mesa NAK patches, wide `load_global_nv` legalization, and fast POSIX I/O + async GCD `.nvsass` shader disk cache |
-| **NVVADriver** | `src/userspace/nvva` | AppleGVA / VideoToolbox acceleration for H.264 (including dithering pass-through & multi-command queries), HEVC, and VP9 decode (`NVDEC`) plus H.264/HEVC encode (`NVENC`) |
+| **NVVADriver** | `src/userspace/nvva` | AppleGVA / VideoToolbox acceleration for **AV1**, H.264 (including dithering pass-through & multi-command queries), HEVC, and VP9 decode (`NVDEC`) plus H.264/HEVC encode (`NVENC`) |
 | **NVK + Zink** | [`src/userspace/nvk`](./src/userspace/nvk/README.md) | Native Vulkan 1.4 (`Mesa NVK`) ICD + zero-CPU-copy Metal/IOSurface WSI + OpenGL 4.6 (`Mesa Zink` & `CGL`) built on `nvkmd_darwin` over `IOAccelerator` (zero `NVRMUserClient` bypass) |
 
 ---
@@ -73,6 +73,7 @@ flowchart TB
 
 | Area | Highlights | Upstream PR |
 |---|---|---|
+| **Native AV1 HW Decode** | Full kernel-side AV1 OBU parser, DPB/CDF/MFMV/Global Motion/Superres/Film Grain planner for NVDEC `0xC7B0`/`0xC9B0`+, plus native `NVAppleAVD` `IOService`/`UserClient` VideoToolbox bridge (Safari, Chromium, QuickTime, IINA, FFmpeg) with zero userspace shims or SSV unsealing | [#42](https://github.com/lzhoang2801/NVDriver/pull/42) |
 | **Vulkan 1.4 & OpenGL 4.6** | `nvkmd_darwin` over `NVSharedUserClient` ABI v2 (`NVRMOpenKPI` v20); zero-copy IOSurface WSI; Write-Combined BAR1 mapping; `VK_EXT_host_image_copy`; OpenGL 4.5/4.6 DSA/MDI; dynamic `NSOpenGLContext` view reparenting (`RenderPearl`/SDL3/Minecraft 26.3+); `VK_ERROR_DEVICE_LOST` reset recovery | [#80](https://github.com/lzhoang2801/NVDriver/pull/80) |
 | **Video & AirPlay** | H.264 long-term references (`LTR`), MMCO 1–6, RPLM op 2, `gaps_in_frame_num`, mid-stream PPS, flexible NV12 sizing (eliminates AirPlay/WebRTC green screen); AppleGVA H.264 dithering pass-through & multi-command handling | [#86](https://github.com/lzhoang2801/NVDriver/pull/86) |
 | **OGKM Out-of-Tree Patches** | 6 stability & display patches (timer teardown, FIFO RPC cleanup, `NotifShare` locking, RG semaphore vblank interrupts, EVO pushbuffer free-space accounting, eDP panel power across first modeset) staged automatically by `tools/build_ogkm_core.py` | [#87](https://github.com/lzhoang2801/NVDriver/pull/87) |
@@ -88,12 +89,12 @@ flowchart TB
 - **macOS:** Ventura 13 → Sonoma 14 → Sequoia 15 → Tahoe 26+
 - **Hardware:** GSP-RM NVIDIA GPUs (x86_64 Hackintosh / eGPU / PCIe systems)
 
-| Architecture | Chip Families | Metal | Vulkan 1.4 (`NVK`) | OpenGL 4.6 (`Zink`) | Tensor GEMM |
-|---|---|:---:|:---:|:---:|:---:|
-| **Turing** | `TU10x` / `TU11x` | Supported | Supported | Supported | `TU10x` only |
-| **Ampere** | `GA10x` | Supported | Supported | Supported | Supported |
-| **Ada Lovelace** | `AD10x` | Supported | Supported | Supported | Supported |
-| **Blackwell** | `GB10x` / `GB20x` | Supported | Supported | Supported | Supported |
+| Architecture | Chip Families | Metal | Vulkan 1.4 (`NVK`) | OpenGL 4.6 (`Zink`) | AV1 HW Decode | Tensor GEMM |
+|---|---|:---:|:---:|:---:|:---:|:---:|
+| **Turing** | `TU10x` / `TU11x` | Supported | Supported | Supported | — | `TU10x` only |
+| **Ampere** | `GA10x` | Supported | Supported | Supported | Supported | Supported |
+| **Ada Lovelace** | `AD10x` | Supported | Supported | Supported | Supported | Supported |
+| **Blackwell** | `GB10x` / `GB20x` | Supported | Supported | Supported | Supported | Supported |
 
 ---
 
@@ -189,7 +190,8 @@ Confirm the target volume and restart once complete.
 
 | Branch | Scope | Status |
 |---|---|---|
-| `master` / `feat/all-in-one` | Integrated universal macOS 13–26+ stack combining all 7 verified PRs | Primary |
+| `master` / `feat/all-in-one` | Integrated universal macOS 13–26+ stack combining all 8 verified PRs (including Native AV1 HW Decode) | Primary |
+| `feat/av1-hw-decode` | Native AV1 hardware decode via NVDEC `0xC7B0`/`0xC9B0` + `AppleAVD` VideoToolbox bridge | [PR #42](https://github.com/lzhoang2801/NVDriver/pull/42) |
 | `feat/native-nvk-zink` | Native Vulkan 1.4 (`NVK`) + OpenGL 4.6 (`Zink`/`CGL`) over `nvkmd_darwin` | [PR #80](https://github.com/lzhoang2801/NVDriver/pull/80) |
 | `fix/video-h264-airplay-gva` | H.264 AirPlay/WebRTC LTR/MMCO + AppleGVA dithering fixes | [PR #86](https://github.com/lzhoang2801/NVDriver/pull/86) |
 | `fix/ogkm-stability-display-patches` | Out-of-tree OGKM stability & display patch series | [PR #87](https://github.com/lzhoang2801/NVDriver/pull/87) |
@@ -197,7 +199,6 @@ Confirm the target volume and restart once complete.
 | `feat/nvmtl-macos26-fixes-and-perf` | macOS 26+ backdrop fix, nil label guard, BAR1 shader slabs, single-pass metallib | [PR #89](https://github.com/lzhoang2801/NVDriver/pull/89) |
 | `perf/kernel-vaspace-p0-flip` | Warm VASpace pool, RM P0 perf boost, opt-in TGP bridge, NVKMS alloc cache | [PR #90](https://github.com/lzhoang2801/NVDriver/pull/90) |
 | `feat/nvmtl-tensor-gemm` | Tensor Core (HMMA) MPS GEMM accelerator | [PR #91](https://github.com/lzhoang2801/NVDriver/pull/91) |
-| `feat/av1-hw-decode` | Native AV1 hardware decode via NVDEC + AppleAVD VideoToolbox bridge | Experimental |
 | `local/rtx4050-full` | Full RTX 4050 tuning branch (includes MSL Tensor Conv2D/Depthwise + VRAM parking) | Archive |
 | `local/mac27-upstream-20261228` | macOS 27.x experimental stack (Metal 4, RT, Liquid Glass v4, Tensor Conv/GEMM) | Experimental |
 | `feat/gl-cl-userspace-opt` / `feat/stability-perf-fixes` | Historical userspace GL/CL & Tensor Conv optimization snapshots | Archive |
@@ -208,7 +209,8 @@ Confirm the target volume and restart once complete.
 
 ## Credits
 
-- **[lzhoang2801](https://github.com/lzhoang2801/NVDriver)** — upstream NVDriver architecture and core implementation
+- **[xnpty](https://github.com/xnpty)** — fork maintainer; Native Vulkan 1.4 (`NVK` / `nvkmd_darwin`) & OpenGL 4.6 (`Zink` / `CGL`) stack, Native AV1 NVDEC hardware decoder & `AppleAVD` VideoToolbox bridge, Tensor Core (HMMA) MPS GEMM accelerator, AirPlay/WebRTC H.264 LTR/MMCO & AppleGVA fixes, OGKM & Mesa NAK out-of-tree patch series, and macOS 13–26+ kernel/Metal performance optimizations
+- **[lzhoang2801](https://github.com/lzhoang2801/NVDriver)** — upstream NVDriver creator, core architecture, and Metal/GSP-RM foundation
 - **[NVIDIA](https://www.nvidia.com)** — [open-gpu-kernel-modules](https://github.com/NVIDIA/open-gpu-kernel-modules)
 - **[Mesa](https://gitlab.freedesktop.org/mesa/mesa)** — `NIR`, `NAK`, `NIL`, `NVK`, and `Zink`
 - **[Acidanthera](https://github.com/acidanthera)** — [MacKernelSDK](https://github.com/acidanthera/MacKernelSDK) and [Lilu](https://github.com/acidanthera/Lilu)
