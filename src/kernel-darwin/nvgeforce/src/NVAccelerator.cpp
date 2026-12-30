@@ -3333,6 +3333,17 @@ void NVAccelerator::handlePostResume(bool vramPreserved) {
     }
 }
 
+bool NVAccelerator::waitForWake() {
+    // Counts awake time only: the system clock behind IOSleep stops during S3.
+    for (uint32_t i = 0; __atomic_load_n(&_pmQuiesced, __ATOMIC_ACQUIRE); ++i) {
+        if (i >= 3000U) {
+            return false;
+        }
+        IOSleep(10);
+    }
+    return true;
+}
+
 bool NVAccelerator::allocAndMapUserVaspace(NVWarmVaspaceEntry *out) {
     if (out == nullptr || _rmAdapter == nullptr || __atomic_load_n(&_pmQuiesced, __ATOMIC_ACQUIRE)) {
         return false;
