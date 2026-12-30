@@ -261,6 +261,8 @@ struct NVMTLFenceOrder {
 - (void)releaseBar1Bytes:(uint64_t)bytes managed:(BOOL)managed;
 @property(nonatomic, readonly) BOOL compressionSupported;
 @property(nonatomic, readonly) uint32_t linearClampTscSlot;
+- (void *)nvConvContextPtr;
+- (void)setNvConvContext:(nullable id)ctx;
 
 - (BOOL)ensureDirtyRingReady;
 - (void)notifyDirtyBufferRangeForResource:(MTLIOAccelResource *)resource
@@ -914,6 +916,7 @@ static inline bool functionTableRangeFits(NSRange range, NSUInteger count) {
              functionConstants:(const std::vector<NVAirFunctionConstant> *)constants;
 - (nullable id<MTLFunction>)newFunctionWithPluginData:(nullable NSData *)pluginData bitcodeType:(uint8_t)bitcodeType;
 - (nullable id)reflectionWithOptions:(MTLPipelineOption)options;
+- (void)nvDetachDeviceOwner;
 @end
 
 @interface NVMTLLibrary : NSObject
@@ -929,6 +932,7 @@ static inline bool functionTableRangeFits(NSRange range, NSUInteger count) {
 - (nullable id<MTLFunction>)newFunctionWithName:(NSString *)name
                                  constantValues:(MTLFunctionConstantValues *)constantValues
                                           error:(NSError *_Nullable *_Nullable)error;
+- (void)nvDetachDeviceOwner;
 @end
 
 struct NVMTLStageHwCbufs {
@@ -1045,6 +1049,10 @@ struct NVMTLMeshBindings {
 @property(nonatomic, readonly) uint64_t icbTemplateGpuVa;
 @property(nonatomic, readonly, nullable) NVMTLBuffer *icbTemplateBacking;
 @property(nonatomic, readonly, nullable) NVMTLBuffer *icbShaderBuffer;
+@property(nonatomic, readonly) uint8_t nvConvKind;
+@property(nonatomic, readonly) uint64_t nvConvPipelineId;
+@property(nonatomic, readonly) const NVMTLComputeBindingSummary *bindingSummary;
+- (void)nvDetachDeviceOwner;
 // The same kernel, compiled so that the GPU can prepare its dispatch.
 - (nullable NVMTLComputePipelineState *)indirectPipeline;
 - (MTLResourceID)gpuResourceID;
@@ -1198,7 +1206,6 @@ template <class T> static bool appendCommandRecord(std::vector<T> &records, T va
 // The protocol leaves these two private.
 - (void)setObjectVisibleFunctionTable:(nullable id<MTLVisibleFunctionTable>)table atBufferIndex:(NSUInteger)index;
 - (void)setMeshVisibleFunctionTable:(nullable id<MTLVisibleFunctionTable>)table atBufferIndex:(NSUInteger)index;
-- (void)setVertexStride:(NSUInteger)stride atIndex:(NSUInteger)index;
 @end
 
 @interface NVMTLParallelRenderCommandEncoder : MTLIOAccelParallelRenderCommandEncoder
@@ -1219,7 +1226,33 @@ template <class T> static bool appendCommandRecord(std::vector<T> &records, T va
                                     descriptor:(nullable MTLComputePassDescriptor *)descriptor;
 // Reads the grid and the threadgroup size from an MTLDispatchThreadsIndirectArguments structure.
 - (void)dispatchThreadsWithIndirectBuffer:(id<MTLBuffer>)buffer indirectBufferOffset:(NSUInteger)offset;
+- (NVMTLDevice *)nvConvDevice;
+- (NVMTLCommandBuffer *)nvConvCommandBuffer;
+- (nullable NVMTLComputePipelineState *)nvConvPipeline;
+- (void)nvConvSetPipeline:(nullable NVMTLComputePipelineState *)pipeline;
+- (nullable id<MTLBuffer>)nvConvBufferAtIndex:(uint32_t)index outOffset:(nullable NSUInteger *)outOffset;
+- (const uint8_t *)nvConvKpBytes;
+- (uint32_t)nvConvKpLen;
+- (const uint8_t *)nvConvCpBytes;
+- (uint32_t)nvConvCpLen;
+- (BOOL)nvConvIn;
+- (void)setNvConvIn:(BOOL)inFlight;
+- (void)nvConvSaveSlot:(uint32_t)index into:(struct NVMTLConvSavedSlot *)outSlot;
+- (void)nvConvRestoreSlot:(uint32_t)index from:(const struct NVMTLConvSavedSlot *)inSlot;
 @end
+
+struct NVMTLConvSavedSlot {
+    id<MTLBuffer> _Nullable buf = nil;
+    NSUInteger offset = 0u;
+    uint64_t baseVa = 0u;
+    uint64_t len = 0u;
+    uint64_t cbufVa = 0u;
+    uint32_t cbufSize = 0u;
+    bool bound = false;
+    bool rawVa = false;
+};
+
+BOOL NVMTLTensorConvTryDispatch(NVMTLComputeCommandEncoder *enc, MTLSize grid, MTLSize tg);
 
 @interface NVMTLBinaryArchive : NSObject
 @property(nonatomic, readonly) id<MTLDevice> device;

@@ -436,6 +436,8 @@ struct NVMTLAddressRange {
     io_service_t _acceleratorPort;
     NVMTLBuffer *_statusPageBuffer;
     const NVSharedStatusPage *_statusPage;
+    id _nvConvContext;
+    std::atomic<void *> _nvConvContextPtr;
 
     NVMTLBuffer *_descriptorBuffer;
     uint8_t *_descriptorCpu;
@@ -793,6 +795,8 @@ struct NVMTLAddressRange {
 }
 
 - (void)dealloc {
+    _nvConvContextPtr.store(nullptr, std::memory_order_release);
+    _nvConvContext = nil;
     _statusPage = nullptr;
     _statusPageBuffer = nil;
     _shaderUploadQueue = nil;
@@ -959,6 +963,13 @@ struct NVMTLAddressRange {
 }
 - (BOOL)compressionSupported {
     return _compressionSupported;
+}
+- (void *)nvConvContextPtr {
+    return _nvConvContextPtr.load(std::memory_order_acquire);
+}
+- (void)setNvConvContext:(nullable id)ctx {
+    _nvConvContext = ctx;
+    _nvConvContextPtr.store((__bridge void *)ctx, std::memory_order_release);
 }
 - (BOOL)reserveBar1Bytes:(uint64_t)bytes managed:(BOOL)managed {
     // Managed buffers cannot spend the credits reserved for descriptors and command rings.

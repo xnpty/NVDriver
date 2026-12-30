@@ -4087,10 +4087,16 @@ struct NVMTLStorageTextures {
     MTLDispatchType _dispatchType;
     NVMTLRootCbuf _cbuf;
     __strong id<MTLBuffer> _csBufObjs[NV_ROOT_CBUF_MAX_BUFFERS];
+    NSUInteger _csBufOffsets[NV_ROOT_CBUF_MAX_BUFFERS];
     __strong id<MTLTexture> _csTexObjs[NV_ROOT_CBUF_MAX_TEXTURES];
     uint64_t _csBufBaseVa[NV_ROOT_CBUF_MAX_BUFFERS];
     uint64_t _csBufLen[NV_ROOT_CBUF_MAX_BUFFERS];
     NSUInteger _tgMemLengths[NV_ROOT_CBUF_MAX_TG_BUFFERS];
+    uint8_t _nvcKP[528];
+    uint32_t _nvcKPLen;
+    uint8_t _nvcCP[272];
+    uint32_t _nvcCPLen;
+    BOOL _nvcIn;
     uint32_t _boundBufMask;
     uint64_t _boundTexMask[2];
     NVMTLRangeSet _explicitReadBufRanges;
@@ -4107,6 +4113,79 @@ struct NVMTLStorageTextures {
 
 - (MTLDispatchType)dispatchType {
     return _dispatchType;
+}
+
+- (NVMTLDevice *)nvConvDevice {
+    return _nvDevice;
+}
+- (NVMTLCommandBuffer *)nvConvCommandBuffer {
+    return _cmdBuf;
+}
+- (nullable NVMTLComputePipelineState *)nvConvPipeline {
+    return _pipeline;
+}
+- (void)nvConvSetPipeline:(nullable NVMTLComputePipelineState *)pipeline {
+    if (pipeline) {
+        [self setComputePipelineState:static_cast<id<MTLComputePipelineState>>(pipeline)];
+    } else {
+        _pipeline = nil;
+    }
+}
+- (nullable id<MTLBuffer>)nvConvBufferAtIndex:(uint32_t)index outOffset:(nullable NSUInteger *)outOffset {
+    if (index >= NV_ROOT_CBUF_MAX_BUFFERS) {
+        return nil;
+    }
+    if (outOffset) {
+        *outOffset = _csBufOffsets[index];
+    }
+    return _csBufObjs[index];
+}
+- (const uint8_t *)nvConvKpBytes {
+    return _nvcKP;
+}
+- (uint32_t)nvConvKpLen {
+    return _nvcKPLen;
+}
+- (const uint8_t *)nvConvCpBytes {
+    return _nvcCP;
+}
+- (uint32_t)nvConvCpLen {
+    return _nvcCPLen;
+}
+- (BOOL)nvConvIn {
+    return _nvcIn;
+}
+- (void)setNvConvIn:(BOOL)inFlight {
+    _nvcIn = inFlight;
+}
+- (void)nvConvSaveSlot:(uint32_t)index into:(NVMTLConvSavedSlot *)outSlot {
+    if (!outSlot || index >= NV_ROOT_CBUF_MAX_BUFFERS) {
+        return;
+    }
+    outSlot->buf = _csBufObjs[index];
+    outSlot->offset = _csBufOffsets[index];
+    outSlot->baseVa = _csBufBaseVa[index];
+    outSlot->len = _csBufLen[index];
+    outSlot->cbufVa = _cbuf.buffers[index];
+    outSlot->cbufSize = _cbuf.buffer_sizes[index];
+    outSlot->bound = (_boundBufMask & (1u << index)) != 0u;
+    outSlot->rawVa = false;
+}
+- (void)nvConvRestoreSlot:(uint32_t)index from:(const NVMTLConvSavedSlot *)inSlot {
+    if (!inSlot || index >= NV_ROOT_CBUF_MAX_BUFFERS) {
+        return;
+    }
+    _csBufObjs[index] = inSlot->buf;
+    _csBufOffsets[index] = inSlot->offset;
+    _csBufBaseVa[index] = inSlot->baseVa;
+    _csBufLen[index] = inSlot->len;
+    _cbuf.buffers[index] = inSlot->cbufVa;
+    _cbuf.buffer_sizes[index] = inSlot->cbufSize;
+    if (inSlot->bound) {
+        _boundBufMask |= (1u << index);
+    } else {
+        _boundBufMask &= ~(1u << index);
+    }
 }
 
 - (nullable instancetype)initWithCommandBuffer:(NVMTLCommandBuffer *)commandBuffer
@@ -4134,9 +4213,13 @@ struct NVMTLStorageTextures {
     _boundTexMask[1] = 0ull;
     memset(&_cbuf, 0, sizeof(_cbuf));
     initRootCbufNullBuffers(_cbuf, _nvDevice.zeroPageGpuVa);
+    memset(_csBufOffsets, 0, sizeof(_csBufOffsets));
     memset(_csBufBaseVa, 0, sizeof(_csBufBaseVa));
     memset(_csBufLen, 0, sizeof(_csBufLen));
     memset(_tgMemLengths, 0, sizeof(_tgMemLengths));
+    _nvcKPLen = 0u;
+    _nvcCPLen = 0u;
+    _nvcIn = NO;
     _samples = std::move(samples);
     if (![commandBuffer beginComputeEncodingWithDispatchType:dispatchType
                                                       dwords:_samples.size() * kNVMTLTimestampDwords] ||
@@ -4166,6 +4249,11 @@ struct NVMTLStorageTextures {
             atIndex:(NSUInteger)index {
     if (index >= NV_ROOT_CBUF_MAX_BUFFERS)
         return;
+    if (index == 23u) {
+        _nvcKPLen = 0u;
+    } else if (index == 29u) {
+        _nvcCPLen = 0u;
+    }
     _csTableOwners.erase(index);
     _csBufObjs[index] = buffer;
     if (buffer)
@@ -4185,6 +4273,11 @@ struct NVMTLStorageTextures {
 - (void)setBufferOffset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
     if (index >= NV_ROOT_CBUF_MAX_BUFFERS)
         return;
+    if (index == 23u) {
+        _nvcKPLen = 0u;
+    } else if (index == 29u) {
+        _nvcCPLen = 0u;
+    }
     if (_csTableOwners.contains(index)) {
         [_cmdBuf markComputePipelineError];
         return;
@@ -4195,6 +4288,7 @@ struct NVMTLStorageTextures {
         [_cmdBuf markComputePipelineError];
         return;
     }
+    _csBufOffsets[index] = offset;
     const uint64_t baseVa = _csBufBaseVa[index];
     const uint64_t totalLen = _csBufLen[index];
     const uint64_t va = baseVa ? baseVa + offset : _nvDevice.zeroPageGpuVa;
@@ -4266,9 +4360,25 @@ struct NVMTLStorageTextures {
         return;
     }
     _csBufObjs[index] = nil;
+    _csBufOffsets[index] = 0u;
     _boundBufMask &= ~(1u << index);
     _csBufBaseVa[index] = 0u;
     _csBufLen[index] = 0u;
+    if (index == 23u) {
+        if (length <= sizeof(_nvcKP)) {
+            memcpy(_nvcKP, bytes, length);
+            _nvcKPLen = static_cast<uint32_t>(length);
+        } else {
+            _nvcKPLen = 0u;
+        }
+    } else if (index == 29u) {
+        if (length == sizeof(_nvcCP) || length == 144u) {
+            memcpy(_nvcCP, bytes, length);
+            _nvcCPLen = static_cast<uint32_t>(length);
+        } else {
+            _nvcCPLen = 0u;
+        }
+    }
     const NSUInteger allocLen = (length + kNVMTLSlabMask) & ~static_cast<NSUInteger>(kNVMTLSlabMask);
     NVMTLGpuSlabAlloc slab = [_cmdBuf allocTransientBytes:allocLen align:kNVMTLSlabAlignment];
     if (!slab.valid || !slab.cpuPtr || !slab.gpuVa || slab.size < length) {
@@ -4813,6 +4923,13 @@ static bool textureHasExternalBacking(NVMTLTexture *texture) {
         threadgroupsPerGrid.height > UINT32_MAX / threadsPerThreadgroup.height ||
         threadgroupsPerGrid.depth > UINT32_MAX / threadsPerThreadgroup.depth) {
         [_cmdBuf markComputePipelineError];
+        return;
+    }
+    if (!_invalidBindings && !_nvcIn && _dispatchType == MTLDispatchTypeSerial &&
+        threadgroupsPerGrid.width > 0u && threadgroupsPerGrid.height > 0u && threadgroupsPerGrid.depth > 0u &&
+        _nvDevice.hwInfo && _nvDevice.hwInfo->sm >= 75u &&
+        _pipeline && _pipeline.nvConvKind != 0u &&
+        NVMTLTensorConvTryDispatch(self, threadgroupsPerGrid, threadsPerThreadgroup)) {
         return;
     }
     MTLSize totalThreads = MTLSizeMake(threadgroupsPerGrid.width * threadsPerThreadgroup.width,
