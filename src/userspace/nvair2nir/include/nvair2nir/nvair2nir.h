@@ -8,7 +8,7 @@
 #ifndef NVAIR2NIR_NVAIR2NIR_H
 #define NVAIR2NIR_NVAIR2NIR_H
 
-#define NVAIR_CODEGEN_REVISION 133u
+#define NVAIR_CODEGEN_REVISION 134u
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -51,6 +51,7 @@ extern "C" {
 // Direct compute and graphics share the same root size and never consume each other's stage data.
 #define NV_ROOT_CBUF_GROUP_ORIGIN_OFFSET NV_ROOT_CBUF_BASE_DRAW_OFFSET
 #define NV_ROOT_CBUF_DISPATCH_TG_OFFSET NV_ROOT_CBUF_SAMPLE_LOCS_OFFSET
+#define NV_ROOT_CBUF_CL_DISPATCH_OFFSET NV_ROOT_CBUF_SAMPLE_MASKS_OFFSET
 #define NV_ROOT_CBUF_PRINTF_BUF_OFFSET 0x4A0u
 #define NV_ROOT_CBUF_RODATA_VA_OFFSET 0x4A8u
 #define NV_ROOT_CBUF_SAMPLE_COUNT_OFFSET 0x4B0u
@@ -93,6 +94,13 @@ extern "C" {
 #define NVAIR_CL_DISPATCH_SLOT 0u
 #define NVAIR_CL_IMAGES_SLOT 2u
 #define NVAIR_CL_USER_BUFFER_BASE 3u
+enum {
+    NVAIR_CL_IMG_FMT_GENERIC = 0u,
+    NVAIR_CL_IMG_FMT_PASSTHROUGH = 1u,
+    NVAIR_CL_IMG_FMT_UNORM8 = 2u,
+    NVAIR_CL_IMG_FMT_UNORM16 = 3u,
+    NVAIR_CL_IMG_FMT_HALF = 4u,
+};
 // Inputs and outputs have separate locations. Position, point size, layer, viewport and two clip slots are extra.
 #define NVAIR_MAX_VARYINGS 32u
 #define NVAIR_MAX_STAGE_OUTPUTS (NVAIR_MAX_VARYINGS + 6u)
@@ -500,6 +508,9 @@ typedef struct NVAirCompileOptions {
     bool skip_cache;
     bool nonuniform_dispatch;
     bool opencl_mode;
+    bool opencl_inline_dispatch;
+    uint8_t max_buffer_align;
+    uint64_t opencl_write_fmt_bits;
     uint16_t gl_point_size_slot; // One-based vec4 index in the default vertex uniforms.
     const char *cache_dir;
     uint32_t assume_disjoint_ro_buffer_mask;
@@ -612,6 +623,13 @@ typedef struct NVAirReflection {
     NVAirStencilReference stencil_reference;
     NVAirMeshEntry entry;
     NVAirObjectStorage object_storage;
+    // Fragment-stage bitmask of root texture slots whose only texel reads in the shader
+    // are 2D non-array txf fetches at exact int2/uint2(frag_pos.xy) LOD 0 (no offset or
+    // untraceable handle reads), allowing barrier-synchronized in-place RT self-sampling.
+    uint64_t same_pixel_tex_mask[2];
+    uint16_t opencl_write_img_mask;
+    bool uses_opencl_dispatch;
+    bool uses_base_draw;
 } NVAirReflection;
 
 static inline uint32_t nvair_workgroup_threads(uint64_t x, uint64_t y, uint64_t z) {
