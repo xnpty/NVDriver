@@ -73,7 +73,7 @@ flowchart TB
 
 | Area | Highlights | Upstream PR |
 |---|---|---|
-| **Native AV1 HW Decode** | Full kernel-side AV1 OBU parser, DPB/CDF/MFMV/Global Motion/Superres/Film Grain planner for NVDEC `0xC7B0`/`0xC9B0`+, plus native `NVAppleAVD` `IOService`/`UserClient` VideoToolbox bridge (Safari, Chromium, QuickTime, IINA, FFmpeg) with zero userspace shims or SSV unsealing | [#42](https://github.com/lzhoang2801/NVDriver/pull/42) |
+| **Native AV1 HW Decode (`NVAV1`)** | Full kernel-side AV1 OBU parser, DPB/CDF/MFMV/Global Motion/Superres/Film Grain planner for NVDEC `0xC7B0`/`0xC9B0`+, plus native `NVAppleAVD` `IOService`/`UserClient` VideoToolbox bridge (Safari, Chromium, QuickTime, IINA, FFmpeg) ported from [xnpty/NVAV1](https://github.com/xnpty/NVAV1) with zero userspace shims or SSV unsealing | [#42](https://github.com/lzhoang2801/NVDriver/pull/42) |
 | **Vulkan 1.4 & OpenGL 4.6** | `nvkmd_darwin` over `NVSharedUserClient` ABI v2 (`NVRMOpenKPI` v20); zero-copy IOSurface WSI; Write-Combined BAR1 mapping; `VK_EXT_host_image_copy`; OpenGL 4.5/4.6 DSA/MDI; dynamic `NSOpenGLContext` view reparenting (`RenderPearl`/SDL3/Minecraft 26.3+); `VK_ERROR_DEVICE_LOST` reset recovery | [#80](https://github.com/lzhoang2801/NVDriver/pull/80) |
 | **Video & AirPlay** | H.264 long-term references (`LTR`), MMCO 1–6, RPLM op 2, `gaps_in_frame_num`, mid-stream PPS, flexible NV12 sizing (eliminates AirPlay/WebRTC green screen); AppleGVA H.264 dithering pass-through & multi-command handling | [#86](https://github.com/lzhoang2801/NVDriver/pull/86) |
 | **OGKM Out-of-Tree Patches** | 6 stability & display patches (timer teardown, FIFO RPC cleanup, `NotifShare` locking, RG semaphore vblank interrupts, EVO pushbuffer free-space accounting, eDP panel power across first modeset) staged automatically by `tools/build_ogkm_core.py` | [#87](https://github.com/lzhoang2801/NVDriver/pull/87) |
@@ -216,4 +216,5 @@ Confirm the target volume and restart once complete.
 - **[Acidanthera](https://github.com/acidanthera)** — [MacKernelSDK](https://github.com/acidanthera/MacKernelSDK) and [Lilu](https://github.com/acidanthera/Lilu)
 - **[b00t0x](https://github.com/b00t0x)** — [AMFIAnchor](https://github.com/b00t0x/AMFIAnchor)
 - **[mickys/nvenc](https://github.com/mickys/nvenc/tree/1e91845d6f37d8bce671d62c14f4390324da3659)** — HEVC/VP9 decoding and NVENC bitstream setup
+- **[xnpty/NVAV1](https://github.com/xnpty/NVAV1/tree/054161842b89db1a8b5f3861b0df3ab837d75102)** — AV1 hardware decoding (`NVDEC 0xC7B0`/`0xC9B0`+) and the native `AppleAVD` VideoToolbox bridge
 - **[Apple](https://www.apple.com)** — macOS
