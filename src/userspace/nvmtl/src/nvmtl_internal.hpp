@@ -12,6 +12,8 @@
 #include "nvmtl/nvmtl_hw.h"
 #include "nvair2nir/nvair2nir.h"
 
+#import <objc/message.h>
+
 #include <atomic>
 #include <condition_variable>
 #include <memory>
@@ -85,6 +87,39 @@ static constexpr uint32_t kNVMTLResAccessRead = 0x2u;
 static constexpr uint32_t kNVMTLResAccessReadWrite = 0x3u;
 static constexpr uint32_t kNVMTLDepthAttachment = 1u << 2;
 
+extern "C" Class _Nullable gNVMTLBufClass;
+extern "C" Class _Nullable gNVMTLTexClass;
+extern "C" Class _Nullable gNVMTLHeapClass;
+extern "C" Class _Nullable gNVMTLCbClass;
+
+static __attribute__((noinline)) const void *_Nullable nvmtlUnwrapProxySlowRaw(__unsafe_unretained id _Nullable obj) {
+    static SEL sBaseSel = sel_registerName("baseObject");
+    for (int depth = 0; obj && depth < 8 && [obj respondsToSelector:sBaseSel]; ++depth) {
+        __unsafe_unretained id inner =
+            reinterpret_cast<id (*)(__unsafe_unretained id, SEL)>(objc_msgSend)(obj, sBaseSel);
+        if (!inner || inner == obj) {
+            break;
+        }
+        obj = inner;
+    }
+    return (__bridge const void *)obj;
+}
+
+static __attribute__((always_inline)) inline const void *_Nullable nvmtlUnwrapProxyRaw(
+    __unsafe_unretained id _Nullable obj) {
+    if (!obj) {
+        return nullptr;
+    }
+    Class cls = object_getClass(obj);
+    if (__builtin_expect(
+            cls == gNVMTLBufClass || cls == gNVMTLTexClass || cls == gNVMTLHeapClass || cls == gNVMTLCbClass, 1)) {
+        return (__bridge const void *)obj;
+    }
+    return nvmtlUnwrapProxySlowRaw(obj);
+}
+
+#define nvmtlUnwrapProxyUnretained(obj) ((__bridge id _Nullable)nvmtlUnwrapProxyRaw((obj)))
+
 struct NVMTLVaRange {
     uint64_t start;
     uint64_t end;
@@ -150,6 +185,8 @@ struct NVMTLComputeBindingSummary {
     uint8_t bufAcc[NV_ROOT_CBUF_MAX_BUFFERS];
     uint8_t texAcc[NV_ROOT_CBUF_MAX_TEXTURES];
     uint32_t activeBufMask;
+    uint16_t openclWriteImgMask;
+    bool usesOpenclDispatch;
     uint64_t activeTexMask[2];
     uint32_t tgBindMask;
     uint32_t numBindings;
@@ -250,6 +287,11 @@ struct NVMTLFenceOrder {
 @property(nonatomic, readonly) uint32_t qmdSizeBytes;
 @property(nonatomic, readonly) const char *shaderCacheDir;
 - (BOOL)emitChannelInit:(NVMTLPushBuf *)pb computeOnly:(BOOL)computeOnly;
+@property(nonatomic, readonly) BOOL hasPrebakedChannelInit;
+@property(nonatomic, readonly) uint64_t gfxInitGpuVa;
+@property(nonatomic, readonly) uint32_t gfxInitDwords;
+@property(nonatomic, readonly) uint64_t compInitGpuVa;
+@property(nonatomic, readonly) uint32_t compInitDwords;
 @property(nonatomic, readonly) uint64_t zeroPageGpuVa;
 @property(nonatomic, readonly) uint64_t shaderSlabGeneration;
 @property(nonatomic, readonly) uint64_t ticPoolGeneration;
@@ -325,8 +367,27 @@ struct NVMTLFenceOrder {
 - (nullable NVMTLBuffer *)acquireTransientSlabMinBytes:(size_t)minBytes NS_RETURNS_RETAINED;
 - (void)recycleTransientSlab:(nullable NVMTLBuffer *)slab;
 - (void)recycleTransientSlabs:(NSArray<NVMTLBuffer *> *)slabs;
+- (nullable NVMTLTexture *)acquireExactCopyStagingTextureWithFormat:(MTLPixelFormat)format
+                                                             width:(uint32_t)width
+                                                            height:(uint32_t)height
+                                                         mipLevels:(uint32_t)mipLevels
+                                                       textureType:(MTLTextureType)textureType
+                                                  needStorageWrite:(BOOL)needStorageWrite NS_RETURNS_RETAINED;
+- (nullable NVMTLTexture *)acquireExactShadowTextureWithFormat:(MTLPixelFormat)format
+                                                         width:(uint32_t)width
+                                                        height:(uint32_t)height
+                                                   textureType:(MTLTextureType)textureType
+                                                     needUsage:(MTLTextureUsage)needUsage NS_RETURNS_RETAINED;
+- (void)deferRecycleShadowTexture:(nullable NVMTLTexture *)tex;
+- (void)recycleCopyStagingTextures:(NSArray<NVMTLTexture *> *)textures;
 - (void)commandBufferDidCommit;
 - (void)commandBufferDidComplete;
+- (uint64_t)commandBufferAssignCommitSeq;
+- (void)commandBufferDidCompleteWithSeq:(uint64_t)seq;
+- (void)commandQueueDidInit;
+- (void)commandQueueDidDealloc;
+- (BOOL)hasSharedFallbackChannel;
+- (BOOL)hasCounterSampleBuffers;
 - (nullable NVMTLBuffer *)descriptorBuffer;
 - (NVMTLIndirectArgumentBufferCapabilities)indirectArgumentBufferCapabilities;
 - (nullable id)indirectArgumentBufferDecodingData;
@@ -536,6 +597,11 @@ struct NVMTLLinearShadowLayout {
 @property(nonatomic, readonly, nullable) void *mappedCpuBase;
 @property(nonatomic, readonly, nullable) NVMTLBuffer *backingBuffer;
 @property(nonatomic, readonly, nullable) NVMTLTexture *parentTexture;
+@property(nonatomic, readonly, nullable) NVMTLTexture *subRectShadowTex;
+@property(nonatomic, readonly) uint64_t subRectBackingGpuVa;
+@property(nonatomic, readonly, nullable) const NVMTLTextureLayout *subRectBackingLayout;
+@property(nonatomic, assign) BOOL subRectShadowSynced;
+@property(nonatomic, assign) uint32_t subRectLastSeed;
 
 + (nullable instancetype)newTextureWithDevice:(NVMTLDevice *)device descriptor:(MTLTextureDescriptor *)descriptor;
 + (nullable instancetype)newTextureWithDevice:(NVMTLDevice *)device
@@ -974,6 +1040,16 @@ struct NVMTLMeshBindings {
 @property(nonatomic, readonly) const NVMTLStageHwCbufs *meshHwCbufs;
 @property(nonatomic, readonly) BOOL isMeshPipeline;
 @property(nonatomic, readonly) BOOL hasObjectShader;
+@property(nonatomic, readonly) BOOL hasStorageWrites;
+@property(nonatomic, readonly) BOOL hasIndirectArgBuf;
+@property(nonatomic, readonly) BOOL vsUsesBaseDraw;
+@property(nonatomic, readonly) const uint64_t *vsReadTexMask;
+@property(nonatomic, readonly) const uint64_t *fsReadTexMask;
+@property(nonatomic, readonly) const uint64_t *fsSamePixelTexMask;
+@property(nonatomic, readonly) const uint64_t *vsWriteTexMask;
+@property(nonatomic, readonly) const uint64_t *fsWriteTexMask;
+@property(nonatomic, readonly) const uint64_t *objWriteTexMask;
+@property(nonatomic, readonly) const uint64_t *meshWriteTexMask;
 @property(nonatomic, readonly) uint32_t objectThreadgroupMask;
 @property(nonatomic, readonly) uint32_t maxSlmBytesPerLane;
 @property(nonatomic, readonly) uint32_t maxCrsBytesPerWarp;
@@ -1051,12 +1127,23 @@ struct NVMTLMeshBindings {
 @property(nonatomic, readonly, nullable) NVMTLBuffer *icbShaderBuffer;
 @property(nonatomic, readonly) uint8_t nvConvKind;
 @property(nonatomic, readonly) uint64_t nvConvPipelineId;
+@property(nonatomic, readonly) BOOL isOpenCL;
 @property(nonatomic, readonly) const NVMTLComputeBindingSummary *bindingSummary;
 - (void)nvDetachDeviceOwner;
 // The same kernel, compiled so that the GPU can prepare its dispatch.
 - (nullable NVMTLComputePipelineState *)indirectPipeline;
 - (MTLResourceID)gpuResourceID;
 - (uint64_t)uniqueIdentifier;
+
+- (const NVAirShaderResult *_Nullable)
+    airResultForThreadsPerGroup:(MTLSize)threads
+                     nonuniform:(BOOL)nonuniform
+                disjointBuffers:(BOOL)disjointBuffers
+             openclWriteFmtBits:(uint64_t)clWriteFmtBits
+           openclInlineDispatch:(BOOL)clInlineDispatch
+                   outCodeSlice:(NVMTLShaderCodeSlice *)outSlice
+                outShaderBuffer:(NVMTLBuffer *__autoreleasing _Nullable *_Nullable)outBuffer
+              outBindingSummary:(const NVMTLComputeBindingSummary *_Nullable *_Nullable)outSummary;
 
 - (const NVAirShaderResult *_Nullable)
     airResultForThreadsPerGroup:(MTLSize)threads
@@ -1136,7 +1223,95 @@ template <class T> static bool appendCommandRecord(std::vector<T> &records, T va
     }
 }
 
-@interface NVMTLCommandBuffer : MTLIOAccelCommandBuffer
+struct NVMTLRtSnapRect {
+    uint32_t x0;
+    uint32_t y0;
+    uint32_t x1;
+    uint32_t y1;
+};
+
+static constexpr uint32_t kNVMTLRtSnapMaxRects = 8u;
+
+static inline void nvmtlRtSnapAddDirtyRect(NVMTLRtSnapRect *rects,
+                                           uint32_t *count,
+                                           bool *fullDirty,
+                                           uint32_t x0,
+                                           uint32_t y0,
+                                           uint32_t x1,
+                                           uint32_t y1,
+                                           uint32_t rtW,
+                                           uint32_t rtH) {
+    if (!rects || !count || !fullDirty || *fullDirty || rtW == 0u || rtH == 0u) {
+        return;
+    }
+    if (x1 > rtW) {
+        x1 = rtW;
+    }
+    if (y1 > rtH) {
+        y1 = rtH;
+    }
+    if (x0 >= x1 || y0 >= y1) {
+        return;
+    }
+    const uint64_t fullArea = static_cast<uint64_t>(rtW) * static_cast<uint64_t>(rtH);
+    const uint64_t newArea = static_cast<uint64_t>(x1 - x0) * static_cast<uint64_t>(y1 - y0);
+    if (newArea * 2ull >= fullArea) {
+        *fullDirty = true;
+        *count = 0u;
+        return;
+    }
+    uint32_t n = *count;
+    for (uint32_t i = 0u; i < n; ++i) {
+        NVMTLRtSnapRect &r = rects[i];
+        if (x0 <= r.x1 && x1 >= r.x0 && y0 <= r.y1 && y1 >= r.y0) {
+            if (r.x0 < x0) x0 = r.x0;
+            if (r.y0 < y0) y0 = r.y0;
+            if (r.x1 > x1) x1 = r.x1;
+            if (r.y1 > y1) y1 = r.y1;
+            r = rects[n - 1u];
+            --n;
+            i = UINT32_MAX;
+        }
+    }
+    if (n < kNVMTLRtSnapMaxRects) {
+        rects[n++] = {x0, y0, x1, y1};
+    } else {
+        uint32_t bx0 = x0, by0 = y0, bx1 = x1, by1 = y1;
+        for (uint32_t i = 0u; i < n; ++i) {
+            if (rects[i].x0 < bx0) bx0 = rects[i].x0;
+            if (rects[i].y0 < by0) by0 = rects[i].y0;
+            if (rects[i].x1 > bx1) bx1 = rects[i].x1;
+            if (rects[i].y1 > by1) by1 = rects[i].y1;
+        }
+        rects[0] = {bx0, by0, bx1, by1};
+        n = 1u;
+    }
+    uint64_t totalArea = 0ull;
+    for (uint32_t i = 0u; i < n; ++i) {
+        totalArea += static_cast<uint64_t>(rects[i].x1 - rects[i].x0) *
+                     static_cast<uint64_t>(rects[i].y1 - rects[i].y0);
+    }
+    if (totalArea * 2ull >= fullArea) {
+        *fullDirty = true;
+        *count = 0u;
+        return;
+    }
+    *count = n;
+}
+
+struct NVMTLPendingRtKey {
+    uint64_t key;
+    uint32_t fmt;
+    uint16_t level;
+    uint16_t slice;
+};
+
+uint64_t nvmtlSubRectBackingKey(NVMTLTexture *_Nullable root);
+
+@interface NVMTLCommandBuffer : MTLIOAccelCommandBuffer {
+  @public
+    uint32_t _segmentGen;
+}
 @property(nonatomic, readonly) NVMTLDevice *nvDevice;
 @property(nonatomic, readonly) NVMTLCommandQueue *nvQueue;
 
@@ -1149,13 +1324,71 @@ template <class T> static bool appendCommandRecord(std::vector<T> &records, T va
 - (BOOL)trackCompressedAttachment:(NVMTLTexture *)texture;
 - (void)trackResource:(nullable id)resource;
 - (void)trackInternalResource:(id)resource;
-- (void)trackResource:(nullable id)resource access:(uint32_t)access;
+- (void)trackResource:(nullable __unsafe_unretained id)resource access:(uint32_t)access;
 - (void)trackRawResource:(nullable id)resource access:(uint32_t)access;
 - (void)trackHeap:(nullable id<MTLHeap>)heap access:(uint32_t)access;
 - (void)markNeedsSysmemWrite;
+- (void)markRenderStorageWrite;
+- (void)clearPendingRenderStorageWrite;
+- (BOOL)hasPendingRenderStorageWrite;
+- (BOOL)hasAnyResidencySets;
 - (void)markUsedComputeEngine;
 - (void)markUsedGraphicsEngine;
 - (void)markUsedFragmentInterlock;
+- (BOOL)noteAndFlushRenderReadTexture:(nullable id)texture;
+- (BOOL)flushPendingRenderBarrierIfNeeded;
+- (void)clearPendingRenderHazardState;
+- (void)markPendingRenderHazardUnknown;
+- (void)promoteCurrentRenderPassHazards;
+- (BOOL)beginRenderPassWithWrittenKeys:(const struct NVMTLPendingRtKey *_Nullable)keys
+                                 count:(uint32_t)count
+                               unknown:(BOOL)unknown
+                       checkPrevRender:(BOOL)checkPrevRender;
+- (BOOL)subRectNeedsPullForRoot:(NVMTLTexture *)root outSeed:(uint32_t *)outSeed;
+- (void)markSubRectSyncedForRoot:(NVMTLTexture *)root seed:(uint32_t)seed;
+- (void)invalidateSubRectBackingForRoot:(NVMTLTexture *)root;
+- (nullable NVMTLTexture *)acquireExactCopyStagingTextureForSource:(NVMTLTexture *)srcTex
+                                                             width:(uint32_t)width
+                                                            height:(uint32_t)height
+                                                         mipLevels:(uint32_t)mipLevels
+                                                  needStorageWrite:(BOOL)needStorageWrite;
+- (void)releaseExactCopyStagingTexture:(nullable NVMTLTexture *)tex;
+- (BOOL)hasCachedRtSnapshots;
+- (nullable NVMTLTexture *)checkoutCachedRtSnapshotForEffective:(NVMTLTexture *)eff
+                                                          level:(uint32_t)lvl
+                                                          slice:(uint32_t)slice
+                                                          width:(uint32_t)w
+                                                         height:(uint32_t)h
+                                                      mipLevels:(uint32_t)mips
+                                               needStorageWrite:(BOOL)needStorageWrite
+                                                 outHasFullBase:(bool *)outHasFullBase
+                                                   outFullDirty:(bool *)outFullDirty
+                                                  outDirtyRects:(NVMTLRtSnapRect *)outRects
+                                                  outDirtyCount:(uint32_t *)outCount;
+- (void)returnCachedRtSnapshot:(NVMTLTexture *)snap
+                  forEffective:(NVMTLTexture *)eff
+                        attach:(nullable NVMTLTexture *)att
+                         level:(uint32_t)lvl
+                         slice:(uint32_t)slice
+                           rtW:(uint32_t)rtW
+                           rtH:(uint32_t)rtH
+                     mipLevels:(uint32_t)mips
+                   hasFullBase:(BOOL)hasFullBase
+                     fullDirty:(BOOL)fullDirty
+                    dirtyRects:(const NVMTLRtSnapRect *)rects
+                    dirtyCount:(uint32_t)count
+                      wroteAny:(BOOL)wroteAny;
+- (void)noteRtWriteForEffective:(NVMTLTexture *)eff
+                         attach:(nullable NVMTLTexture *)att
+                          level:(uint32_t)lvl
+                          slice:(uint32_t)slice
+                            rtW:(uint32_t)rtW
+                            rtH:(uint32_t)rtH
+                      fullDirty:(BOOL)fullDirty
+                     dirtyRects:(const NVMTLRtSnapRect *)rects
+                     dirtyCount:(uint32_t)count;
+- (void)invalidateRtSnapshotsForTexture:(nullable NVMTLTexture *)tex;
+- (void)invalidateAllRtSnapshots;
 - (void)recordRenderTemplateDemand:(NVAirIcbRenderPrepParams *)params;
 - (NVMTLComputeHazardState *)computeHazardState;
 - (void)resetComputeHazardState;

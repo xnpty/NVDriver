@@ -57,6 +57,8 @@ static NSError *nvmtl4Error(NSInteger code, NSString *message) {
     return [NSError errorWithDomain:@"NVMTL4ErrorDomain" code:code userInfo:@{NSLocalizedDescriptionKey : message}];
 }
 
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wtautological-pointer-compare"
 static NSErrorDomain nvmtlTensorErrorDomain(void) {
     return (&MTLTensorDomain != nullptr && MTLTensorDomain) ? MTLTensorDomain : @"NVMTLDriver";
 }
@@ -65,6 +67,7 @@ static NSErrorDomain nvmtl4CommandQueueErrorDomain(void) {
     return (&MTL4CommandQueueErrorDomain != nullptr && MTL4CommandQueueErrorDomain) ? MTL4CommandQueueErrorDomain
                                                                                     : @"NVMTLDriver";
 }
+#pragma clang diagnostic pop
 
 // Metal 4 reports its own error domain. The underlying error keeps what the backing command buffer said.
 API_AVAILABLE(macos(26.0))
@@ -1862,9 +1865,11 @@ static void bindRenderSlot(NVMTLRenderCommandEncoder *enc,
         [enc set##Stage##Buffer:object offset:offset atIndex:index]
     switch (stage) {
     case MTLRenderStageVertex:
-        NVMTL4_BIND(Vertex);
-        if (slot == NVMTL4Slot::Buffer)
-            [enc setVertexStride:stride atIndex:index];
+        if (slot == NVMTL4Slot::Buffer && ![object isKindOfClass:[NVMTLVisibleFunctionTable class]])
+            [enc setVertexBuffer:object offset:offset attributeStride:stride atIndex:index];
+        else {
+            NVMTL4_BIND(Vertex);
+        }
         break;
     case MTLRenderStageFragment:
         NVMTL4_BIND(Fragment);

@@ -855,6 +855,11 @@ static bool validLinearRegion(const NVMTLTextureLayout &layout,
     uint32_t _ticBaseSlice;
     uint32_t _ticSliceCount;
     MTLTextureSwizzleChannels _ticSwizzle;
+    NVMTLTexture *_subRectShadowTex;
+    uint64_t _subRectBackingGpuVa;
+    NVMTLTextureLayout _subRectBackingLayout;
+    BOOL _subRectShadowSynced;
+    uint32_t _subRectLastSeed;
 }
 
 - (void)invalidateCompressedKind {
@@ -997,6 +1002,27 @@ static bool validLinearRegion(const NVMTLTextureLayout &layout,
 }
 - (nullable NVMTLTexture *)parentTexture {
     return _parentTex;
+}
+- (nullable NVMTLTexture *)subRectShadowTex {
+    return _subRectShadowTex;
+}
+- (uint64_t)subRectBackingGpuVa {
+    return _subRectBackingGpuVa;
+}
+- (const NVMTLTextureLayout *)subRectBackingLayout {
+    return _subRectShadowTex ? &_subRectBackingLayout : nullptr;
+}
+- (BOOL)subRectShadowSynced {
+    return _subRectShadowSynced;
+}
+- (void)setSubRectShadowSynced:(BOOL)synced {
+    _subRectShadowSynced = synced;
+}
+- (uint32_t)subRectLastSeed {
+    return _subRectLastSeed;
+}
+- (void)setSubRectLastSeed:(uint32_t)seed {
+    _subRectLastSeed = seed;
 }
 
 - (NVMTLTexture *)rootTexture {
@@ -1679,6 +1705,55 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
     if (!_baseGpuVa)
         return nil;
 
+    NVMTLFormatInfo fi {};
+    const bool hasFlatColorFi =
+        bpp > 0u &&
+        nvmtl_format_lookup_for_device(device.hwInfo, static_cast<uint64_t>(descriptor.pixelFormat), &fi) &&
+        !fi.is_compressed && !fi.is_depth && !fi.is_stencil && fi.block_width == 1u && fi.block_height == 1u;
+    if (!_isVramBacked &&
+        !_subRectShadowTex &&
+        _layout.is_linear &&
+        hasFlatColorFi &&
+        (descriptor.usage & MTLTextureUsageShaderWrite) != 0u) {
+        // Multi-planar YUV and sysmem-only IOSurfaces remain pitch-linear in SYS_COH host memory.
+        // Strided shader writes (e.g. VideoToolbox's 4x2-pixel-per-thread VTMTSComputeFunction to
+        // x420/xf20/420f/420v) trigger uncoalesced partial-sector PCIe write-through storms and
+        // can stall concurrent NVDEC decode. Shadow into a pooled block-linear VRAM texture and
+        // flush back via Copy Engine.
+        MTLTextureDescriptor *shDesc = [descriptor copy];
+        shDesc.storageMode = MTLStorageModePrivate;
+        shDesc.cpuCacheMode = MTLCPUCacheModeDefaultCache;
+        shDesc.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+        shDesc.allowGPUOptimizedContents = NO;
+        shDesc.swizzle = MTLTextureSwizzleChannelsDefault;
+        shDesc.usage = (shDesc.usage ? shDesc.usage : (MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead)) |
+                       MTLTextureUsagePixelFormatView;
+        NVMTLTexture *shadow = nil;
+        if (shDesc.textureType == MTLTextureType2D && shDesc.mipmapLevelCount <= 1u &&
+            shDesc.arrayLength <= 1u && shDesc.sampleCount <= 1u) {
+            shadow = [device acquireExactShadowTextureWithFormat:shDesc.pixelFormat
+                                                           width:static_cast<uint32_t>(shDesc.width)
+                                                          height:static_cast<uint32_t>(shDesc.height)
+                                                     textureType:MTLTextureType2D
+                                                       needUsage:shDesc.usage];
+        }
+        if (!shadow) {
+            shadow = [NVMTLTexture newTextureWithDevice:device descriptor:shDesc];
+        }
+        if (shadow && shadow.isVramBacked && shadow.hwLayout && !shadow.hwLayout->is_linear &&
+            shadow.textureGpuVa != 0u) {
+            _subRectShadowTex = shadow;
+            _subRectBackingGpuVa = _baseGpuVa;
+            _subRectBackingLayout = _layout;
+            _baseGpuVa = shadow.textureGpuVa;
+            _layout = *shadow.hwLayout;
+            _usesLockedSurfaceAccess = false;
+            _isVramBacked = NO;
+            _subRectShadowSynced = NO;
+            _subRectLastSeed = 0u;
+        }
+    }
+
     if (![self registerTicWithDevice:device
                          pixelFormat:descriptor.pixelFormat
                          textureType:descriptor.textureType
@@ -1969,6 +2044,17 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
 
 - (void)dealloc {
     NVMTLDevice *dev = _nvDevice;
+    if (dev && !_parentTex) {
+        if (_subRectShadowTex &&
+            _subRectShadowTex.storageMode == MTLStorageModePrivate &&
+            _subRectShadowTex.ticSwizzle.red == MTLTextureSwizzleRed &&
+            _subRectShadowTex.ticSwizzle.green == MTLTextureSwizzleGreen &&
+            _subRectShadowTex.ticSwizzle.blue == MTLTextureSwizzleBlue &&
+            _subRectShadowTex.ticSwizzle.alpha == MTLTextureSwizzleAlpha) {
+            [dev deferRecycleShadowTexture:_subRectShadowTex];
+        }
+        _subRectShadowTex = nil;
+    }
     if (_ticSlot) {
         [dev unregisterDescriptorHandle:self.shaderTextureHandle];
         [dev freeTicSlots:_ticSlot count:_ticCount];
@@ -2056,6 +2142,9 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
         }
         if (IOSurfaceUnlock(_surfaceRef, 0, nullptr) == kIOReturnSuccess && base && needsStaging) {
             (void)[_nvDevice syncVramIOSurfaceTexture:self toSysmem:NO];
+        }
+        if (_subRectShadowTex) {
+            _subRectShadowSynced = NO;
         }
         return;
     }
@@ -2421,14 +2510,23 @@ static BOOL validateTextureDescriptorForDevice(MTLTextureDescriptor *descriptor,
                                        swizzle:swizzle];
 }
 
+#if defined(__MAC_26_0)
 - (nullable id<MTLTexture>)newTextureViewWithDescriptor:(MTLTextureViewDescriptor *)descriptor
     API_AVAILABLE(macos(26.0)) {
+    if (@available(macOS 26.0, *)) {
+    } else {
+        return nil;
+    }
+    if (!descriptor) {
+        return nil;
+    }
     return [self newTextureViewWithPixelFormat:descriptor.pixelFormat
                                    textureType:descriptor.textureType
                                         levels:descriptor.levelRange
                                         slices:descriptor.sliceRange
                                        swizzle:descriptor.swizzle];
 }
+#endif
 
 - (NSUInteger)sparseTextureTier {
     return 0u;

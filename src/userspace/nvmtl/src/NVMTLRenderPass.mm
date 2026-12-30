@@ -238,17 +238,19 @@ std::unique_ptr<NVMTLRenderPass> NVMTLRenderPass::prepare(NVMTLCommandBuffer *cm
     pass->openGLMode = readFlag(descriptor, openGLModeEnabled);
     static const SEL pointCoordYFlipEnabled = sel_registerName("pointCoordYFlipEnabled");
     pass->pointCoordYFlip = readFlag(descriptor, pointCoordYFlipEnabled);
-    MTLRenderPassSampleBufferAttachmentDescriptorArray *buffers = descriptor.sampleBufferAttachments;
-    for (NSUInteger i = 0; i < kNVMTLMaxSampleAttachments; ++i) {
-        auto *att = nvmtl_existing_attachment(buffers, i);
-        if (![att.sampleBuffer isKindOfClass:[NVMTLCounterSampleBuffer class]])
-            continue;
-        SampleAttachment sample {static_cast<NVMTLCounterSampleBuffer *>(att.sampleBuffer),
-                                 {att.startOfVertexSampleIndex, att.startOfFragmentSampleIndex},
-                                 {att.endOfVertexSampleIndex, att.endOfFragmentSampleIndex}};
-        if (!appendCommandRecord(pass->samples, sample)) {
-            [cmdBuf markPushBufferError];
-            return nullptr;
+    if ([dev hasCounterSampleBuffers]) {
+        MTLRenderPassSampleBufferAttachmentDescriptorArray *buffers = descriptor.sampleBufferAttachments;
+        for (NSUInteger i = 0; i < kNVMTLMaxSampleAttachments; ++i) {
+            auto *att = nvmtl_existing_attachment(buffers, i);
+            if (![att.sampleBuffer isKindOfClass:[NVMTLCounterSampleBuffer class]])
+                continue;
+            SampleAttachment sample {static_cast<NVMTLCounterSampleBuffer *>(att.sampleBuffer),
+                                     {att.startOfVertexSampleIndex, att.startOfFragmentSampleIndex},
+                                     {att.endOfVertexSampleIndex, att.endOfFragmentSampleIndex}};
+            if (!appendCommandRecord(pass->samples, sample)) {
+                [cmdBuf markPushBufferError];
+                return nullptr;
+            }
         }
     }
     return pass;
@@ -408,8 +410,41 @@ bool NVMTLRenderPass::begin(NVMTLCommandBuffer *cmdBuf, bool parallel) {
     if (![cmdBuf beginRenderEncodingWithDwords:needDw + timestampDw directClear:directClear])
         return false;
     const NVMTLDeviceInfo *dev = cmdBuf.nvDevice.hwInfo;
+    bool pulledSubRect = false;
     for (uint32_t i = 0; i < hw.color_count; ++i) {
         if (shadows[i].linear && hw.color[i].load_action == NVMTL_LOAD_LOAD && !shadows[i].copy(cmdBuf, true))
+            return false;
+        NVMTLTexture *root = color[i].texture ? color[i].texture.rootTexture : nil;
+        if (root && root.subRectShadowTex) {
+            [cmdBuf trackInternalResource:root.subRectShadowTex];
+            uint32_t curSeed = 0u;
+            if (hw.color[i].load_action == NVMTL_LOAD_LOAD && [cmdBuf subRectNeedsPullForRoot:root outSeed:&curSeed]) {
+                const NVMTLTextureLayout *srcLay = root.subRectBackingLayout;
+                const NVMTLTextureLayout *dstLay = root.subRectShadowTex.hwLayout;
+                if (srcLay && dstLay && root.subRectBackingGpuVa && root.subRectShadowTex.textureGpuVa) {
+                    NVMTLCopySurface src {}, dst {};
+                    src.gpu_va = root.subRectBackingGpuVa;
+                    src.layout = srcLay;
+                    dst.gpu_va = root.subRectShadowTex.textureGpuVa;
+                    dst.layout = dstLay;
+                    NVMTLCopyRequirements req {};
+                    if (nvmtl_copy_texture_requirements(dev, &src, &dst, srcLay->width, srcLay->height, 1u, &req)) {
+                        NVMTLPushBuf *pullPb = [cmdBuf ensurePushSpaceDwords:req.dwords + 24u];
+                        [cmdBuf trackResource:root access:kNVMTLResAccessRead];
+                        if (!pullPb ||
+                            !nvmtl_emit_copy_texture(dev, pullPb, &src, &dst, srcLay->width, srcLay->height, 1u) ||
+                            !nvmtl_emit_copy_barrier(dev, pullPb))
+                            return false;
+                        [cmdBuf markSubRectSyncedForRoot:root seed:curSeed];
+                        pulledSubRect = true;
+                    }
+                }
+            }
+        }
+    }
+    if (pulledSubRect) {
+        NVMTLPushBuf *syncPb = [cmdBuf ensurePushSpaceDwords:24u];
+        if (!syncPb || !nvmtl_emit_copy_to_render_barrier(dev, syncPb, false))
             return false;
     }
     if (!nvmtl_emit_render_pass_begin(dev, [cmdBuf ensurePushSpaceDwords:needDw], &hw))
