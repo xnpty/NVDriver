@@ -3179,7 +3179,71 @@ void AirToNirConverter::lower_math_call(const AirInst &inst, const std::string &
         } else if (m.find("log.") == 0) {
             res = nir_fmul_imm(&b, nir_flog2(&b, arg(0)), 0.6931471805599453);
         } else if (m.find("pow.") == 0 || m.find("powr.") == 0) {
-            res = nir_fpow(&b, arg(0), arg(1));
+            nir_def *base = arg(0);
+            nir_def *raw_exp = arg(1);
+            const bool is_f16 = (base->bit_size == 16u);
+            if (is_f16) {
+                base = nir_f2f32(&b, base);
+            }
+            float exp_val = 0.0f;
+            bool is_const_f32 = false;
+            if (base->bit_size == 32u && (raw_exp->bit_size == 32u || raw_exp->bit_size == 16u)) {
+                nir_instr *ei = nir_def_instr(raw_exp);
+                if (ei && ei->type == nir_instr_type_load_const) {
+                    const nir_load_const_instr *lc = nir_instr_as_load_const(ei);
+                    exp_val = (raw_exp->bit_size == 16u) ? static_cast<float>(nir_const_value_as_float(lc->value[0], 16u))
+                                                         : lc->value[0].f32;
+                    is_const_f32 = true;
+                    for (unsigned c = 1u; c < raw_exp->num_components; ++c) {
+                        const float cv = (raw_exp->bit_size == 16u)
+                                             ? static_cast<float>(nir_const_value_as_float(lc->value[c], 16u))
+                                             : lc->value[c].f32;
+                        if (cv != exp_val) {
+                            is_const_f32 = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            nir_def *exp_arg = (is_f16 && raw_exp->bit_size == 16u) ? nir_f2f32(&b, raw_exp) : raw_exp;
+            auto emit_uint_pow = [&](nir_def *x, unsigned n) -> nir_def * {
+                nir_def *acc = nullptr;
+                nir_def *cur = x;
+                while (n != 0u) {
+                    if ((n & 1u) != 0u) {
+                        acc = acc ? nir_fmul(&b, acc, cur) : cur;
+                    }
+                    n >>= 1u;
+                    if (n != 0u) {
+                        cur = nir_fmul(&b, cur, cur);
+                    }
+                }
+                return acc;
+            };
+            if (is_const_f32 && exp_val >= 2.0f && exp_val <= 32.0f && std::floor(exp_val) == exp_val) {
+                res = emit_uint_pow(base, static_cast<unsigned>(exp_val));
+            } else if (is_const_f32 && exp_val <= -2.0f && exp_val >= -16.0f && std::floor(exp_val) == exp_val) {
+                res = nir_frcp(&b, emit_uint_pow(base, static_cast<unsigned>(-exp_val)));
+            } else if (is_const_f32 && exp_val == 0.5f) {
+                res = nir_fsqrt(&b, base);
+            } else if (is_const_f32 && exp_val == -0.5f) {
+                res = nir_frsq(&b, base);
+            } else if (is_const_f32 && exp_val == 1.5f) {
+                res = nir_fmul(&b, base, nir_fsqrt(&b, base));
+            } else if (is_const_f32 && exp_val == 2.5f) {
+                res = nir_fmul(&b, nir_fmul(&b, base, base), nir_fsqrt(&b, base));
+            } else if (is_const_f32 && exp_val == -1.0f) {
+                res = nir_frcp(&b, base);
+            } else if (is_const_f32 && exp_val == -1.5f) {
+                res = nir_frcp(&b, nir_fmul(&b, base, nir_fsqrt(&b, base)));
+            } else if (is_const_f32 && exp_val == 1.0f) {
+                res = base;
+            } else {
+                res = nir_fpow(&b, base, exp_arg);
+            }
+            if (is_f16) {
+                res = nir_f2f16(&b, res);
+            }
         } else if (m.find("sign.") == 0) {
             res = nir_fsign(&b, arg(0));
         } else if (m.find("mix.") == 0) {
